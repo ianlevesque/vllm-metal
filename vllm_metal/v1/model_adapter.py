@@ -473,6 +473,8 @@ class DefaultModelAdapter(ModelAdapter):
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
     ) -> Literal["mlx-lm", "mlx-vlm"]:
+        if getattr(hf_config, "model_type", None) == "deepseek_v41":
+            return "mlx-lm"
         if is_multimodal or getattr(hf_config, "model_type", None) in (
             "lfm3",
             "inkling2_loop",

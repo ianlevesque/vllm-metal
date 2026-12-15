@@ -154,3 +154,50 @@ def test_mac_tp_future_propagates_remote_error_and_drains_socket() -> None:
     finally:
         srv.close()
         cli.close()
+
+
+def test_ensure_jaccl_env_unwraps_mlx_launch_hostfile(
+    tmp_path, monkeypatch
+) -> None:
+    import json
+    from pathlib import Path
+
+    from vllm_metal.distributed.tensor_parallel import ensure_jaccl_env
+
+    hostfile = tmp_path / "hostfile.json"
+    hostfile.write_text(
+        json.dumps(
+            {
+                "backend": "jaccl",
+                "hosts": [
+                    {"ssh": "bunsen", "ips": ["10.0.0.114"], "rdma": [None, ["rdma_en3", "rdma_en4"]]},
+                    {"ssh": "beaker", "ips": ["10.0.0.72"], "rdma": [["rdma_en3", "rdma_en4"], None]},
+                ],
+            }
+        )
+    )
+    orig_is_file = Path.is_file
+    orig_read_text = Path.read_text
+    monkeypatch.delenv("VLLM_METAL_JACCL_DEVICES", raising=False)
+    monkeypatch.delenv("MLX_IBV_DEVICES", raising=False)
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda p: True if str(p) == "/Users/inference/mlx/hostfile.json" else orig_is_file(p),
+    )
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda p, *a, **kw: (
+            hostfile.read_text()
+            if str(p) == "/Users/inference/mlx/hostfile.json"
+            else orig_read_text(p, *a, **kw)
+        ),
+    )
+
+    out_path = ensure_jaccl_env(world_size=2, rank=1, coordinator_addr="192.168.0.1:9924")
+    loaded = json.loads(out_path.read_text())
+    assert loaded == [
+        [None, ["rdma_en3", "rdma_en4"]],
+        [["rdma_en3", "rdma_en4"], None],
+    ]

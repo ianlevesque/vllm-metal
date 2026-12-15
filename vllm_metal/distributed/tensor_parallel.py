@@ -50,13 +50,23 @@ def ensure_jaccl_env(
     if explicit and Path(explicit).is_file():
         hostfile = Path(explicit)
     else:
+        matrix = None
         default_mac_hostfile = Path("/Users/inference/mlx/hostfile.json")
         if default_mac_hostfile.is_file():
-            hostfile = default_mac_hostfile
-        else:
-            hostfile = Path(tempfile.gettempdir()) / f"vllm-metal-jaccl-tp{world_size}.json"
+            try:
+                parsed = json.loads(default_mac_hostfile.read_text())
+                if isinstance(parsed, list):
+                    matrix = parsed
+                elif isinstance(parsed, dict) and isinstance(parsed.get("hosts"), list):
+                    rdmas = [h.get("rdma") for h in parsed["hosts"]]
+                    if len(rdmas) == world_size and all(isinstance(r, list) for r in rdmas):
+                        matrix = rdmas
+            except Exception:
+                matrix = None
+        if matrix is None:
             matrix = build_jaccl_devices_matrix(world_size, wires)
-            hostfile.write_text(json.dumps(matrix))
+        hostfile = Path(tempfile.gettempdir()) / f"vllm-metal-jaccl-tp{world_size}.json"
+        hostfile.write_text(json.dumps(matrix))
 
     os.environ["MLX_IBV_DEVICES"] = str(hostfile)
     os.environ["MLX_RANK"] = str(rank)

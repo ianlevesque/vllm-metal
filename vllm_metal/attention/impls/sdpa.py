@@ -38,7 +38,10 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.kernels import rms_norm_sigmoid_gate
+try:
+    from mlx_lm.models.muse_spark.kernels import rms_norm_sigmoid_gate
+except ImportError:  # pragma: no cover - legacy mlx-lm layout
+    from mlx_lm.kernels import rms_norm_sigmoid_gate
 from vllm.logger import init_logger
 
 from vllm_metal.attention.attention_contracts import (

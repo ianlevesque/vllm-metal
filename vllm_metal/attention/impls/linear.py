@@ -13,7 +13,10 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.gated_delta import compute_g
+try:
+    from mlx_lm.layers.recurrent import compute_g
+except ImportError:  # pragma: no cover - legacy mlx-lm layout
+    from mlx_lm.models.gated_delta import compute_g
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context

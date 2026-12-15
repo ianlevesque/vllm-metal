@@ -30,12 +30,20 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx_lm.models.switch_layers import (
-    QuantizedSwitchLinear,
-    SwitchGLU,
-    SwitchLinear,
-    SwitchMLP,
-)
+try:
+    from mlx_lm.layers.moe import (
+        QuantizedSwitchLinear,
+        SwitchGLU,
+        SwitchLinear,
+        SwitchMLP,
+    )
+except ImportError:  # pragma: no cover - legacy mlx-lm layout
+    from mlx_lm.models.switch_layers import (
+        QuantizedSwitchLinear,
+        SwitchGLU,
+        SwitchLinear,
+        SwitchMLP,
+    )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 

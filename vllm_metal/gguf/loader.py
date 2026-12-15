@@ -15,7 +15,10 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
-from mlx_lm.models.switch_layers import SwitchLinear
+try:
+    from mlx_lm.layers.moe import SwitchLinear
+except ImportError:  # pragma: no cover - legacy mlx-lm layout
+    from mlx_lm.models.switch_layers import SwitchLinear
 from mlx_lm.utils import load_config, load_model
 from mlx_vlm.models.switch_layers import SwitchLinear as VLMSwitchLinear
 from mlx_vlm.utils import load_model as mlx_vlm_load_model

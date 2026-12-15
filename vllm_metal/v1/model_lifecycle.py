@@ -570,8 +570,25 @@ class ModelLifecycle:
         # re-resolving it from the config string needs the Hub and rejects any
         # snapshot that is missing a file the loader never asked for.
         self._resolved_model_path = model_path
+        tp = getattr(self._runner, "tp", None)
+        tp_group = tp.group if tp is not None and tp.size > 1 else None
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
-            model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy)
+            if tp_group is not None:
+                try:
+                    model, _ = mlx_lm_load_model(
+                        compatible_model_name, lazy=lazy, tensor_group=tp_group
+                    )
+                except TypeError:
+                    model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy)
+            else:
+                model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy)
+        if (
+            tp_group is not None
+            and not getattr(model, "_is_tp_sharded", False)
+            and hasattr(model, "shard")
+        ):
+            model.shard(tp_group)
+            mx.eval(model.parameters())
         return model
 
     def _install_generation_model(
