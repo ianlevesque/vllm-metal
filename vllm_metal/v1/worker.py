@@ -44,7 +44,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.config import get_config
-from vllm_metal.distributed import PipelineGroup
+from vllm_metal.distributed import PipelineGroup, TensorParallelGroup
 from vllm_metal.hub import HubCache
 from vllm_metal.platform import MetalPlatform
 from vllm_metal.utils import set_wired_limit
@@ -131,6 +131,8 @@ class MetalWorker(WorkerBase):
         # init_device only when pipeline_parallel_size > 1; stays None on the
         # default single-stage path (no group object, no behavior change).
         self.pp: PipelineGroup | None = None
+        # Tensor-parallel group over the mx.distributed JACCL RDMA data plane.
+        self.tp: TensorParallelGroup | None = None
 
     def init_device(self) -> None:
         """Initialize the Metal device and distributed environment."""
@@ -185,6 +187,17 @@ class MetalWorker(WorkerBase):
                 self.pp.is_last,
             )
 
+        tp_size = self.parallel_config.tensor_parallel_size
+        if tp_size > 1:
+            from vllm_metal.distributed.tensor_parallel import init_tp_group
+
+            self.tp = init_tp_group(world_size=tp_size, rank=self.rank)
+            logger.info(
+                "Tensor parallel rank %d/%d initialized over JACCL RDMA",
+                self.tp.rank,
+                self.tp.size,
+            )
+
         # Set random seed
         set_random_seed(self.model_config.seed)
 
@@ -211,9 +224,9 @@ class MetalWorker(WorkerBase):
             from vllm_metal.v1.model_runner import MetalModelRunner
 
             self.model_runner = MetalModelRunner(vllm_config=self.vllm_config)
-            # Hand the pipeline group to the runner so its forward path can pipe
-            # activations stage-to-stage. None on the default single-stage path.
+            # Hand distributed groups to the runner. None on single-device path.
             self.model_runner.pp = self.pp
+            self.model_runner.tp = self.tp
 
     def load_model(self) -> None:
         """Load the model onto the Metal device."""

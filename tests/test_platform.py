@@ -699,7 +699,7 @@ class TestMetalPlatform:
             model_config=None,
         )
         with pytest.raises(
-            NotImplementedError, match="alone or combined with pipeline"
+            NotImplementedError, match="pipeline parallelism with tensor parallelism"
         ):
             MetalPlatform.check_and_update_config(vllm_config)
 
@@ -1069,8 +1069,8 @@ class TestMetalPlatform:
         ):
             MetalPlatform.check_and_update_config(vllm_config)
 
-    def test_check_and_update_config_rejects_tensor_parallel(self) -> None:
-        """Tensor parallelism is unsupported on Metal yet; reject it at config time."""
+    def test_check_and_update_config_rejects_uni_with_tensor_parallel(self) -> None:
+        """TP>1 with explicit 'uni' executor is rejected at config time."""
         vllm_config = self._platform_config(
             speculative_config=None,
             cache_config=SimpleNamespace(kv_cache_dtype_skip_layers=[]),
@@ -1083,8 +1083,28 @@ class TestMetalPlatform:
             ),
             model_config=None,
         )
-        with pytest.raises(NotImplementedError, match="tensor parallelism"):
+        with pytest.raises(NotImplementedError, match="multi-rank executor"):
             MetalPlatform.check_and_update_config(vllm_config)
+
+    def test_check_and_update_config_selects_mac_rdma_executor_for_tp(self) -> None:
+        """TP=2 with auto executor resolves to MacRDMAExecutor."""
+        vllm_config = self._platform_config(
+            speculative_config=SimpleNamespace(method="dspark"),
+            cache_config=SimpleNamespace(kv_cache_dtype_skip_layers=[]),
+            parallel_config=SimpleNamespace(
+                worker_cls="auto",
+                distributed_executor_backend="auto",
+                pipeline_parallel_size=1,
+                tensor_parallel_size=2,
+                disable_custom_all_reduce=False,
+            ),
+            model_config=None,
+        )
+        MetalPlatform.check_and_update_config(vllm_config)
+        assert (
+            vllm_config.parallel_config.distributed_executor_backend
+            == "vllm_metal.distributed.executor.MacRDMAExecutor"
+        )
 
     def _dp_parallel_config(
         self, overrides: dict[str, object] | None = None

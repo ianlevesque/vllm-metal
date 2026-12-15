@@ -69,6 +69,7 @@ from vllm_metal.config import get_config
 from vllm_metal.distributed import (
     PipelinedModel,
     PipelineGroup,
+    TensorParallelGroup,
     is_non_last_stage,
     pipeline_send,
 )
@@ -492,6 +493,8 @@ class MetalModelRunner:
         # > 1). None means single-stage: the forward and sampling paths run
         # exactly as before, with no cross-stage send/recv.
         self.pp: PipelineGroup | None = None
+        # Tensor-parallel JACCL group (set by the worker when tensor_parallel_size > 1).
+        self.tp: TensorParallelGroup | None = None
         # PP-aware forward wrapper for this stage, built in apply_pipeline_split
         # when pp.size > 1; stays None on the single-stage path.
         self._pp_model: PipelinedModel | None = None
@@ -1827,7 +1830,11 @@ class MetalModelRunner:
                 or self._drafter is not None
             ),
             uniproc_executor=(
-                self.vllm_config.parallel_config.distributed_executor_backend == "uni"
+                self.vllm_config.parallel_config.distributed_executor_backend
+                in (
+                    "uni",
+                    "vllm_metal.distributed.executor.MacRDMAExecutor",
+                )
             ),
         )
         step = SchedulerStepShape(

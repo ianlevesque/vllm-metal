@@ -33,6 +33,7 @@ class Mode(Enum):
     KV_OFFLOAD = "KV offloading"
     # Both a feature of the generate runner and a path for the features above.
     PIPELINE_PARALLEL = "pipeline parallelism"
+    TENSOR_PARALLEL = "tensor parallelism"
     DATA_PARALLEL = "data parallelism"
     STT = "speech-to-text models"
     DIFFUSION = "diffusion models"
@@ -42,6 +43,7 @@ class Mode(Enum):
 
 _PATHS = (
     Mode.PIPELINE_PARALLEL,
+    Mode.TENSOR_PARALLEL,
     Mode.DATA_PARALLEL,
     Mode.STT,
     Mode.DIFFUSION,
@@ -56,8 +58,8 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     Mode.LORA: frozenset({Mode.POOLING}),
     # The pipeline forward produces no target hidden states, and drafts would
     # run only on the last stage. Pooling never samples. MPS serves greedy
-    # EAGLE3 (see configure_mps).
-    Mode.SPEC_DECODE: frozenset({Mode.MPS}),
+    # EAGLE3 (see configure_mps). TP=2 runs DSpark / drafter verification on all ranks.
+    Mode.SPEC_DECODE: frozenset({Mode.MPS, Mode.TENSOR_PARALLEL}),
     # Sleep re-creates the MLX runner's paged KV storage in place. The STT and
     # MPS runners have no such storage.
     Mode.SLEEP: frozenset(
@@ -65,6 +67,7 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
             Mode.DIFFUSION,
             Mode.POOLING,
             Mode.PIPELINE_PARALLEL,
+            Mode.TENSOR_PARALLEL,
             Mode.DATA_PARALLEL,
         }
     ),
@@ -86,6 +89,8 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # path. Under data parallelism each replica would need its own ring
     # bootstrap and ports.
     Mode.PIPELINE_PARALLEL: frozenset(),
+    # Tensor parallelism runs across dual Macs over Thunderbolt RDMA (MacRDMAExecutor).
+    Mode.TENSOR_PARALLEL: frozenset(),
     # Each replica is an independent engine. The STT runner was never
     # validated under it.
     Mode.DATA_PARALLEL: frozenset({Mode.DIFFUSION, Mode.POOLING}),
@@ -117,6 +122,7 @@ def active_modes(
         Mode.TURBOQUANT: turboquant,
         Mode.KV_OFFLOAD: kv_offloading_requested(vllm_config),
         Mode.PIPELINE_PARALLEL: parallel_config.pipeline_parallel_size > 1,
+        Mode.TENSOR_PARALLEL: parallel_config.tensor_parallel_size > 1,
         Mode.DATA_PARALLEL: parallel_config.data_parallel_size > 1,
         Mode.DIFFUSION: serves_diffusion,
         Mode.POOLING: (

@@ -132,6 +132,15 @@ if TYPE_CHECKING:
     VLLM_METAL_VISIBLE_DEVICES: str | None = None
     VLLM_METAL_RING_BASE_PORT: int = 32323
     VLLM_METAL_KV_COMMIT_PROBE: bool = True
+    VLLM_METAL_TP_RPC_HOST: str = "192.168.0.1"
+    VLLM_METAL_TP_RPC_BIND: str = "0.0.0.0"
+    VLLM_METAL_TP_RPC_PORT: int = 9922
+    VLLM_METAL_TP_GLOO_PORT: int = 9923
+    VLLM_METAL_TP_GLOO_IFACE: str = "en3"
+    VLLM_METAL_TP_JACCL_PORT: int = 9924
+    VLLM_METAL_TP_CONNECT_TIMEOUT: int = 60
+    VLLM_METAL_JACCL_DEVICES: str | None = None
+    VLLM_METAL_JACCL_WIRES: str = "rdma_en3,rdma_en4"
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in PyTorch MPS backend; model capabilities are checked by the worker.
@@ -256,6 +265,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sample, the pool is sized down to what is free. Set to "0" to skip the
     # touch (no sample, no sizing change).
     "VLLM_METAL_KV_COMMIT_PROBE": _bool("VLLM_METAL_KV_COMMIT_PROBE", True),
+    # Tensor-parallel Mac RDMA executor control plane over Thunderbolt 5.
+    "VLLM_METAL_TP_RPC_HOST": lambda: os.getenv("VLLM_METAL_TP_RPC_HOST", "192.168.0.1"),
+    "VLLM_METAL_TP_RPC_BIND": lambda: os.getenv("VLLM_METAL_TP_RPC_BIND", "0.0.0.0"),
+    "VLLM_METAL_TP_RPC_PORT": _int(
+        "VLLM_METAL_TP_RPC_PORT",
+        9922,
+        minimum=1024,
+        maximum=65535,
+        note=" (the user-port range)",
+    ),
+    "VLLM_METAL_TP_GLOO_PORT": _int(
+        "VLLM_METAL_TP_GLOO_PORT",
+        9923,
+        minimum=1024,
+        maximum=65535,
+        note=" (the user-port range)",
+    ),
+    "VLLM_METAL_TP_GLOO_IFACE": lambda: os.getenv("VLLM_METAL_TP_GLOO_IFACE", "en3"),
+    "VLLM_METAL_TP_JACCL_PORT": _int(
+        "VLLM_METAL_TP_JACCL_PORT",
+        9924,
+        minimum=1024,
+        maximum=65535,
+        note=" (the user-port range)",
+    ),
+    "VLLM_METAL_TP_CONNECT_TIMEOUT": _int(
+        "VLLM_METAL_TP_CONNECT_TIMEOUT",
+        60,
+        minimum=1,
+        maximum=600,
+    ),
+    "VLLM_METAL_JACCL_DEVICES": lambda: os.getenv("VLLM_METAL_JACCL_DEVICES"),
+    "VLLM_METAL_JACCL_WIRES": lambda: os.getenv(
+        "VLLM_METAL_JACCL_WIRES", "rdma_en3,rdma_en4"
+    ),
 }
 
 

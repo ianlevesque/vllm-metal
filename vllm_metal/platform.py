@@ -710,23 +710,29 @@ class MetalPlatform(Platform):
         # the PP==1 default of "uni" (a single in-process worker), and the
         # explicit "auto" string ("uni" cannot host PP's per-stage processes).
         if parallel_config.distributed_executor_backend in ("auto", None):
-            if parallel_config.pipeline_parallel_size > 1:
+            if (
+                parallel_config.tensor_parallel_size > 1
+                and parallel_config.pipeline_parallel_size == 1
+            ):
+                parallel_config.distributed_executor_backend = (
+                    "vllm_metal.distributed.executor.MacRDMAExecutor"
+                )
+            elif parallel_config.pipeline_parallel_size > 1:
                 parallel_config.distributed_executor_backend = "mp"
             else:
                 parallel_config.distributed_executor_backend = "uni"
-        elif (
-            parallel_config.distributed_executor_backend == "uni"
-            and parallel_config.pipeline_parallel_size > 1
+        elif parallel_config.distributed_executor_backend == "uni" and (
+            parallel_config.pipeline_parallel_size > 1
+            or parallel_config.tensor_parallel_size > 1
         ):
-            # uni builds only rank 0, but PP needs one worker per stage. vLLM's
+            # uni builds only rank 0, but PP and TP need one worker per rank.
             # UniProcExecutor does not reject this, so the lone worker would hang
-            # in gloo/ring rendezvous waiting for a stage that never spawns. Fail
-            # loud rather than silently flip the user's explicit executor choice.
+            # waiting for a peer that never spawns. Fail loud rather than
+            # silently flip the user's explicit executor choice.
             raise NotImplementedError(
-                "Pipeline parallelism (pipeline_parallel_size > 1) requires the "
-                "'mp' or 'ray' executor; 'uni' runs a single process and cannot "
-                "place per-stage workers. Re-run with "
-                "--distributed-executor-backend mp (single node) or ray."
+                "Parallel execution (pipeline_parallel_size > 1 or "
+                "tensor_parallel_size > 1) requires a multi-rank executor; "
+                "'uni' runs a single process and cannot place peer workers."
             )
         elif parallel_config.distributed_executor_backend == "ray":
             # Apple GPUs are not a Ray accelerator family, so the Ray worker
@@ -892,20 +898,16 @@ class MetalPlatform(Platform):
                     f"{max_port}"
                 )
 
-        # Tensor parallelism is not supported on Metal/MLX yet: a single Apple
-        # GPU per node cannot shard a TP>1 model, and there is no cross-device
-        # collective wired in (mx.distributed). Only TP=1 is validated. Reject
-        # at config time rather than hang on Ray placement-group creation (one
-        # "mlx" resource per node) or silently misbehave. This is executor-
-        # agnostic: uni/mp are equally unable to run TP>1 on one device. This
-        # guard also rejects PP+TP — which must STAY rejected when TP support
-        # lands: PipelineGroup relies on global_rank == pipeline stage index,
-        # which only holds while world_size = PP * TP has TP == 1.
-        if parallel_config.tensor_parallel_size > 1:
+        # Combining PP>1 with TP>1 stays rejected: PipelineGroup assumes
+        # global_rank == pipeline stage index, which only holds when TP == 1.
+        if (
+            parallel_config.tensor_parallel_size > 1
+            and parallel_config.pipeline_parallel_size > 1
+        ):
             raise NotImplementedError(
-                "Metal/MLX does not support tensor parallelism yet "
-                "(tensor_parallel_size > 1), alone or combined with pipeline "
-                "parallelism; only TP=1 is validated."
+                "Metal/MLX does not support combining pipeline parallelism with "
+                "tensor parallelism (tensor_parallel_size > 1 and "
+                "pipeline_parallel_size > 1)."
             )
 
         # Data parallelism (dense models, one full replica per Mac via the Ray DP
