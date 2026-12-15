@@ -141,6 +141,7 @@ from vllm_metal.v1.spec_decode.proposer import (
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 if TYPE_CHECKING:
+    from vllm_metal.attention.runtime.dsv41 import DSV41Plan
     from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
     from vllm_metal.moe_offload import ExpertStore
     from vllm_metal.patches.aux_hidden_states import TargetAuxCapture
@@ -523,6 +524,7 @@ class MetalModelRunner:
         # Resolved by ModelLifecycle at load; None for non-hybrid models.
         self.hybrid_runtime_plan: HybridRuntimePlan | None = None
         self.inkling2_plan: Inkling2Plan | None = None
+        self.dsv41_plan: DSV41Plan | None = None
 
         # Whether the adapter can run projection-free intermediate forwards
         # for the loaded model; resolved once in load_model().
@@ -602,6 +604,8 @@ class MetalModelRunner:
             return None
         if not envs.VLLM_METAL_SPEC_VERIFY_WINDOW:
             return "VLLM_METAL_SPEC_VERIFY_WINDOW is off"
+        if self.dsv41_plan is not None:
+            return None
         if self.inkling2_plan is not None:
             return "window mode does not support Inkling 2 GQA score terms"
         if self.is_mla:
@@ -738,7 +742,14 @@ class MetalModelRunner:
             self._model_lifecycle.install_pooling_backend()
 
         spec = self.vllm_config.speculative_config
-        if spec is not None and spec.method in ("dflash", "dspark"):
+        if spec is not None and spec.method == "dspark" and self.dsv41_plan is not None:
+            from vllm_metal.v1.spec_decode.dspark_embedded import (
+                DSparkEmbeddedProposer,
+            )
+
+            self._drafter = DSparkEmbeddedProposer(self)
+            self._aux_capture = self._drafter.target_capture(self._forward_model)
+        elif spec is not None and spec.method in ("dflash", "dspark"):
             from vllm_metal.v1.spec_decode.block_draft_proposer import (
                 BlockDraftProposer,
             )
@@ -975,6 +986,55 @@ class MetalModelRunner:
                 "large KV cache."
             )
         return needed
+
+    def _broadcast_sampled_tokens(
+        self,
+        decode_token_ids: list[list[int]],
+        prefill_token_ids: list[int],
+        decode_segments: tuple[PagedDecodeSegment, ...],
+    ) -> None:
+        """Broadcast rank-0 sampled/accepted tokens so TP ranks never diverge."""
+        tp = self.tp
+        assert tp is not None and tp.size > 1
+        max_span = 1 + max(
+            (len(seg.draft_token_ids) for seg in decode_segments), default=0
+        )
+        stride = 1 + max_span
+        decode_flat_len = len(decode_token_ids) * stride
+        total_len = decode_flat_len + len(prefill_token_ids)
+        if total_len == 0:
+            return
+        if tp.rank == 0:
+            payload_list: list[int] = []
+            for ids in decode_token_ids:
+                payload_list.append(len(ids))
+                payload_list.extend(int(t) for t in ids)
+                payload_list.extend([0] * (max_span - len(ids)))
+            payload_list.extend(int(t) for t in prefill_token_ids)
+            payload = mx.array(payload_list, dtype=mx.int32)
+        else:
+            payload = mx.zeros((total_len,), dtype=mx.int32)
+        synced = mx.distributed.all_sum(payload, group=tp.group)
+        mx.eval(synced)
+        if tp.rank != 0:
+            flat: list[int] = synced.tolist()  # type: ignore[assignment]
+            for i in range(len(decode_token_ids)):
+                base = i * stride
+                count = int(flat[base])
+                decode_token_ids[i] = [
+                    int(x) for x in flat[base + 1 : base + 1 + count]
+                ]
+            prefill_token_ids[:] = [int(x) for x in flat[decode_flat_len:]]
+
+    def _dsv41_token_history(self, req_id: str, start_offset: int) -> list[int]:
+        """Return up to 3 committed tokens before ``start_offset`` for Engram hash."""
+        if start_offset <= 0:
+            return []
+        state = self._request_states.get(req_id)
+        if state is None:
+            return []
+        lo = max(0, start_offset - 3)
+        return [int(tok) for tok in state.token_ids[lo:start_offset]]
 
     def _target_input_embeddings(self, input_ids: mx.array) -> mx.array:
         return self._model_adapter.target_input_embeddings(
@@ -1358,17 +1418,30 @@ class MetalModelRunner:
         if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
             self._drafter = Gemma4MTPProposer(self)
         elif spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.spec_decode.block_draft_proposer import (
-                BlockDraftProposer,
-            )
-
-            if (
-                not isinstance(self._drafter, BlockDraftProposer)
-                or self._drafter.cache is None
-            ):
-                raise RuntimeError(
-                    f"{spec.method} was not loaded and bound to scheduler KV"
+            if self.dsv41_plan is not None and spec.method == "dspark":
+                from vllm_metal.v1.spec_decode.dspark_embedded import (
+                    DSparkEmbeddedProposer,
                 )
+
+                if (
+                    not isinstance(self._drafter, DSparkEmbeddedProposer)
+                    or self._drafter.storage is None
+                ):
+                    raise RuntimeError(
+                        "dspark was not loaded and bound to scheduler KV"
+                    )
+            else:
+                from vllm_metal.v1.spec_decode.block_draft_proposer import (
+                    BlockDraftProposer,
+                )
+
+                if (
+                    not isinstance(self._drafter, BlockDraftProposer)
+                    or self._drafter.cache is None
+                ):
+                    raise RuntimeError(
+                        f"{spec.method} was not loaded and bound to scheduler KV"
+                    )
         elif spec.method == "draft_model":
             # Bound to the shared KV storage by _initialize_upstream_storage,
             # immediately before this call.
@@ -1671,13 +1744,26 @@ class MetalModelRunner:
                         cu_seqlens,
                         num_decode_segments=len(decode_segments),
                     )
-                model_output, mm_prefill_deltas = self._run_mm_paged_forward(
-                    input_ids,
-                    offset_caches,
-                    prefill_reqs,
-                    decode_segments,
-                    hidden_states_only=logits_layout.indices is not None,
-                )
+                if self._aux_capture is not None:
+                    (
+                        (model_output, mm_prefill_deltas),
+                        target_aux_hidden_states,
+                    ) = self._aux_capture.run(
+                        self._run_mm_paged_forward,
+                        input_ids,
+                        offset_caches,
+                        prefill_reqs,
+                        decode_segments,
+                        hidden_states_only=logits_layout.indices is not None,
+                    )
+                else:
+                    model_output, mm_prefill_deltas = self._run_mm_paged_forward(
+                        input_ids,
+                        offset_caches,
+                        prefill_reqs,
+                        decode_segments,
+                        hidden_states_only=logits_layout.indices is not None,
+                    )
                 if logits_layout.indices is None:
                     logits = self._extract_logits(model_output)
                 else:
@@ -1820,7 +1906,10 @@ class MetalModelRunner:
         adapter = self._multimodal_adapter
         mm_forward_forced = self._mm_forward_forced(adapter)
         capabilities = RunnerCapabilities(
-            pipeline_enabled=envs.VLLM_METAL_DECODE_PIPELINE,
+            pipeline_enabled=(
+                envs.VLLM_METAL_DECODE_PIPELINE
+                and not (self.tp is not None and self.tp.size > 1)
+            ),
             use_async_scheduling=self.use_async_scheduling,
             paged_runtime_active=self._paged_attention_runtime is not None,
             is_pooling=self._is_pooling,
@@ -2091,6 +2180,16 @@ class MetalModelRunner:
             vocab_size=vocab_size,
             next_native_rng_key=next_native_rng_key,
         )
+
+        # ---- broadcast canonical rank-0 tokens across TP ranks ----
+        if (
+            self.tp is not None
+            and self.tp.size > 1
+            and (decode_token_ids or prefill_result.token_ids)
+        ):
+            self._broadcast_sampled_tokens(
+                decode_token_ids, prefill_result.token_ids, decode_segments
+            )
 
         # ---- update decode state ----
         for i, (req_id, state) in enumerate(decode_reqs):
@@ -2508,17 +2607,18 @@ class MetalModelRunner:
         encoder_cache = self.encoder_cache
         assert encoder_cache is not None
 
-        for segment in decode_segments:
-            if segment.num_query_tokens > 1:
-                raise NotImplementedError(
-                    "Speculative decode is not supported on the multimodal "
-                    "paged path yet: M-RoPE positions for a multi-token "
-                    "verification window have never been supplied or "
-                    "validated on this path, and every segment in the batch "
-                    "routes through it, including text-only spec decode "
-                    "sharing the batch with an mm prefill. Tracked as a "
-                    "follow-up to RFC #319."
-                )
+        if getattr(adapter, "supplies_segment_positions", True):
+            for segment in decode_segments:
+                if segment.num_query_tokens > 1:
+                    raise NotImplementedError(
+                        "Speculative decode is not supported on the multimodal "
+                        "paged path yet: M-RoPE positions for a multi-token "
+                        "verification window have never been supplied or "
+                        "validated on this path, and every segment in the batch "
+                        "routes through it, including text-only spec decode "
+                        "sharing the batch with an mm prefill. Tracked as a "
+                        "follow-up to RFC #319."
+                    )
 
         # Full-prompt M-RoPE positions per mm prefill request.
         mm_request_meta: dict[

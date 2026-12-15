@@ -89,10 +89,11 @@ def _build_gdn_source() -> str:
 
 
 def _build_mla_paged_attention_source() -> str:
-    """Concatenate utils + mla into a single source for the MLA library."""
+    """Concatenate utils + mla + dsv41 into a single source for the MLA library."""
     parts = [
         _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "mla.metal"),
+        _read_metal_source(_KERNELS_V2_DIR / "dsv41.metal"),
     ]
     return "\n".join(parts)
 

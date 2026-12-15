@@ -445,9 +445,17 @@ _LFM2_VL_ARCHITECTURES: frozenset[str] = frozenset({"Lfm2VlForConditionalGenerat
 # d1 checkpoints also declare ``lfm3_vl`` but add decision heads, so match the
 # generative architecture only.
 _LFM3_VL_ARCHITECTURES: frozenset[str] = frozenset({"Lfm3VlForConditionalGeneration"})
+_DEEPSEEK_V41_MODEL_TYPES: frozenset[str] = frozenset({"deepseek_v41"})
+_DEEPSEEK_V41_ARCHITECTURES: frozenset[str] = frozenset(
+    {
+        "DeepseekV41ForCausalLM",
+        "DeepseekV4ForCausalLM",
+        "DeepseekV4ForConditionalGeneration",
+    }
+)
 # Families ``build_multimodal_adapter`` has a native adapter for.
 _NativeMultimodalFamily = Literal[
-    "qwen3_vl", "paddleocr_vl", "lfm3_audio", "lfm3_vl", "lfm2_vl"
+    "qwen3_vl", "paddleocr_vl", "lfm3_audio", "lfm3_vl", "lfm2_vl", "deepseek_v41"
 ]
 _NATIVE_MM_RULES: dict[
     _NativeMultimodalFamily,
@@ -461,6 +469,7 @@ _NATIVE_MM_RULES: dict[
     ),
     "lfm3_vl": (frozenset(), _LFM3_VL_ARCHITECTURES),
     "lfm2_vl": (_LFM2_VL_MODEL_TYPES, _LFM2_VL_ARCHITECTURES),
+    "deepseek_v41": (_DEEPSEEK_V41_MODEL_TYPES, _DEEPSEEK_V41_ARCHITECTURES),
 }
 
 
@@ -701,7 +710,16 @@ class DefaultModelAdapter(ModelAdapter):
                     "multimodal embeddings."
                 )
             return
-        if self._native_multimodal_family(hf_config) is None:
+        native_family = self._native_multimodal_family(hf_config)
+        if native_family == "deepseek_v41":
+            self._restrict_modalities(
+                model_config.multimodal_config,
+                keep_image=getattr(hf_config, "vision_config", None) is not None,
+                keep_audio=False,
+                keep_video=False,
+            )
+            return
+        if native_family is None:
             self._restrict_modalities(
                 model_config.multimodal_config,
                 keep_image=False,
@@ -1154,6 +1172,18 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             return cast(
                 MultimodalRuntimeAdapter,
                 Lfm2VlMultimodalAdapter.from_loaded_model(model),
+            )
+
+        if family == "deepseek_v41":
+            if not getattr(getattr(model, "args", None), "has_vision", False):
+                return None
+            from vllm_metal.multimodal.deepseek_v41 import (
+                DeepseekV41MultimodalAdapter,
+            )
+
+            return cast(
+                MultimodalRuntimeAdapter,
+                DeepseekV41MultimodalAdapter.from_loaded_model(model),
             )
 
         return None

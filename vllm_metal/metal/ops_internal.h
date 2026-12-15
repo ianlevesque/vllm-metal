@@ -237,3 +237,19 @@ array gumbel_sample_primitive_fn(
 array sampling_filter_primitive_fn(
     const array& logits, const array& temperatures, const array& top_k,
     const array& top_p, const array& min_p);
+
+array dsv41_write_window_cache_fn(
+    const array& kv, const array& window_cache, const array& slot_mapping);
+array dsv41_write_full_cache_fn(
+    const array& compress_kv, const array& index_k,
+    const array& full_cache, const array& entry_slots);
+array dsv41_paged_indexer_scores_fn(
+    const array& q, const array& weights, const array& full_cache,
+    const array& block_tables, const array& req_ids_per_tok,
+    const array& query_pos, int ratio, int max_entries);
+array dsv41_paged_sparse_mla_fn(
+    const array& q, const array& sinks, const array& window_cache,
+    const array& win_block_tables, const array& req_ids_per_tok,
+    const array& query_pos, int sliding_window, float scale,
+    const array* full_cache = nullptr, const array* full_block_tables = nullptr,
+    const array* topk_indices = nullptr, int heads_per_tg = 0);

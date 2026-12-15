@@ -425,6 +425,13 @@ class ModelCachePolicy:
 
     def validate_paged_attention_support(self) -> None:
         """Validate that the loaded model can run on the paged-attention path."""
+        if getattr(self._runner, "dsv41_plan", None) is not None:
+            block_size = self._runner.cache_config.block_size
+            if block_size < 2 or block_size % 2 != 0:
+                raise ValueError(
+                    f"DeepSeek-V4.1 requires an even block_size >= 2; got {block_size}"
+                )
+            return
         self._require_supported_per_layer_shapes()
         # ``require_uniform_kv_heads`` is the fail-fast for configs whose
         # ``num_global_key_value_heads`` differs from ``num_key_value_heads``
@@ -501,6 +508,18 @@ class ModelCachePolicy:
             and not pooling_backend.capabilities.uses_kv_cache
         ):
             return {}
+
+        dsv41_plan = getattr(self._runner, "dsv41_plan", None)
+        if dsv41_plan is not None:
+            block_size = self._runner.cache_config.block_size
+            dsv41_configs = dsv41_plan.cache_layer_configs(block_size)
+            if self._runner._drafter is not None and hasattr(
+                self._runner._drafter, "kv_layer_configs"
+            ):
+                dsv41_configs.update(
+                    self._runner._drafter.kv_layer_configs(block_size)
+                )
+            return dsv41_configs
 
         self._require_supported_per_layer_shapes()
         block_size = self._runner.cache_config.block_size
@@ -699,6 +718,23 @@ class ModelCachePolicy:
                 inkling_runtime.storage, kv_cache_config, block_size=block_size
             )
             return
+        dsv41_plan = getattr(self._runner, "dsv41_plan", None)
+        if dsv41_plan is not None:
+            from vllm_metal.attention.runtime.dsv41 import DSV41PagedAttentionRuntime
+
+            dsv41_runtime = DSV41PagedAttentionRuntime(
+                dsv41_plan,
+                self._require_kv_cache_dtype(),
+                token_history_fn=self._runner._dsv41_token_history,
+            )
+            dsv41_runtime.initialize_from_config(kv_cache_config)
+            dsv41_runtime.patch_model(self._runner.model)
+            block_size = dsv41_runtime.kv_group_block_sizes()[0]
+            self._runner.install_paged_attention_runtime(dsv41_runtime)
+            self._bind_and_install_drafter(
+                dsv41_runtime.storage, kv_cache_config, block_size=block_size
+            )
+            return
         if self._runner.is_hybrid:
             runtime = self._build_hybrid_backend()
             runtime.initialize_from_config(kv_cache_config)
@@ -738,7 +774,13 @@ class ModelCachePolicy:
         from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 
         drafter = self._runner._drafter
-        if isinstance(drafter, DraftModelProposer):
+        if drafter is not None and hasattr(drafter, "bind_dsv41_cache"):
+            drafter.bind_dsv41_cache(
+                storage,
+                kv_cache_config=kv_cache_config,
+                max_model_len=self._runner.model_config.max_model_len,
+            )
+        elif isinstance(drafter, DraftModelProposer):
             drafter.bind_paged_cache(
                 storage=storage,
                 kv_cache_config=kv_cache_config,

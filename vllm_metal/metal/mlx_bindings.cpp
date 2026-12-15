@@ -557,4 +557,29 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("heads_per_tg") = 1,
         "Return a lazy MLA attention array.");
 
+  m.def("dsv41_write_window_cache", &dsv41_write_window_cache_fn,
+        nb::arg("kv"), nb::arg("window_cache"), nb::arg("slot_mapping"),
+        "Quantize and write [T, 512] latent KV into paged MXFP8 window cache.");
+
+  m.def("dsv41_write_full_cache", &dsv41_write_full_cache_fn,
+        nb::arg("compress_kv"), nb::arg("index_k"),
+        nb::arg("full_cache"), nb::arg("entry_slots"),
+        "Quantize and write compressed KV + index keys into paged full cache.");
+
+  m.def("dsv41_paged_indexer_scores", &dsv41_paged_indexer_scores_fn,
+        nb::arg("q"), nb::arg("weights"), nb::arg("full_cache"),
+        nb::arg("block_tables"), nb::arg("req_ids_per_tok"),
+        nb::arg("query_pos"), nb::arg("ratio"), nb::arg("max_entries"),
+        "Score FP4 queries against paged FP4+UE8M0 indexer keys.");
+
+  m.def("dsv41_paged_sparse_mla", &dsv41_paged_sparse_mla_fn,
+        nb::arg("q"), nb::arg("sinks"), nb::arg("window_cache"),
+        nb::arg("win_block_tables"), nb::arg("req_ids_per_tok"),
+        nb::arg("query_pos"), nb::arg("sliding_window"), nb::arg("scale"),
+        nb::arg("full_cache").none() = nb::none(),
+        nb::arg("full_block_tables").none() = nb::none(),
+        nb::arg("topk_indices").none() = nb::none(),
+        nb::arg("heads_per_tg") = 0,
+        "Fused paged Sparse MLA attention over MXFP8 window and FP4 full caches.");
+
 }

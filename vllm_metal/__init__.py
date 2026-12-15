@@ -82,7 +82,7 @@ _MLX_BUFFER_ENV_DEFAULTS = {
 
 
 def _apply_mlx_buffer_defaults() -> None:
-    """Default MLX command-buffer limits to decode-step-sized values."""
+    """Default MLX command-buffer and residency limits for vLLM serving."""
     if sys.platform != "darwin":
         return
     for name, value in _MLX_BUFFER_ENV_DEFAULTS.items():
@@ -91,6 +91,11 @@ def _apply_mlx_buffer_defaults() -> None:
                 "Defaulting %s=%s (set it explicitly to override).", name, value
             )
         os.environ.setdefault(name, value)
+    if os.environ.get("VLLM_METAL_PIN_WEIGHTS", "1") == "1":
+        os.environ.setdefault("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "5000")
+
+
+_apply_mlx_buffer_defaults()
 
 
 def _apply_mps_defaults() -> None:

@@ -28,6 +28,7 @@ _SAMPLING = _THIS_DIR / "sampling.cpp"
 _MLA = _THIS_DIR / "mla.cpp"
 _KV_RESIDENCY = _THIS_DIR / "kv_residency.cpp"
 _INKLING = _THIS_DIR / "inkling.cpp"
+_DSV41 = _THIS_DIR / "dsv41.cpp"
 _INTERNAL = _THIS_DIR / "ops_internal.h"
 _MLX_PATCH = _THIS_DIR / "mlx_patch.cpp"
 _KERNELS = _THIS_DIR / "paged_attention_kernels.h"
@@ -286,6 +287,7 @@ def _build_extension(sources: dict[str, str], build_dir: Path) -> None:
             str(_MLA),
             str(_KV_RESIDENCY),
             str(_INKLING),
+            str(_DSV41),
             str(_MLX_PATCH),
             str(_DEVICE_SRC),
         ],
@@ -404,6 +406,7 @@ def _input_hash() -> str:
         _MLA,
         _KV_RESIDENCY,
         _INKLING,
+        _DSV41,
         _INTERNAL,
         _MLX_PATCH,
         _KERNELS,

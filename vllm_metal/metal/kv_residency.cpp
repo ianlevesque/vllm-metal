@@ -4,10 +4,15 @@
 
 #include "ops_internal.h"
 
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 #include <nanobind/nanobind.h>
@@ -21,9 +26,54 @@ namespace {
 // process. MLX encodes on the thread that evaluates, with the GIL released, so
 // binds, releases and dispatches share one lock.
 std::mutex kv_mutex;
+std::condition_variable kv_refresh_cv;
+std::thread kv_refresh_thread;
+bool kv_refresh_stop = false;
 NS::SharedPtr<MTL::ResidencySet> kv_set;
 size_t kv_owners = 0;
 bool kv_requested = false;
+
+constexpr auto kKVResidencyRefreshInterval = std::chrono::milliseconds(5000);
+
+bool pin_weights_enabled() {
+  const char* env = std::getenv("VLLM_METAL_PIN_WEIGHTS");
+  return env == nullptr || std::string_view(env) != "0";
+}
+
+void ensure_kv_refresh_thread_locked() {
+  if (!pin_weights_enabled() || kv_refresh_thread.joinable()) {
+    return;
+  }
+  kv_refresh_stop = false;
+  kv_refresh_thread = std::thread([] {
+    std::unique_lock lock(kv_mutex);
+    while (!kv_refresh_cv.wait_for(lock, kKVResidencyRefreshInterval, [] {
+      return kv_refresh_stop || kv_owners == 0;
+    })) {
+      if (kv_owners > 0 && kv_requested && kv_set) {
+        kv_set->requestResidency();
+      }
+    }
+  });
+}
+
+void stop_kv_refresh_thread(std::unique_lock<std::mutex>& lock) {
+  if (!kv_refresh_thread.joinable()) {
+    return;
+  }
+  kv_refresh_stop = true;
+  kv_refresh_cv.notify_all();
+  std::thread t = std::move(kv_refresh_thread);
+  lock.unlock();
+  t.join();
+}
+
+struct KVResidencyThreadGuard {
+  ~KVResidencyThreadGuard() {
+    std::unique_lock lock(kv_mutex);
+    stop_kv_refresh_thread(lock);
+  }
+} kv_refresh_guard;
 
 MTL::Buffer* buffer_of(array& region) {
   return static_cast<MTL::Buffer*>(region.buffer().ptr());
@@ -73,6 +123,7 @@ class KVCacheResidency {
       kv_set->requestResidency();
     }
     ++kv_owners;
+    ensure_kv_refresh_thread_locked();
     regions_ = std::move(regions);
   }
 
@@ -80,14 +131,17 @@ class KVCacheResidency {
     if (regions_.empty()) {
       return;
     }
-    std::lock_guard lock(kv_mutex);
+    std::unique_lock lock(kv_mutex);
     for (auto& region : regions_) {
       kv_set->removeAllocation(buffer_of(region));
     }
     kv_set->commit();
-    if (--kv_owners == 0 && kv_requested) {
-      kv_set->endResidency();
-      kv_requested = false;
+    if (--kv_owners == 0) {
+      if (kv_requested) {
+        kv_set->endResidency();
+        kv_requested = false;
+      }
+      stop_kv_refresh_thread(lock);
     }
   }
 
@@ -116,6 +170,7 @@ void request_kv_residency() {
   if (kv_owners && !kv_requested) {
     kv_set->requestResidency();
     kv_requested = true;
+    ensure_kv_refresh_thread_locked();
   }
 }
 

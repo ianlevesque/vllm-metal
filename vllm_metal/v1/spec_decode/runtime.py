@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import mlx.core as mx
+import numpy as np
+import torch
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS
@@ -65,8 +68,49 @@ class PagedDecodeSegment:
             )
 
 
+def _filtered_target_probs(
+    logits: mx.array,
+    *,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+) -> mx.array:
+    """Compute float32 probabilities after temperature, top-k, and top-p filtering."""
+    scaled = logits.astype(mx.float32) / float(temperature)
+    vocab = int(scaled.shape[-1])
+    if 0 < top_k < vocab:
+        kth = mx.min(mx.topk(scaled, int(top_k), axis=-1), axis=-1, keepdims=True)
+        scaled = mx.where(scaled >= kth, scaled, -mx.inf)
+    probs = mx.softmax(scaled, axis=-1)
+    if 0.0 < top_p < 1.0:
+        order = mx.argsort(-scaled, axis=-1)
+        sorted_probs = mx.take_along_axis(probs, order, axis=-1)
+        cum = mx.cumsum(sorted_probs, axis=-1)
+        keep_sorted = (cum - sorted_probs) < float(top_p)
+        filtered_sorted = mx.where(keep_sorted, sorted_probs, 0.0)
+        probs = mx.put_along_axis(mx.zeros_like(probs), order, filtered_sorted, axis=-1)
+        probs = probs / mx.maximum(mx.sum(probs, axis=-1, keepdims=True), 1e-30)
+    return probs
+
+
+def _rand_uniform(generator: torch.Generator | None) -> float:
+    if generator is not None:
+        return float(torch.rand((), generator=generator).item())
+    return random.random()
+
+
+def _sample_from_prob_row(row_p: mx.array, generator: torch.Generator | None) -> int:
+    if generator is not None:
+        t_p = torch.from_numpy(np.asarray(row_p, dtype=np.float32).copy())
+        return int(torch.multinomial(t_p, num_samples=1, generator=generator).item())
+    return int(mx.random.categorical(mx.log(mx.maximum(row_p, 1e-30))).item())
+
+
 class SpeculativeDecodeController:
     """Owns Metal's current target-side speculative decode contract."""
+
+    def __init__(self, *, allow_stochastic: bool = False) -> None:
+        self.allow_stochastic = allow_stochastic
 
     @staticmethod
     def active_spec_decode_tokens(
@@ -245,33 +289,111 @@ class SpeculativeDecodeController:
 
         self._validate_greedy_sampling(decode_reqs)
 
-        num_decode_rows = max(
-            segment.start_row + segment.num_query_tokens for segment in decode_segments
+        all_greedy = all(
+            req_state.sampling_params.temperature < GREEDY_TEMPERATURE_EPS
+            for _, req_state in decode_reqs
         )
-        target_tokens = mx.argmax(logits[0, :num_decode_rows, :], axis=-1)
-        mx.eval(target_tokens)
-        flat_target_tokens: list[int] = target_tokens.tolist()  # type: ignore[assignment]
+        if all_greedy:
+            num_decode_rows = max(
+                segment.start_row + segment.num_query_tokens
+                for segment in decode_segments
+            )
+            target_tokens = mx.argmax(logits[0, :num_decode_rows, :], axis=-1)
+            mx.eval(target_tokens)
+            flat_target_tokens: list[int] = target_tokens.tolist()  # type: ignore[assignment]
 
-        sampled_token_ids: list[list[int]] = []
-        for segment in decode_segments:
-            row_tokens = flat_target_tokens[
-                segment.start_row : segment.start_row + segment.num_query_tokens
+            sampled_token_ids: list[list[int]] = []
+            for segment in decode_segments:
+                row_tokens = flat_target_tokens[
+                    segment.start_row : segment.start_row + segment.num_query_tokens
+                ]
+                output_ids: list[int] = []
+                rejected = False
+
+                for draft_index, draft_token_id in enumerate(segment.draft_token_ids):
+                    target_token_id = int(row_tokens[draft_index])
+                    if target_token_id == draft_token_id:
+                        output_ids.append(draft_token_id)
+                        continue
+
+                    output_ids.append(target_token_id)
+                    rejected = True
+                    break
+
+                if not rejected:
+                    output_ids.append(int(row_tokens[len(segment.draft_token_ids)]))
+                sampled_token_ids.append(output_ids)
+
+            return sampled_token_ids
+
+        # Exact speculative rejection verification for deterministic drafts under
+        # stochastic sampling (temperature > 0, top_k, top_p).
+        sampled_token_ids = []
+        vocab = int(logits.shape[-1])
+        vocab_idx = mx.arange(vocab, dtype=mx.int32)
+        for (_, req_state), segment in zip(decode_reqs, decode_segments, strict=True):
+            sp = req_state.sampling_params
+            gen = getattr(req_state, "generator", None)
+            seg_logits = logits[
+                0, segment.start_row : segment.start_row + segment.num_query_tokens, :
             ]
-            output_ids: list[int] = []
-            rejected = False
+            if sp.temperature < GREEDY_TEMPERATURE_EPS:
+                row_tokens_mx = mx.argmax(seg_logits, axis=-1)
+                mx.eval(row_tokens_mx)
+                row_tokens = row_tokens_mx.tolist()
+                output_ids = []
+                rejected = False
+                for draft_index, draft_token_id in enumerate(segment.draft_token_ids):
+                    t_tok = int(row_tokens[draft_index])
+                    if t_tok == draft_token_id:
+                        output_ids.append(draft_token_id)
+                        continue
+                    output_ids.append(t_tok)
+                    rejected = True
+                    break
+                if not rejected:
+                    output_ids.append(int(row_tokens[len(segment.draft_token_ids)]))
+                sampled_token_ids.append(output_ids)
+                continue
 
+            probs = _filtered_target_probs(
+                seg_logits,
+                temperature=float(sp.temperature),
+                top_k=int(sp.top_k),
+                top_p=float(sp.top_p),
+            )
+            k_draft = len(segment.draft_token_ids)
+            draft_arr = mx.array(segment.draft_token_ids, dtype=mx.int32)
+            p_drafts_mx = mx.take_along_axis(
+                probs[:k_draft], draft_arr[:, None], axis=-1
+            )[:, 0]
+            mx.eval(probs, p_drafts_mx)
+            p_drafts = p_drafts_mx.tolist()
+
+            output_ids = []
+            rejected = False
             for draft_index, draft_token_id in enumerate(segment.draft_token_ids):
-                target_token_id = int(row_tokens[draft_index])
-                if target_token_id == draft_token_id:
+                p_accept = float(p_drafts[draft_index])
+                if _rand_uniform(gen) < p_accept:
                     output_ids.append(draft_token_id)
                     continue
-
-                output_ids.append(target_token_id)
+                if 1.0 - p_accept <= 1e-12:
+                    output_ids.append(draft_token_id)
+                else:
+                    row_res = mx.where(
+                        vocab_idx != draft_token_id, probs[draft_index], 0.0
+                    )
+                    res_sum = float(mx.sum(row_res).item())
+                    if res_sum <= 1e-12:
+                        output_ids.append(draft_token_id)
+                    else:
+                        output_ids.append(
+                            _sample_from_prob_row(row_res / res_sum, gen)
+                        )
                 rejected = True
                 break
-
             if not rejected:
-                output_ids.append(int(row_tokens[len(segment.draft_token_ids)]))
+                output_ids.append(_sample_from_prob_row(probs[k_draft], gen))
             sampled_token_ids.append(output_ids)
 
         return sampled_token_ids
@@ -414,10 +536,20 @@ class SpeculativeDecodeController:
     ) -> None:
         for _, request_state in decode_reqs:
             sampling_params = request_state.sampling_params
+            disallowed_stochastic = (
+                False
+                if self.allow_stochastic
+                and sampling_params.temperature >= 0.0
+                and sampling_params.top_k >= -1
+                and 0.0 < sampling_params.top_p <= 1.0
+                else (
+                    sampling_params.temperature >= GREEDY_TEMPERATURE_EPS
+                    or sampling_params.top_k > 0
+                    or sampling_params.top_p != 1.0
+                )
+            )
             unsupported = (
-                sampling_params.temperature >= GREEDY_TEMPERATURE_EPS
-                or sampling_params.top_k > 0
-                or sampling_params.top_p != 1.0
+                disallowed_stochastic
                 or sampling_params.frequency_penalty != 0.0
                 or sampling_params.presence_penalty != 0.0
                 or sampling_params.repetition_penalty != 1.0

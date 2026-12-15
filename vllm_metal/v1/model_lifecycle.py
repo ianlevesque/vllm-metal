@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -236,6 +237,12 @@ class ModelLifecycle:
             loaded_model.model_args,
             request,
         )
+        if envs.VLLM_METAL_PIN_WEIGHTS and hasattr(self._runner.model, "parameters"):
+            mx.eval(self._runner.model.parameters())
+            logger.info(
+                "Metal: weights materialized in MLX ResidencySets (refresh=%sms)",
+                os.environ.get("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "off"),
+            )
 
     def install_pooling_backend(self) -> None:
         """Install the pooling backend after load-time model mutation."""
@@ -589,6 +596,32 @@ class ModelLifecycle:
         ):
             model.shard(tp_group)
             mx.eval(model.parameters())
+        model_path_obj = Path(model_path)
+        inner_text = getattr(model, "model", None)
+        inner_args = getattr(model, "args", None)
+        if (
+            inner_text is not None
+            and inner_args is not None
+            and getattr(inner_args, "has_engram", False)
+            and getattr(inner_text, "_engram_token_map", None) is None
+        ):
+            tok_json = model_path_obj / "tokenizer.json"
+            if tok_json.is_file():
+                from mlx_lm.models.deepseek_v41.engram import (
+                    build_compressed_token_map,
+                )
+                from tokenizers import Tokenizer
+
+                lookup, compressed_size = build_compressed_token_map(
+                    Tokenizer.from_file(str(tok_json))
+                )
+                if compressed_size != inner_args.engram_compressed_vocab_size:
+                    raise ValueError(
+                        f"Tokenizer compressed vocab {compressed_size} != config "
+                        f"{inner_args.engram_compressed_vocab_size}"
+                    )
+                inner_text._engram_token_map = lookup
+                mx.eval(lookup)
         return model
 
     def _install_generation_model(
@@ -646,6 +679,31 @@ class ModelLifecycle:
                 )
             runner.inkling2_plan = Inkling2Plan.from_config(runner.model.config)
             runner.model_args["vocab_size"] = runner.model.config.unpadded_vocab_size
+        elif runner.model_args.get("model_type") == "deepseek_v41":
+            from vllm_metal.attention.runtime.dsv41 import DSV41Plan
+
+            config = runner.vllm_config
+            spec = config.speculative_config
+            if (
+                (
+                    spec is not None
+                    and getattr(spec, "method", None) not in ("dspark", "ngram")
+                )
+                or config.lora_config is not None
+                or config.parallel_config.pipeline_parallel_size != 1
+                or config.kv_transfer_config is not None
+                or get_config().turboquant
+            ):
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 on Metal requires TP without LoRA, pipeline "
+                    "parallelism, KV transfer, TurboQuant, or unsupported speculative "
+                    "methods (supported: dspark, ngram)."
+                )
+            runner.dsv41_plan = DSV41Plan.from_config(runner.model.args)
+            runner.model_args.setdefault(
+                "num_key_value_heads",
+                runner.model_args.get("num_attention_heads", 1),
+            )
         runner._vocab_size = int(loaded_model.model_args["vocab_size"])
         logger.debug("Model args: %s", loaded_model.model_args)
 

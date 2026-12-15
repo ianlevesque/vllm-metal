@@ -78,6 +78,32 @@ def _int(
     return parse
 
 
+def _float(
+    name: str,
+    default: float,
+    *,
+    minimum: float = 0.0,
+    maximum: float = 1.0,
+) -> Callable[[], float]:
+    """A bounded floating-point variable; bad values name the variable."""
+
+    def parse() -> float:
+        raw = os.getenv(name)
+        if raw is None:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError(f"{name} must be a float, got {raw!r}") from None
+        if not (minimum <= value <= maximum):
+            raise ValueError(
+                f"{name} must be in [{minimum}, {maximum}], got {raw!r}"
+            )
+        return value
+
+    return parse
+
+
 def _bool(name: str, default: bool) -> Callable[[], bool]:
     """A switch: ``"1"`` is on, anything else is off; unset is ``default``."""
 
@@ -133,6 +159,8 @@ if TYPE_CHECKING:
     VLLM_METAL_RING_BASE_PORT: int = 32323
     VLLM_METAL_KV_COMMIT_PROBE: bool = True
     VLLM_METAL_TP_RPC_HOST: str = "192.168.0.1"
+    VLLM_METAL_DSPARK_TAU: float = 0.35
+    VLLM_METAL_PIN_WEIGHTS: bool = True
     VLLM_METAL_TP_RPC_BIND: str = "0.0.0.0"
     VLLM_METAL_TP_RPC_PORT: int = 9922
     VLLM_METAL_TP_GLOO_PORT: int = 9923
@@ -300,6 +328,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_JACCL_WIRES": lambda: os.getenv(
         "VLLM_METAL_JACCL_WIRES", "rdma_en3,rdma_en4"
     ),
+    # Confidence gate for embedded DSpark speculative draft tokens.
+    "VLLM_METAL_DSPARK_TAU": _float("VLLM_METAL_DSPARK_TAU", 0.35),
+    # Pin loaded model weights into a Metal GPU residency set (macOS Tahoe).
+    "VLLM_METAL_PIN_WEIGHTS": _bool("VLLM_METAL_PIN_WEIGHTS", True),
 }
 
 
