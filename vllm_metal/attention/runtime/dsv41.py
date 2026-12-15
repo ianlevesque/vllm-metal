@@ -617,6 +617,7 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     def initialize_from_config(self, config: KVCacheConfig) -> None:
         self.storage = KVCacheStorage(config)
+        self._cache = self.storage
         self._groups = {
             name: i
             for i, group in enumerate(config.kv_cache_groups)
@@ -753,6 +754,12 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
         if hasattr(model, "model"):
             model.model = patched_text
         return len(text.layers)
+
+    def num_blocks(self) -> int:
+        return int(self._require_initialized("num_blocks").config.num_blocks)
+
+    def zero_blocks(self, block_ids: Sequence[int]) -> None:
+        self._require_initialized("zero_blocks").zero_blocks(block_ids)
 
     def kv_scheduler_group_indices(self) -> tuple[int, ...]:
         storage = self._require_initialized("kv_scheduler_group_indices")
