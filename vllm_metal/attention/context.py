@@ -21,7 +21,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from mlx_lm.models.base import create_causal_mask
+try:
+    from mlx_lm.layers.attention import create_causal_mask
+except ImportError:  # pragma: no cover - legacy mlx-lm layout
+    from mlx_lm.models.base import create_causal_mask
 
 from vllm_metal import envs
 

@@ -31,6 +31,9 @@ class _FakeAsyncOutput(AsyncModelRunnerOutput):
     def get_output(self) -> Any:
         return self._value
 
+    def get_kv_connector_output(self) -> Any:
+        return None
+
 
 def test_build_jaccl_devices_matrix_dual_wires() -> None:
     matrix = build_jaccl_devices_matrix(2, ("rdma_en3", "rdma_en4"))

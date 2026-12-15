@@ -24,11 +24,14 @@ import mlx.core as mx
 import numpy as np
 
 try:
-    from mlx_lm.models.base import scaled_dot_product_attention
-    from mlx_lm.models.mla import MultiLinear
+    from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 except ImportError:  # pragma: no cover
-    print("mlx_lm unavailable; cannot run.")
-    sys.exit(0)
+    try:
+        from mlx_lm.models.base import scaled_dot_product_attention
+        from mlx_lm.models.mla import MultiLinear
+    except ImportError:  # pragma: no cover
+        print("mlx_lm unavailable; cannot run.")
+        sys.exit(0)
 
 H, NOPE, ROPE, KVL, VD = 32, 128, 64, 512, 128
 QK = NOPE + ROPE

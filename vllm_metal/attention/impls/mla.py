@@ -7,7 +7,10 @@ from typing import Any, cast
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.base import scaled_dot_product_attention
+try:
+    from mlx_lm.layers.attention import scaled_dot_product_attention
+except ImportError:  # pragma: no cover - legacy mlx-lm layout
+    from mlx_lm.models.base import scaled_dot_product_attention
 
 from vllm_metal import envs
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache

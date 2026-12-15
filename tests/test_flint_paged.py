@@ -4,7 +4,10 @@
 import mlx.core as mx
 import pytest
 from mlx_lm.models import flint
-from mlx_lm.models.base import create_causal_mask
+try:
+    from mlx_lm.layers.attention import create_causal_mask
+except ImportError:  # pragma: no cover - legacy mlx-lm layout
+    from mlx_lm.models.base import create_causal_mask
 
 from tests.stub_runner import make_kv_cache
 from vllm_metal.attention.attention_contracts import attention_contract_for

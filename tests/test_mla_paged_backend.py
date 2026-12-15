@@ -10,7 +10,10 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 import torch
-from mlx_lm.models.base import scaled_dot_product_attention
+try:
+    from mlx_lm.layers.attention import scaled_dot_product_attention
+except ImportError:  # pragma: no cover - legacy mlx-lm layout
+    from mlx_lm.models.base import scaled_dot_product_attention
 
 import vllm_metal.attention.runtime.mla as mla_runtime
 from tests.stub_runner import (
@@ -536,7 +539,10 @@ class TestMLAPagedAttentionWrapperPagedPath:
 
     def test_bailing_shared_padded_cache_matches_mlx_lm(self) -> None:
         from mlx_lm.models.bailing_moe_v3 import BailingMLA, ModelArgs
-        from mlx_lm.models.base import create_causal_mask
+        try:
+            from mlx_lm.layers.attention import create_causal_mask
+        except ImportError:  # pragma: no cover - legacy mlx-lm layout
+            from mlx_lm.models.base import create_causal_mask
         from mlx_lm.models.cache import KVCache
 
         mx.random.seed(29)

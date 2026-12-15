@@ -197,7 +197,10 @@ def test_capture_indices_and_borrowed_quantized_projection(tied):
     _, features = capture.run(target, tokens)
     assert config.capture_layer_ids == (4, 1, 3)
     hidden = target.model.embed_tokens(tokens)
-    from mlx_lm.models.base import create_attention_mask
+    try:
+        from mlx_lm.layers.attention import create_attention_mask
+    except ImportError:  # pragma: no cover - legacy mlx-lm layout
+        from mlx_lm.models.base import create_attention_mask
 
     mask = create_attention_mask(hidden)
     outputs = []
