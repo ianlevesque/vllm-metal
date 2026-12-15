@@ -8,12 +8,20 @@ from collections.abc import Callable
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx_lm.models.rope_utils import (
-    Llama3RoPE,
-    ProportionalRoPE,
-    SuScaledRoPE,
-    YarnRoPE,
-)
+try:
+    from mlx_lm.layers.rope import (
+        Llama3RoPE,
+        ProportionalRoPE,
+        SuScaledRoPE,
+        YarnRoPE,
+    )
+except ImportError:  # pragma: no cover - legacy mlx-lm layout
+    from mlx_lm.models.rope_utils import (
+        Llama3RoPE,
+        ProportionalRoPE,
+        SuScaledRoPE,
+        YarnRoPE,
+    )
 from mlx_vlm.models.lfm3.language import RotaryEmbedding as Lfm3RotaryEmbedding
 
 _VECTOR_OFFSET_ROPE_TYPES = (

@@ -12,12 +12,20 @@ from types import SimpleNamespace
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
-from mlx_lm.models.rope_utils import (
-    Llama3RoPE,
-    ProportionalRoPE,
-    SuScaledRoPE,
-    YarnRoPE,
-)
+try:
+    from mlx_lm.layers.rope import (
+        Llama3RoPE,
+        ProportionalRoPE,
+        SuScaledRoPE,
+        YarnRoPE,
+    )
+except ImportError:  # pragma: no cover - legacy mlx-lm layout
+    from mlx_lm.models.rope_utils import (
+        Llama3RoPE,
+        ProportionalRoPE,
+        SuScaledRoPE,
+        YarnRoPE,
+    )
 from mlx_vlm.models.qwen3_5.config import TextConfig as Qwen3_5TextConfig
 from mlx_vlm.models.qwen3_5.language import Qwen3_5Attention, Qwen3_5RotaryEmbedding
 from mlx_vlm.models.qwen3_vl.language import Qwen3VLRotaryEmbedding
