@@ -552,7 +552,7 @@ class _PagedAttention(nn.Module):
             (indexer.num_heads**-0.5) * (indexer.head_dim**-0.5)
         )
         scores = get_ops().dsv41_paged_indexer_scores(
-            iq.astype(runtime.dtype),
+            iq.astype(self.runtime.dtype),
             weights,
             full_cache,
             full_bt,
