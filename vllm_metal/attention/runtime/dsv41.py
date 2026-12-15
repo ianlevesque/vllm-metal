@@ -503,8 +503,8 @@ class _PagedAttention(nn.Module):
             else:
                 index_k = mx.zeros((m_count, INDEX_HEAD_DIM), dtype=latent.dtype)
             full_view = get_ops().dsv41_write_full_cache(
-                latent_roped.astype(runtime.dtype),
-                index_k.astype(runtime.dtype),
+                latent_roped,
+                index_k.astype(latent_roped.dtype),
                 full_view,
                 entry_slots,
             )

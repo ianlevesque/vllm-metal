@@ -200,6 +200,10 @@ template [[host_name("dsv41_write_full_cache_half")]]
 [[kernel]] void dsv41_write_full_cache<half>(
     device uint8_t *, const device half *, const device half *,
     const device int *, constant int &, constant int64_t &, uint, uint);
+template [[host_name("dsv41_write_full_cache_float")]]
+[[kernel]] void dsv41_write_full_cache<float>(
+    device uint8_t *, const device float *, const device float *,
+    const device int *, constant int &, constant int64_t &, uint, uint);
 
 // ---------------------------------------------------------------------------
 // 3. Paged Indexer Scoring (FP4 Q vs Paged FP4 index_k, 32 heads = 32 lanes)

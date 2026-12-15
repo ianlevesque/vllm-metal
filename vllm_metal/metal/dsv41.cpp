@@ -6,15 +6,20 @@
 
 namespace {
 
-static std::string dsv41_kernel_suffix(Dtype dt) {
+static std::string dsv41_kernel_suffix(Dtype dt, bool allow_float32 = false) {
   if (dt == bfloat16) {
     return "bfloat16_t";
   }
   if (dt == float16) {
     return "half";
   }
+  if (allow_float32 && dt == float32) {
+    return "float";
+  }
   throw std::invalid_argument(
-      "dsv41: tensor dtype must be bfloat16 or float16, got " +
+      std::string("dsv41: tensor dtype must be ") +
+      (allow_float32 ? "bfloat16, float16, or float32, got "
+                     : "bfloat16 or float16, got ") +
       dtype_to_metal(dt));
 }
 
@@ -102,7 +107,7 @@ class DSV41WriteFullCachePrimitive : public UnaryPrimitive {
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string kname =
-        "dsv41_write_full_cache_" + dsv41_kernel_suffix(compress_kv.dtype());
+        "dsv41_write_full_cache_" + dsv41_kernel_suffix(compress_kv.dtype(), true);
     auto* lib = d.get_library("paged_mla_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
 
@@ -346,7 +351,7 @@ array dsv41_write_full_cache_fn(
     throw std::invalid_argument(
         "dsv41_write_full_cache: compress_kv and index_k dtypes must match");
   }
-  dsv41_kernel_suffix(compress_kv.dtype());
+  dsv41_kernel_suffix(compress_kv.dtype(), true);
   check_cache_row_contiguous(full_cache, "dsv41_write_full_cache");
   const int64_t bytes_per_block = full_cache.shape(1) * full_cache.shape(2);
   if (bytes_per_block <= 0 || bytes_per_block % 356 != 0) {
