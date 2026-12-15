@@ -662,7 +662,7 @@ class MetalPlatform(Platform):
         if (
             backend == "mlx"
             and speculative_config is not None
-            and speculative_config.custom_method is not None
+            and getattr(speculative_config, "custom_method", None) is not None
         ):
             raise NotImplementedError(
                 "vllm-metal does not support custom speculative method "
