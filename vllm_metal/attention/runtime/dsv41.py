@@ -300,7 +300,9 @@ class _PagedAttention(nn.Module):
         win_group = runtime._groups[runtime.plan.window_name(self.layer_id)]
         win_slot_mapping, win_block_tables = runtime._group_meta(win_group)
         win_view = runtime.window_views[self.layer_id]
-        updated_win = ops.dsv41_write_window_cache(kv, win_view, win_slot_mapping)
+        updated_win = ops.dsv41_write_window_cache(
+            kv.astype(runtime.dtype), win_view, win_slot_mapping
+        )
         runtime.window_views[self.layer_id] = updated_win
 
         # 2. Compressed full cache + sparse indexer
@@ -327,7 +329,7 @@ class _PagedAttention(nn.Module):
 
         # 3. Paged sparse MLA with sink + MXFP8 window + FP4 compressed top-k
         out = ops.dsv41_paged_sparse_mla(
-            q,
+            q.astype(runtime.dtype),
             attn.sinks.astype(mx.float32),
             updated_win,
             win_block_tables,
@@ -346,7 +348,7 @@ class _PagedAttention(nn.Module):
             pos=query_pos,
             single_offset=single_offset,
             inverse=True,
-        )
+        ).astype(x_2d.dtype)
         out_grouped = out.reshape(t_count, attn.o_groups, 1, -1)
         out_grouped = attn.o_a_proj(out_grouped, attn._group_ids)
         result = attn.o_b_proj(out_grouped.reshape(1, t_count, -1))
@@ -501,7 +503,10 @@ class _PagedAttention(nn.Module):
             else:
                 index_k = mx.zeros((m_count, INDEX_HEAD_DIM), dtype=latent.dtype)
             full_view = get_ops().dsv41_write_full_cache(
-                latent_roped, index_k, full_view, entry_slots
+                latent_roped.astype(runtime.dtype),
+                index_k.astype(runtime.dtype),
+                full_view,
+                entry_slots,
             )
             runtime.full_views[full_idx] = full_view
 
@@ -547,7 +552,7 @@ class _PagedAttention(nn.Module):
             (indexer.num_heads**-0.5) * (indexer.head_dim**-0.5)
         )
         scores = get_ops().dsv41_paged_indexer_scores(
-            iq,
+            iq.astype(runtime.dtype),
             weights,
             full_cache,
             full_bt,

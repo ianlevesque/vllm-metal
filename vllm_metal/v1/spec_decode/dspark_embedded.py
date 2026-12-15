@@ -391,7 +391,7 @@ class DSparkEmbeddedProposer:
             )[:, 0, :]
             slots_arr = mx.array(slot_lists_by_layer[m], dtype=mx.int32)
             self.mtp_views[m] = ops.dsv41_write_window_cache(
-                kv_roped, self.mtp_views[m], slots_arr
+                kv_roped.astype(self.dtype), self.mtp_views[m], slots_arr
             )
         self._valid_ends.update(updates)
 

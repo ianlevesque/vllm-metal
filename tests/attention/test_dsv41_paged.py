@@ -111,12 +111,16 @@ def _init_weights(model: Model, *, seed: int = 11) -> None:
     cast_pred = model.cast_predicate
     weights = []
     for name, val in tree_flatten(model.parameters()):
-        if ".engram.embed." in name:
+        if ".engram.embed." in name or name.startswith("lm_head."):
             continue
         dt = mx.bfloat16 if cast_pred(name) else mx.float32
         w = (mx.random.normal(val.shape) * 0.1).astype(dt)
         weights.append((name, w))
     model.load_weights(weights, strict=False)
+    raw_head = (
+        mx.random.normal((model.args.vocab_size, model.args.hidden_size)) * 0.1
+    ).astype(mx.bfloat16)
+    model.lm_head.load_bf16(raw_head)
     if model.args.has_engram:
         for layer in model.layers:
             if layer.engram is not None:
@@ -129,6 +133,28 @@ def _init_weights(model: Model, *, seed: int = 11) -> None:
                 layer.engram.embed.scale = qs
         model.model._engram_token_map = mx.arange(64, dtype=mx.int64)
     mx.eval(model.parameters())
+
+
+def _clone_weights(src: Model, dst: Model) -> None:
+    filtered = [
+        (name, val)
+        for name, val in tree_flatten(deepcopy(src.parameters()))
+        if not name.startswith("lm_head.") and ".engram.embed." not in name
+    ]
+    dst.load_weights(filtered, strict=False)
+    dst.lm_head.weight = mx.array(src.lm_head.weight)
+    dst.lm_head.exponent_base = src.lm_head.exponent_base
+    dst.lm_head.row_offsets = mx.array(src.lm_head.row_offsets)
+    dst.lm_head.exception_entries = mx.array(src.lm_head.exception_entries)
+    dst.lm_head.local_vocab_size = src.lm_head.local_vocab_size
+    dst.lm_head.refresh_exception_flag()
+    if src.args.has_engram:
+        for src_layer, dst_layer in zip(src.layers, dst.layers, strict=True):
+            if src_layer.engram is not None and dst_layer.engram is not None:
+                dst_layer.engram.embed.weight = mx.array(src_layer.engram.embed.weight)
+                dst_layer.engram.embed.scale = mx.array(src_layer.engram.embed.scale)
+        dst.model._engram_token_map = src.model._engram_token_map
+    mx.eval(dst.parameters())
 
 
 def _build_runtime(
@@ -245,9 +271,7 @@ class TestDSV41PagedParity:
         _init_weights(reference, seed=19)
 
         paged = Model(args)
-        paged.load_weights(tree_flatten(deepcopy(reference.parameters())))
-        paged.model._engram_token_map = reference.model._engram_token_map
-        mx.eval(paged.parameters())
+        _clone_weights(reference, paged)
 
         histories = {
             "r0": [5, 11, 23, 7, 13, 29, 3, 19, 31, 41, 2, 17, 25, 37],
@@ -339,8 +363,7 @@ class TestDSV41PagedParity:
         _init_weights(reference, seed=29)
 
         paged = Model(args)
-        paged.load_weights(tree_flatten(deepcopy(reference.parameters())))
-        mx.eval(paged.parameters())
+        _clone_weights(reference, paged)
         runtime = _build_runtime(paged, block_size=16)
 
         prefix = [4, 7, 11, 15, 19]  # ends at 5 (odd -> position 4 unpaired!)
@@ -385,8 +408,7 @@ class TestDSV41PagedParity:
         reference = Model(args)
         _init_weights(reference, seed=31)
         paged = Model(args)
-        paged.load_weights(tree_flatten(deepcopy(reference.parameters())))
-        mx.eval(paged.parameters())
+        _clone_weights(reference, paged)
         runtime = _build_runtime(paged, block_size=16)
 
         shared_prefix = [int(i % 40) + 1 for i in range(16)]
