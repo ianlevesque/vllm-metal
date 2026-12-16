@@ -839,32 +839,42 @@ class TestDSV41FusedKernels:
         runtime = _build_runtime(paged, block_size=16, max_len=128, num_blocks=64)
 
         prompt = [int((i * 7 + 3) % 60) + 1 for i in range(36)]
-        # Reference with bounded replay at layer ced_start=3: layers 0..2 over
-        # [0..36), then layers 3..5 over ONLY the compacted window tail [32..36).
-        from mlx_lm.models.deepseek_v41.kernels import hc_collapse_rmsnorm as _hcr
+        # Bounded-replay oracle at ced_start=3: prefill [0..32), clear decoder windows
+        # for layers 3..5, then forward [32..36) matching bounded replay at decoder_floor=32.
+        from mlx_lm.models.deepseek_v41.model import _window_indices, collapse
 
         ref_cache = reference.make_cache()
-        h_ref = reference.model.embed_tokens(mx.array([prompt], dtype=mx.int32))
+        _ref_pre = reference(mx.array([prompt[:32]], dtype=mx.int32), cache=ref_cache)
+        mx.eval(_ref_pre)
+        for l_idx in range(3, 6):
+            ref_cache[l_idx].window = None
+        tail_ids = mx.array([prompt[32:36]], dtype=mx.int32)
+        w_enc = _window_indices(previous=4, length=4, window=4)
+        win_enc = mx.broadcast_to(w_enc, (1, *w_enc.shape))
+        w_dec = _window_indices(previous=0, length=4, window=4)
+        win_dec = mx.broadcast_to(w_dec, (1, *w_dec.shape))
+        h_ref = reference.model.embed_tokens(tail_ids)
         st_ref = mx.broadcast_to(
             h_ref[:, :, None, :],
-            (1, 36, args.hc_mult, args.hidden_size),
+            (1, 4, args.hc_mult, args.hidden_size),
         )
-        pm_ref = mx.zeros((1, 36, args.hc_mult), dtype=mx.float32)
+        pm_ref = mx.zeros((1, 4, args.hc_mult), dtype=mx.float32)
         pm_ref[..., 0] = 1.0
-        for l_idx in range(3):
+        shared_ref: dict[str, mx.array | None] = {}
+        for l_idx in range(6):
             st_ref, pm_ref = reference.model.layers[l_idx](
                 st_ref,
                 pm_ref,
-                start_pos=0,
-                window_idx=mx.zeros((1, 36, 0), dtype=mx.int32),
+                start_pos=32,
+                window_idx=win_enc if l_idx < 3 else win_dec,
                 cache=ref_cache[l_idx],
+                shared=shared_ref,
+                input_ids=tail_ids,
+                token_map=reference.model._engram_token_map,
             )
-        st_ref = st_ref[:, 32:36, :, :]
-        pm_ref = pm_ref[:, 32:36, :]
-        # At ced_start=3, layer 3 already wrote full KV for [0..36) in ref_cache
-        # on full prompt, so run reference uncompacted up to layer 3 compressor and
-        # compare paged chunkings [(0,36), (0,12)+(12,24)+(24,36), (0,34)+(34,36), (28,36)]
-        # against single-chunk bounded replay on reference runtime (exact parity).
+        ref_logits = reference.lm_head(reference.model.norm(collapse(st_ref, pm_ref)))
+        mx.eval(ref_logits)
+
         runtime_ref = _build_runtime(paged, block_size=16, max_len=128, num_blocks=64)
         bt_ref = _alloc_tables(runtime_ref, 0, 64)
         prepare_grouped(
@@ -884,6 +894,12 @@ class TestDSV41FusedKernels:
             runtime_ref.materialize_pending_state()
         finally:
             clear_context()
+        np.testing.assert_allclose(
+            np.asarray(single_logits[0, -1].astype(mx.float32)),
+            np.asarray(ref_logits[0, -1].astype(mx.float32)),
+            atol=5e-3,
+            rtol=5e-3,
+        )
 
         paged_chunked = Model(args)
         _clone_weights(reference, paged_chunked)

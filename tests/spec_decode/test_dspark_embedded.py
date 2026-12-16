@@ -577,7 +577,7 @@ class TestDSparkEmbeddedProposer:
         monkeypatch.setattr(
             proposer.controller,
             "draft_eligible_requests",
-            lambda *a, **k: [("r0", a[5]["r0"])],
+            lambda *a, **k: list(a[5].items()),
         )
 
         # (1) Unique suffix (no 4-gram repeat) calls _run_draft and adapts draft length < 4.
@@ -611,18 +611,18 @@ class TestDSparkEmbeddedProposer:
             token_ids=[5, 6, 7, 8, 30, 31, 32, 33, 5, 6, 7, 8],
             block_ids=tuple(tuple(g) for g in bt),
         )
-        proposer._valid_ends["r0"] = 11
+        proposer._valid_ends["r1"] = 11
         out2 = proposer.propose(
             ProposeContext(
                 target_hidden_states=None,
                 target_aux_hidden_states=(),
-                decode_reqs=[("r0", st_copy)],  # type: ignore[list-item]
+                decode_reqs=[("r1", st_copy)],  # type: ignore[list-item]
                 decode_segments=(),
                 decode_token_ids=(),
                 prefill_reqs=(),
                 prefill_token_ids=(),
                 prefill_result_modes=(),
-                request_states={"r0": st_copy},  # type: ignore[dict-item]
+                request_states={"r1": st_copy},  # type: ignore[dict-item]
                 cu_seqlens=[0, 2],
                 num_decode_segments=0,
                 num_speculative_tokens=4,
