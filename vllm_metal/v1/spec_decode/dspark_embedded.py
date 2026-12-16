@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
+import numpy as np
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -47,12 +48,17 @@ class DSV41AuxCapture:
         prev = bool(getattr(text, "_capture_dspark_aux_override", False))
         text._capture_dspark_aux_override = True
         text._last_dspark_aux = []
+        text._last_dspark_ced_skipped = False
         try:
             output = forward(*args, **kwargs)
         finally:
             text._capture_dspark_aux_override = prev
         captured = tuple(a[0] for a in text._last_dspark_aux)
+        ced_skipped = bool(getattr(text, "_last_dspark_ced_skipped", False))
         text._last_dspark_aux = []
+        text._last_dspark_ced_skipped = False
+        if len(captured) == 0 and ced_skipped:
+            return output, ()
         if len(captured) != len(self.layer_ids):
             raise RuntimeError(
                 f"DSpark expected {len(self.layer_ids)} target auxiliary tensors, "
@@ -314,10 +320,14 @@ class DSparkEmbeddedProposer:
         for req_id, limit, row_toks, row_probs in zip(
             req_ids, limits, toks_host, probs_host, strict=True
         ):
-            keep = 1 if (limit >= 1 and tau < 1.0) else 0
-            for j in range(keep, limit):
-                if row_probs[j] >= tau:
-                    keep += 1
+            keep = 0
+            survival = 1.0
+            for j in range(limit):
+                survival *= float(row_probs[j])
+                if j == 0 and tau < 1.0:
+                    keep = 1
+                elif survival >= tau:
+                    keep = j + 1
                 else:
                     break
             if keep > 0:
@@ -331,12 +341,37 @@ class DSparkEmbeddedProposer:
     def _ingest_committed(self, ctx: ProposeContext) -> None:
         features = ctx.target_aux_hidden_states
         if not features:
+            if ctx.decode_segments or any(
+                len(sampled) > 0 for sampled in ctx.decode_token_ids
+            ):
+                raise RuntimeError(
+                    "DSpark missing target auxiliary features on a decode step"
+                )
+            for prefill in ctx.prefill_reqs:
+                count = len(prefill.token_ids)
+                if count <= 0:
+                    continue
+                req_id = prefill.req_id
+                if (
+                    req_id not in self._valid_ends
+                    and prefill.start_pos > 0
+                    and self.enable_prefix_caching
+                ):
+                    expected = prefill.start_pos
+                else:
+                    expected = self._valid_ends.get(req_id, 0)
+                if prefill.start_pos != expected:
+                    raise RuntimeError(
+                        f"DSpark committed range for {req_id!r} starts at {prefill.start_pos}, "
+                        f"expected {expected}"
+                    )
+                self._valid_ends[req_id] = prefill.start_pos + count
             return
 
         bs = self._block_size
         slices: list[slice] = []
-        positions: list[int] = []
-        slot_lists_by_layer: list[list[int]] = [[] for _ in self.mtp.layers]
+        pos_parts: list[np.ndarray] = []
+        slot_parts_by_layer: list[list[np.ndarray]] = [[] for _ in self.mtp.layers]
         updates: dict[str, int] = {}
 
         def _collect(
@@ -364,14 +399,17 @@ class DSparkEmbeddedProposer:
                     f"DSpark committed range for {req_id!r} starts at {start_pos}, "
                     f"expected {expected}"
                 )
-            slices.append(slice(start_row, start_row + count))
             end = start_pos + count
-            positions.extend(range(start_pos, end))
+            keep = min(count, self.sliding_window) if is_prefill else count
+            pos_start = end - keep
+            slice_start = start_row + (count - keep)
+            slices.append(slice(slice_start, start_row + count))
+            pos_np = np.arange(pos_start, end, dtype=np.int32)
+            pos_parts.append(pos_np)
             for m, g_idx in enumerate(self._group_by_layer):
-                bt = block_ids[g_idx]
-                slots = slot_lists_by_layer[m]
-                for p in range(start_pos, end):
-                    slots.append(bt[p // bs] * bs + (p % bs))
+                bt_np = np.asarray(block_ids[g_idx], dtype=np.int32)
+                slots_np = bt_np[pos_np // bs] * bs + (pos_np % bs)
+                slot_parts_by_layer[m].append(slots_np)
             updates[req_id] = end
 
         for segment, sampled in zip(
@@ -400,7 +438,7 @@ class DSparkEmbeddedProposer:
             return
 
         total_rows = int(features[0].shape[0])
-        committed_count = len(positions)
+        committed_count = int(sum(int(p.size) for p in pos_parts))
         if committed_count == total_rows and all(
             s == slice(a, b) for s, (a, b) in zip(slices, self._contiguous_pairs(slices), strict=True)
         ):
@@ -411,22 +449,22 @@ class DSparkEmbeddedProposer:
             )
 
         main_x = self.mtp.combine_hidden_states([f[None] for f in committed_aux])[0]
-        pos_arr = mx.array(positions, dtype=mx.int32)
+        pos_arr = mx.array(np.concatenate(pos_parts), dtype=mx.int32)
         ops = get_ops()
         assert self.mtp_views is not None
         for m, layer in enumerate(self.mtp.layers):
             attn = layer.self_attn
-            kv = attn.kv_norm(attn.kv_proj(main_x))[:, None, :]
-            kv_roped = _apply_paged_rope(
-                kv,
-                attn.rope,
-                rope_dim=attn.rope_dim,
-                pos=pos_arr,
-                single_offset=None,
-            )[:, 0, :]
-            slots_arr = mx.array(slot_lists_by_layer[m], dtype=mx.int32)
-            self.mtp_views[m] = ops.dsv41_write_window_cache(
-                kv_roped.astype(self.dtype), self.mtp_views[m], slots_arr
+            slots_arr = mx.array(np.concatenate(slot_parts_by_layer[m]), dtype=mx.int32)
+            self.mtp_views[m] = ops.dsv41_kv_norm_rope_write_window(
+                attn.kv_proj(main_x).astype(self.dtype),
+                attn.kv_norm.weight,
+                self.mtp_views[m],
+                slots_arr,
+                pos_arr,
+                attn.rope._freqs,
+                float(attn.kv_norm.eps),
+                1.0,
+                float(attn.rope.mscale),
             )
         self._valid_ends.update(updates)
 
@@ -456,30 +494,36 @@ class DSparkEmbeddedProposer:
 
         uniform = all(h == h_max for h in hist_lens)
         windows: list[mx.array | None] = []
+        coord_cache: dict[int, tuple[mx.array, mx.array]] = {}
         for m, g_idx in enumerate(self._group_by_layer):
             view = self.mtp_views[m]
             _, _, strides, _, _ = self.mtp_views.descriptors[m]
             block_stride = strides[0]
-            blk_coords: list[list[int]] = []
-            slot_coords: list[list[int]] = []
-            for req_i, (end, blocks) in enumerate(
-                zip(end_positions, block_ids_list, strict=True)
-            ):
-                h_len = hist_lens[req_i]
-                pad = h_max - h_len
-                bt = blocks[g_idx]
-                fallback_blk = bt[max(0, end - 1) // bs]
-                b_row = [fallback_blk] * pad
-                s_row = [0] * pad
-                for p in range(end - h_len, end):
-                    b_row.append(bt[p // bs])
-                    s_row.append(p % bs)
-                blk_coords.append(b_row)
-                slot_coords.append(s_row)
+            if g_idx not in coord_cache:
+                blk_coords_np = np.empty((b, h_max), dtype=np.int32)
+                slot_coords_np = np.empty((b, h_max), dtype=np.int32)
+                for req_i, (end, blocks) in enumerate(
+                    zip(end_positions, block_ids_list, strict=True)
+                ):
+                    h_len = hist_lens[req_i]
+                    pad = h_max - h_len
+                    bt_np = np.asarray(blocks[g_idx], dtype=np.int32)
+                    if pad:
+                        blk_coords_np[req_i, :pad] = bt_np[max(0, end - 1) // bs]
+                        slot_coords_np[req_i, :pad] = 0
+                    if h_len:
+                        pos_np = np.arange(end - h_len, end, dtype=np.int32)
+                        blk_coords_np[req_i, pad:] = bt_np[pos_np // bs]
+                        slot_coords_np[req_i, pad:] = pos_np % bs
+                coord_cache[g_idx] = (
+                    mx.array(blk_coords_np, dtype=mx.int32),
+                    mx.array(slot_coords_np, dtype=mx.int32),
+                )
+            blk_arr, slot_arr = coord_cache[g_idx]
             raw = gather_cache_coords(
                 view,
-                mx.array(blk_coords, dtype=mx.int32),
-                mx.array(slot_coords, dtype=mx.int32),
+                blk_arr,
+                slot_arr,
                 block_stride,
             )
             windows.append(_unpack_mxfp8_rows(raw, self.dtype))
@@ -519,9 +563,11 @@ class DSparkEmbeddedProposer:
             return draft_tokens, conf_logits
 
         # Heterogeneous batched decode: per-request vector RoPE + valid-window mask.
+        from mlx_lm.models.deepseek_v41.kernels import hc_collapse_rmsnorm
         from mlx_lm.models.deepseek_v41.layers import (
             _expand,
             _fake_quant_fp8,
+            apply_o_a_proj,
             collapse,
         )
 
@@ -540,37 +586,62 @@ class DSparkEmbeddedProposer:
         pre_mix[..., 0] = 1.0
 
         pos_flat = mx.array(
-            [p + j for p in end_positions for j in range(block_size)],
+            np.concatenate(
+                [np.arange(p, p + block_size, dtype=np.int32) for p in end_positions]
+            ),
             dtype=mx.int32,
         )
+        ops = get_ops()
 
         for m, layer in enumerate(self.mtp.layers):
             hist_kv = windows[m]
             attn_pre, attn_post, attn_comb = layer.attn_hc(streams)
-            x = layer.input_layernorm(collapse(streams, pre_mix))
+            x = hc_collapse_rmsnorm(
+                streams,
+                pre_mix,
+                layer.input_layernorm.weight,
+                eps=layer.input_layernorm.eps,
+            )
             attn = layer.self_attn
 
-            q_res = attn.q_a_norm(attn.q_a_proj(x))
+            fused_qk = getattr(attn, "_q_a_kv_fused", None)
+            if fused_qk is not None:
+                qkv = mx.quantized_matmul(
+                    x,
+                    fused_qk.weight,
+                    fused_qk.scales,
+                    transpose=True,
+                    group_size=fused_qk.group_size,
+                    bits=fused_qk.bits,
+                    mode=fused_qk.mode,
+                )
+                q_raw = qkv[..., : attn.q_lora_rank]
+                kv_raw = qkv[..., attn.q_lora_rank :]
+            else:
+                q_raw = attn.q_a_proj(x)
+                kv_raw = attn.kv_proj(x)
+
+            q_res = attn.q_a_norm(q_raw)
             q_flat = attn.q_b_proj(q_res).reshape(
                 b * block_size, attn.num_heads, attn.head_dim
             )
-            q_roped = _apply_paged_rope(
+            q_roped = ops.dsv41_paged_rope(
                 q_flat,
-                attn.rope,
-                rope_dim=attn.rope_dim,
-                pos=pos_flat,
-                single_offset=None,
+                pos_flat,
+                attn.rope._freqs,
+                scale=1.0,
+                mscale=float(attn.rope.mscale),
+                inverse=False,
             ).reshape(b, block_size, attn.num_heads, attn.head_dim)
 
-            kv_flat = attn.kv_norm(attn.kv_proj(x)).reshape(
-                b * block_size, 1, attn.head_dim
-            )
-            block_kv = _apply_paged_rope(
+            kv_flat = attn.kv_norm(kv_raw).reshape(b * block_size, 1, attn.head_dim)
+            block_kv = ops.dsv41_paged_rope(
                 kv_flat,
-                attn.rope,
-                rope_dim=attn.rope_dim,
-                pos=pos_flat,
-                single_offset=None,
+                pos_flat,
+                attn.rope._freqs,
+                scale=1.0,
+                mscale=float(attn.rope.mscale),
+                inverse=False,
             ).reshape(b, block_size, attn.head_dim)
             block_kv = _fake_quant_fp8(block_kv, 32)
 
@@ -593,16 +664,19 @@ class DSparkEmbeddedProposer:
                 .astype(x.dtype)
                 .reshape(b * block_size, attn.num_heads, attn.head_dim)
             )
-            out_flat = _apply_paged_rope(
+            out_flat = ops.dsv41_paged_rope(
                 out_flat,
-                attn.rope,
-                rope_dim=attn.rope_dim,
-                pos=pos_flat,
-                single_offset=None,
+                pos_flat,
+                attn.rope._freqs,
+                scale=1.0,
+                mscale=1.0 / float(attn.rope.mscale),
                 inverse=True,
             )
-            out_g = out_flat.reshape(b * block_size, attn.o_groups, 1, -1)
-            out_g = attn.o_a_proj(out_g, attn._group_ids)
+            out_g = apply_o_a_proj(
+                attn.o_a_proj,
+                out_flat.reshape(b * block_size, attn.o_groups, -1),
+                attn._group_ids,
+            )
             h = attn.o_b_proj(out_g.reshape(b, block_size, -1))
             if attn.sharding_group is not None and attn.sharding_group.size() > 1:
                 h = mx.distributed.all_sum(h, group=attn.sharding_group)
@@ -610,13 +684,23 @@ class DSparkEmbeddedProposer:
 
             ffn_pre, ffn_post, ffn_comb = layer.ffn_hc(streams)
             h = layer.mlp(
-                layer.post_attention_layernorm(collapse(streams, attn_pre)),
+                hc_collapse_rmsnorm(
+                    streams,
+                    attn_pre,
+                    layer.post_attention_layernorm.weight,
+                    eps=layer.post_attention_layernorm.eps,
+                ),
                 input_ids=None,
             )
             streams = _expand(h, streams, ffn_post, ffn_comb)
             pre_mix = ffn_pre
 
-        hidden = self.mtp.norm(collapse(streams, pre_mix))[:, :n_draft, :]
+        hidden = hc_collapse_rmsnorm(
+            streams,
+            pre_mix,
+            self.mtp.norm.weight,
+            eps=self.mtp.norm.eps,
+        )[:, :n_draft, :]
         return self._markov_readout(hidden, anchor_mx, n_draft=n_draft)
 
     def _markov_readout(

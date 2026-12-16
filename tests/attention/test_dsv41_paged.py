@@ -7,10 +7,13 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 import torch
 from mlx.utils import tree_flatten
+from mlx_lm.layers.moe import QuantizedSwitchLinear
+from mlx_lm.layers.rope import YarnRoPE
 from mlx_lm.models.deepseek_v41 import Model, ModelArgs
 from mlx_lm.models.deepseek_v41.engram import build_geometry
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
@@ -22,6 +25,7 @@ from vllm.v1.core.kv_cache_planning import (
 from tests.stub_runner import _grouping_config
 from vllm_metal.attention.context import clear_context, prepare_grouped
 from vllm_metal.attention.runtime.dsv41 import DSV41PagedAttentionRuntime, DSV41Plan
+from vllm_metal.metal import get_ops
 from vllm_metal.multimodal.deepseek_v41 import DeepseekV41MultimodalAdapter
 from vllm_metal.multimodal.feature_spec import (
     MultiModalFeatureSpec,
@@ -501,3 +505,402 @@ class TestDeepseekV41MultimodalAdapter:
             assert logits.shape == (1, len(ids_list), args.vocab_size)
         finally:
             clear_context()
+
+
+class TestDSV41FusedKernels:
+    def test_paged_rope_kv_norm_write_window_and_mla_inv_rope_parity(self) -> None:
+        ops = get_ops()
+        mx.random.seed(11)
+        rope = YarnRoPE(
+            dims=64,
+            traditional=True,
+            max_position_embeddings=2048,
+            base=160000.0,
+            scaling_factor=4.0,
+            mscale=1.2,
+            mscale_all_dim=1.0,
+        )
+        pos = mx.array([0, 3, 19, 45], dtype=mx.int32)
+
+        for head_dim, num_heads in ((512, 8), (128, 32)):
+            x = mx.random.normal((4, num_heads, head_dim)).astype(mx.bfloat16)
+            got_fwd = ops.dsv41_paged_rope(
+                x, pos, rope._freqs, scale=2.0, mscale=float(rope.mscale), inverse=False
+            )
+            tail = rope(
+                x[..., -64:].astype(mx.float32)[:, :, None, :],
+                offset=pos,
+                scale=2.0,
+                inverse=False,
+            )[:, :, 0, :].astype(mx.bfloat16)
+            ref_fwd = mx.concatenate([x[..., :-64], tail], axis=-1)
+            mx.eval(got_fwd, ref_fwd)
+            np.testing.assert_allclose(
+                np.asarray(got_fwd.astype(mx.float32)),
+                np.asarray(ref_fwd.astype(mx.float32)),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
+            got_inv = ops.dsv41_paged_rope(
+                x,
+                pos,
+                rope._freqs,
+                scale=1.0,
+                mscale=1.0 / float(rope.mscale),
+                inverse=True,
+            )
+            tail_inv = rope(
+                x[..., -64:].astype(mx.float32)[:, :, None, :],
+                offset=pos,
+                scale=1.0,
+                inverse=True,
+            )[:, :, 0, :].astype(mx.bfloat16)
+            ref_inv = mx.concatenate([x[..., :-64], tail_inv], axis=-1)
+            mx.eval(got_inv, ref_inv)
+            np.testing.assert_allclose(
+                np.asarray(got_inv.astype(mx.float32)),
+                np.asarray(ref_inv.astype(mx.float32)),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
+        # Float32 paged RoPE parity for compressor/indexer paths.
+        xf32 = mx.random.normal((4, 512)).astype(mx.float32)
+        got_f32 = ops.dsv41_paged_rope(
+            xf32,
+            pos,
+            rope._freqs,
+            scale=2.0,
+            mscale=float(rope.mscale),
+            inverse=False,
+        )
+        tail_f32 = rope(
+            xf32[..., -64:][:, None, None, :],
+            offset=pos,
+            scale=2.0,
+            inverse=False,
+        )[:, 0, 0, :]
+        ref_f32 = mx.concatenate([xf32[..., :-64], tail_f32], axis=-1)
+        mx.eval(got_f32, ref_f32)
+        np.testing.assert_allclose(
+            np.asarray(got_f32),
+            np.asarray(ref_f32),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+        # Fused RMSNorm + RoPE + MXFP8 window scatter parity.
+        kv_raw = mx.random.normal((4, 512)).astype(mx.bfloat16)
+        nw = mx.random.uniform(0.5, 1.5, shape=(512,)).astype(mx.bfloat16)
+        slots = mx.array([2, 7, 17, 29], dtype=mx.int32)
+        eps = 1e-6
+
+        win_fused = mx.zeros((4, 16, 528), dtype=mx.uint8)
+        win_fused = ops.dsv41_kv_norm_rope_write_window(
+            kv_raw, nw, win_fused, slots, pos, rope._freqs, eps, 1.0, float(rope.mscale)
+        )
+        win_ref = mx.zeros((4, 16, 528), dtype=mx.uint8)
+        normed = mx.fast.rms_norm(kv_raw, nw, eps)
+        tail_kv = rope(
+            normed[..., -64:].astype(mx.float32)[:, None, None, :],
+            offset=pos,
+            scale=1.0,
+            inverse=False,
+        )[:, 0, 0, :].astype(mx.bfloat16)
+        kv_ref = mx.concatenate([normed[..., :-64], tail_kv], axis=-1)
+        win_ref = ops.dsv41_write_window_cache(kv_ref, win_ref, slots)
+        mx.eval(win_fused, win_ref)
+        assert np.array_equal(np.asarray(win_fused), np.asarray(win_ref))
+
+        # Sparse MLA with in-epilogue inverse RoPE + auto heads_per_tg <= 2 for T > 8.
+        q_mla = mx.random.normal((10, 8, 512)).astype(mx.bfloat16)
+        sinks = mx.zeros((8,), dtype=mx.float32)
+        win_bt = mx.array([[0, 1]], dtype=mx.int32)
+        req_ids = mx.zeros((10,), dtype=mx.int32)
+        q_pos = mx.arange(10, dtype=mx.int32)
+        win_fill = ops.dsv41_write_window_cache(
+            mx.random.normal((10, 512)).astype(mx.bfloat16),
+            mx.zeros((2, 16, 528), dtype=mx.uint8),
+            q_pos,
+        )
+        mla_fused = ops.dsv41_paged_sparse_mla(
+            q_mla,
+            sinks,
+            win_fill,
+            win_bt,
+            req_ids,
+            q_pos,
+            128,
+            512**-0.5,
+            rope_freqs=rope._freqs,
+            rope_scale=1.0,
+            rope_inv_mscale=1.0 / float(rope.mscale),
+        )
+        mla_base = ops.dsv41_paged_sparse_mla(
+            q_mla,
+            sinks,
+            win_fill,
+            win_bt,
+            req_ids,
+            q_pos,
+            128,
+            512**-0.5,
+        )
+        mla_ref = ops.dsv41_paged_rope(
+            mla_base,
+            q_pos,
+            rope._freqs,
+            scale=1.0,
+            mscale=1.0 / float(rope.mscale),
+            inverse=True,
+        )
+        mx.eval(mla_fused, mla_ref)
+        np.testing.assert_allclose(
+            np.asarray(mla_fused.astype(mx.float32)),
+            np.asarray(mla_ref.astype(mx.float32)),
+            atol=5e-3,
+            rtol=5e-3,
+        )
+
+    def test_mxfp4_moe_kernels_non_aligned_and_paged_moe_parity(self) -> None:
+        from mlx_lm.models.deepseek_v41.layers import MoE
+
+        ops = get_ops()
+        mx.random.seed(23)
+        # Exercise E=16, T=7, k=4 (collisions), K=1152 (not divisible by 512), N=12 (edge TG).
+        t_tok, k_in, n_mid, d_out, num_exp, top_k = 7, 64, 1152, 12, 16, 4
+        x = mx.random.normal((t_tok, k_in)).astype(mx.bfloat16)
+
+        def _make_mxfp4_switch(e: int, out_d: int, in_d: int) -> QuantizedSwitchLinear:
+            mod = QuantizedSwitchLinear(
+                in_d, out_d, e, bias=False, group_size=32, bits=4, mode="mxfp4"
+            )
+            mod["weight"] = mx.random.randint(
+                0, 2**31 - 1, shape=(e, out_d, in_d // 8), dtype=mx.uint32
+            )
+            mod["scales"] = mx.random.randint(
+                122, 129, shape=(e, out_d, in_d // 32), dtype=mx.uint8
+            )
+            return mod
+
+        gp = _make_mxfp4_switch(num_exp, n_mid, k_in)
+        up = _make_mxfp4_switch(num_exp, n_mid, k_in)
+        dp = _make_mxfp4_switch(num_exp, d_out, n_mid)
+        inds = mx.array(
+            [[0, 2, 5, 0], [2, 2, 1, 7], [0, 3, 2, 5], [15, 0, 2, 4], [2, 5, 9, 12], [0, 1, 2, 3], [5, 5, 6, 7]],
+            dtype=mx.uint32,
+        )
+        scores = mx.random.uniform(0.1, 1.0, shape=(t_tok, top_k)).astype(mx.float32)
+
+        c_exp, c_pairs, p_to_out = ops.dsv41_moe_group_routes(inds, num_exp)
+        inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+            x, gp["weight"], gp["scales"], up["weight"], up["scales"], c_exp, c_pairs, top_k, 10.0
+        )
+        exp_out = ops.dsv41_mxfp4_moe_down(
+            inter, dp["weight"], dp["scales"], c_exp, c_pairs
+        )
+        shared_out = mx.random.normal((t_tok, d_out)).astype(mx.bfloat16)
+        got = ops.dsv41_moe_combine(exp_out, scores, p_to_out, shared_out=shared_out)
+
+        gp_f = mx.dequantize(
+            gp["weight"], gp["scales"], group_size=32, bits=4, mode="mxfp4", dtype=mx.float32
+        )
+        up_f = mx.dequantize(
+            up["weight"], up["scales"], group_size=32, bits=4, mode="mxfp4", dtype=mx.float32
+        )
+        dp_f = mx.dequantize(
+            dp["weight"], dp["scales"], group_size=32, bits=4, mode="mxfp4", dtype=mx.float32
+        )
+        xf = x.astype(mx.float32)
+        g_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, gp_f[inds]), None, 10.0)
+        u_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, up_f[inds]), -10.0, 10.0)
+        act_ref = (nn.silu(g_ref) * u_ref).astype(mx.bfloat16).astype(mx.float32)
+        routed_ref = mx.einsum("ten,tedn->ted", act_ref, dp_f[inds])
+        ref = mx.sum(routed_ref * scores[:, :, None], axis=1) + shared_out.astype(mx.float32)
+        mx.eval(got, ref)
+        np.testing.assert_allclose(
+            np.asarray(got), np.asarray(ref), atol=5e-2, rtol=3e-2
+        )
+
+        # Verify _PagedMoE wrapper dispatches identically when attached to MoE.
+        from vllm_metal.attention.runtime.dsv41 import _PagedMoE
+
+        tiny = _make_tiny_args(with_engram=False)
+        tiny.hidden_size = 64
+        tiny.moe_intermediate_size = 128
+        tiny.n_routed_experts = 8
+        tiny.num_experts_per_tok = 2
+        def _make_q_switch(e: int, out_d: int, in_d: int) -> QuantizedSwitchLinear:
+            mod = QuantizedSwitchLinear(
+                in_d, out_d, e, bias=False, group_size=32, bits=4, mode="mxfp4"
+            )
+            w = (mx.random.normal((e, out_d, in_d)) * 0.05).astype(mx.bfloat16)
+            qw, qs = mx.quantize(w, group_size=32, bits=4, mode="mxfp4")
+            mod["weight"], mod["scales"] = qw, qs
+            return mod
+
+        moe = MoE(tiny)
+        moe.experts.switch_mlp.gate_proj = _make_q_switch(8, 128, 64)
+        moe.experts.switch_mlp.up_proj = _make_q_switch(8, 128, 64)
+        moe.experts.switch_mlp.down_proj = _make_q_switch(8, 64, 128)
+        moe.gate.weight = mx.random.normal(moe.gate.weight.shape) * 0.05
+        moe.gate.e_score_correction_bias = (
+            mx.random.normal(moe.gate.e_score_correction_bias.shape) * 0.01
+        )
+        for attr, shape in (
+            ("gate_proj", (128, 64)),
+            ("up_proj", (128, 64)),
+            ("down_proj", (64, 128)),
+        ):
+            getattr(moe.shared_experts, attr).weight = (
+                mx.random.normal(shape) * 0.05
+            ).astype(mx.bfloat16)
+        x3 = mx.random.normal((1, 5, 64)).astype(mx.bfloat16)
+        ref_moe = moe(x3)
+        paged_moe = _PagedMoE(moe)
+        got_moe = paged_moe(x3)
+        mx.eval(ref_moe, got_moe)
+        np.testing.assert_allclose(
+            np.asarray(got_moe.astype(mx.float32)),
+            np.asarray(ref_moe.astype(mx.float32)),
+            atol=5e-3,
+            rtol=5e-3,
+        )
+
+    def test_indexer_candidate_and_mma_parity_including_mixed_request_tile(self) -> None:
+        ops = get_ops()
+        mx.random.seed(31)
+        num_blocks, block_entries, ratio = 16, 16, 1
+        max_entries = 96
+        full_cache = mx.zeros((num_blocks, block_entries, 356), dtype=mx.uint8)
+        ckv = mx.random.normal((max_entries, 512)).astype(mx.bfloat16)
+        ik = mx.random.normal((max_entries, 128)).astype(mx.bfloat16)
+        slots = mx.arange(max_entries, dtype=mx.int32)
+        full_cache = ops.dsv41_write_full_cache(ckv, ik, full_cache, slots)
+
+        # Two requests share a 16-row tile at row 10 -> exercises mixed-req fallback!
+        t_tok = 35
+        q = mx.random.normal((t_tok, 32, 128)).astype(mx.bfloat16)
+        weights = mx.random.uniform(0.0, 0.5, shape=(t_tok, 32)).astype(mx.float32)
+        bt = mx.array(
+            [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0]], dtype=mx.int32
+        )
+        req_ids = mx.array([0] * 10 + [1] * 25, dtype=mx.int32)
+        q_pos = mx.array(list(range(20, 30)) + list(range(40, 65)), dtype=mx.int32)
+
+        ref = ops.dsv41_paged_indexer_scores(
+            q, weights, full_cache, bt, req_ids, q_pos, ratio, max_entries
+        )
+        q_fp4 = ops.dsv41_quant_fp4_q(q)
+        mma = ops.dsv41_paged_indexer_scores_mma(
+            q_fp4, weights, full_cache, bt, req_ids, q_pos, ratio, max_entries
+        )
+        mx.eval(ref, mma)
+        ref_np = np.asarray(ref)
+        mma_np = np.asarray(mma)
+        assert np.array_equal(np.isfinite(ref_np), np.isfinite(mma_np))
+        finite = np.isfinite(ref_np)
+        np.testing.assert_allclose(mma_np[finite], ref_np[finite], atol=2e-2, rtol=1e-2)
+
+        # Candidate block scoring with cand_block_size=8 and -1 / out-of-window slots.
+        cand_blocks = mx.array(
+            np.tile(np.array([[0, 2, 5, -1]], dtype=np.int32), (t_tok, 1))
+        )
+        c_scores, c_entries = ops.dsv41_paged_indexer_candidate_scores(
+            q, weights, full_cache, bt, req_ids, q_pos, cand_blocks, ratio, 8, max_entries
+        )
+        mx.eval(c_scores, c_entries)
+        cs_np = np.asarray(c_scores)
+        ce_np = np.asarray(c_entries)
+        for ti in range(t_tok):
+            for ci in range(ce_np.shape[1]):
+                e = int(ce_np[ti, ci])
+                if e >= 0:
+                    np.testing.assert_allclose(cs_np[ti, ci], ref_np[ti, e], atol=1e-5)
+                else:
+                    assert cs_np[ti, ci] == -np.inf
+
+    def test_ced_causal_cone_skip_and_dense_prefix_cache_guard(self) -> None:
+        args = _make_tiny_args(with_engram=False)
+        # ced_start=3, num_hidden_layers=6, sliding_window=4 -> ced_tail=(6-3+1)*4 = 16.
+        args.sliding_window = 4
+        reference = Model(args)
+        _init_weights(reference, seed=53)
+        paged = Model(args)
+        _clone_weights(reference, paged)
+        runtime = _build_runtime(paged, block_size=16, max_len=128, num_blocks=64)
+
+        prompt = [int((i * 7 + 3) % 60) + 1 for i in range(36)]
+        ref_cache = reference.make_cache()
+        ref_chunk_logits = None
+        for lo, hi in ((0, 12), (12, 24), (24, 36)):
+            ref_chunk_logits = reference(
+                mx.array([prompt[lo:hi]], dtype=mx.int32), cache=ref_cache
+            )
+        assert ref_chunk_logits is not None
+        mx.eval(ref_chunk_logits)
+
+        bt = _alloc_tables(runtime, 0, 64)
+        chunks = [(0, 12, True), (12, 24, False), (24, 36, False)]
+        # (a) Dense prefix caching (retention=None) must disable CED skip across all chunks.
+        dense_logits = None
+        for lo, hi, _ in chunks:
+            prepare_grouped(
+                [],
+                [(bt, hi - lo, lo)],
+                runtime.kv_group_block_sizes(),
+                prefill_prompt_lens=(36,),
+                enable_prefix_caching=True,
+                prefix_cache_retention_interval=None,
+            )
+            try:
+                runtime.populate_step_context(req_ids=["r_dense"], ctx=runtime.context)
+                dense_logits = paged(mx.array([prompt[lo:hi]], dtype=mx.int32))
+                assert paged.model._last_dspark_ced_skipped is False
+                outs = [dense_logits]
+                runtime.extend_forward_eval_outputs(outs)
+                mx.eval(*outs)
+                runtime.materialize_pending_state()
+            finally:
+                clear_context()
+        assert dense_logits is not None
+
+        # (b) retention_interval=0: chunk [0..12) skips layers 3..5 (end=12 <= 36-16=20),
+        # while [12..24) and [24..36) run full stack and match non-CED bit-for-bit.
+        paged2 = Model(args)
+        _clone_weights(reference, paged2)
+        runtime2 = _build_runtime(paged2, block_size=16, max_len=128, num_blocks=64)
+        bt2 = _alloc_tables(runtime2, 0, 64)
+        last_logits = None
+        for lo, hi, expect_ced in chunks:
+            prepare_grouped(
+                [],
+                [(bt2, hi - lo, lo)],
+                runtime2.kv_group_block_sizes(),
+                prefill_prompt_lens=(36,),
+                enable_prefix_caching=True,
+                prefix_cache_retention_interval=0,
+            )
+            try:
+                runtime2.populate_step_context(req_ids=["r_ced"], ctx=runtime2.context)
+                last_logits = paged2(mx.array([prompt[lo:hi]], dtype=mx.int32))
+                assert bool(paged2.model._last_dspark_ced_skipped) is expect_ced
+                outs = [last_logits]
+                runtime2.extend_forward_eval_outputs(outs)
+                mx.eval(*outs)
+                runtime2.materialize_pending_state()
+            finally:
+                clear_context()
+
+        assert last_logits is not None
+        assert np.array_equal(
+            np.asarray(last_logits.view(mx.uint16)),
+            np.asarray(dense_logits.view(mx.uint16)),
+        )
+        np.testing.assert_allclose(
+            np.asarray(last_logits[0, -1].astype(mx.float32)),
+            np.asarray(ref_chunk_logits[0, -1].astype(mx.float32)),
+            atol=1e-2,
+            rtol=1e-2,
+        )

@@ -368,7 +368,8 @@ class MacRDMAExecutor(Executor):
         )
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
-        return self.collective_rpc("take_draft_token_ids", single_value=True)
+        assert self.driver_worker is not None
+        return self.driver_worker.take_draft_token_ids()
 
     def check_health(self) -> None:
         return

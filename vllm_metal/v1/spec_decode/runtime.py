@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from vllm_metal.metal import get_ops
 from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 
@@ -328,20 +329,21 @@ class SpeculativeDecodeController:
 
         # Exact speculative rejection verification for deterministic drafts under
         # stochastic sampling (temperature > 0, top_k, top_p).
-        sampled_token_ids = []
-        vocab = int(logits.shape[-1])
-        vocab_idx = mx.arange(vocab, dtype=mx.int32)
-        for (_, req_state), segment in zip(decode_reqs, decode_segments, strict=True):
+        sampled_token_ids: list[list[int]] = [[] for _ in decode_segments]
+        stoch_indices: list[int] = []
+        for idx, (req_item, segment) in enumerate(
+            zip(decode_reqs, decode_segments, strict=True)
+        ):
+            _, req_state = req_item
             sp = req_state.sampling_params
-            gen = getattr(req_state, "generator", None)
-            seg_logits = logits[
-                0, segment.start_row : segment.start_row + segment.num_query_tokens, :
-            ]
             if sp.temperature < GREEDY_TEMPERATURE_EPS:
+                seg_logits = logits[
+                    0, segment.start_row : segment.start_row + segment.num_query_tokens, :
+                ]
                 row_tokens_mx = mx.argmax(seg_logits, axis=-1)
                 mx.eval(row_tokens_mx)
                 row_tokens = row_tokens_mx.tolist()
-                output_ids = []
+                output_ids: list[int] = []
                 rejected = False
                 for draft_index, draft_token_id in enumerate(segment.draft_token_ids):
                     t_tok = int(row_tokens[draft_index])
@@ -353,27 +355,122 @@ class SpeculativeDecodeController:
                     break
                 if not rejected:
                     output_ids.append(int(row_tokens[len(segment.draft_token_ids)]))
-                sampled_token_ids.append(output_ids)
-                continue
+                sampled_token_ids[idx] = output_ids
+            else:
+                stoch_indices.append(idx)
 
-            probs = _filtered_target_probs(
-                seg_logits,
-                temperature=float(sp.temperature),
-                top_k=int(sp.top_k),
-                top_p=float(sp.top_p),
-            )
+        if not stoch_indices:
+            return sampled_token_ids
+
+        vocab = int(logits.shape[-1])
+        logits_2d = logits[0]
+        row_slices: list[mx.array] = []
+        row_temps: list[float] = []
+        row_topk: list[int] = []
+        row_topp: list[float] = []
+        row_minp: list[float] = []
+        draft_row_offsets: list[int] = []
+        draft_tok_flat: list[int] = []
+        bonus_row_offsets: list[int] = []
+        seg_row_spans: list[tuple[int, int, int]] = []
+        has_seeded = False
+        cur_row = 0
+
+        for idx in stoch_indices:
+            _, req_state = decode_reqs[idx]
+            segment = decode_segments[idx]
+            sp = req_state.sampling_params
+            if getattr(req_state, "generator", None) is not None:
+                has_seeded = True
             k_draft = len(segment.draft_token_ids)
-            draft_arr = mx.array(segment.draft_token_ids, dtype=mx.int32)
-            p_drafts_mx = mx.take_along_axis(
-                probs[:k_draft], draft_arr[:, None], axis=-1
-            )[:, 0]
-            mx.eval(probs, p_drafts_mx)
-            p_drafts = p_drafts_mx.tolist()
+            n_rows = segment.num_query_tokens
+            row_slices.append(logits_2d[segment.start_row : segment.start_row + n_rows])
+            temp_f = float(sp.temperature)
+            tk = int(sp.top_k)
+            tk = tk if 0 < tk < vocab else 0
+            tp = float(sp.top_p)
+            row_temps.extend([temp_f] * n_rows)
+            row_topk.extend([tk] * n_rows)
+            row_topp.extend([tp] * n_rows)
+            row_minp.extend([0.0] * n_rows)
+            for j, d_tok in enumerate(segment.draft_token_ids):
+                draft_row_offsets.append(cur_row + j)
+                draft_tok_flat.append(int(d_tok))
+            bonus_row_offsets.append(cur_row + k_draft)
+            seg_row_spans.append((idx, cur_row, len(draft_row_offsets) - k_draft))
+            cur_row += n_rows
 
+        packed_logits = row_slices[0] if len(row_slices) == 1 else mx.concatenate(row_slices, axis=0)
+        filtered = get_ops().sampling_filter(
+            packed_logits,
+            mx.array(row_temps, dtype=mx.float32),
+            mx.array(row_topk, dtype=mx.int32),
+            mx.array(row_topp, dtype=mx.float32),
+            mx.array(row_minp, dtype=mx.float32),
+        )
+        probs = mx.softmax(filtered, axis=-1)
+
+        draft_idx_arr = mx.array(draft_row_offsets, dtype=mx.int32)
+        draft_tok_arr = mx.array(draft_tok_flat, dtype=mx.int32)
+        probs_draft = probs[draft_idx_arr]
+        p_accept_mx = mx.take_along_axis(
+            probs_draft, draft_tok_arr[:, None], axis=-1
+        )[:, 0]
+
+        if not has_seeded:
+            n_draft_rows = len(draft_row_offsets)
+            res_probs = probs_draft
+            res_probs[mx.arange(n_draft_rows, dtype=mx.int32), draft_tok_arr] = 0.0
+            res_sum_mx = mx.sum(res_probs, axis=-1)
+            res_logits = mx.where(
+                res_probs > 0.0, mx.log(mx.maximum(res_probs, 1e-38)), -1e9
+            )
+            res_draws_mx = mx.random.categorical(res_logits)
+
+            bonus_probs = probs[mx.array(bonus_row_offsets, dtype=mx.int32)]
+            bonus_logits = mx.where(
+                bonus_probs > 0.0, mx.log(mx.maximum(bonus_probs, 1e-38)), -1e9
+            )
+            bonus_draws_mx = mx.random.categorical(bonus_logits)
+
+            mx.eval(p_accept_mx, res_sum_mx, res_draws_mx, bonus_draws_mx)
+            p_accept_host = p_accept_mx.tolist()
+            res_sum_host = res_sum_mx.tolist()
+            res_draws_host = res_draws_mx.tolist()
+            bonus_draws_host = bonus_draws_mx.tolist()
+
+            for s_pos, (idx, _, d_base) in enumerate(seg_row_spans):
+                segment = decode_segments[idx]
+                output_ids = []
+                rejected = False
+                for j, draft_token_id in enumerate(segment.draft_token_ids):
+                    p_accept = float(p_accept_host[d_base + j])
+                    if _rand_uniform(None) < p_accept:
+                        output_ids.append(draft_token_id)
+                        continue
+                    if 1.0 - p_accept <= 1e-12 or float(res_sum_host[d_base + j]) <= 1e-12:
+                        output_ids.append(draft_token_id)
+                    else:
+                        output_ids.append(int(res_draws_host[d_base + j]))
+                    rejected = True
+                    break
+                if not rejected:
+                    output_ids.append(int(bonus_draws_host[s_pos]))
+                sampled_token_ids[idx] = output_ids
+            return sampled_token_ids
+
+        vocab_idx = mx.arange(vocab, dtype=mx.int32)
+        mx.eval(probs, p_accept_mx)
+        p_accept_host = p_accept_mx.tolist()
+        for s_pos, (idx, r_base, d_base) in enumerate(seg_row_spans):
+            _, req_state = decode_reqs[idx]
+            segment = decode_segments[idx]
+            gen = getattr(req_state, "generator", None)
+            k_draft = len(segment.draft_token_ids)
             output_ids = []
             rejected = False
-            for draft_index, draft_token_id in enumerate(segment.draft_token_ids):
-                p_accept = float(p_drafts[draft_index])
+            for j, draft_token_id in enumerate(segment.draft_token_ids):
+                p_accept = float(p_accept_host[d_base + j])
                 if _rand_uniform(gen) < p_accept:
                     output_ids.append(draft_token_id)
                     continue
@@ -381,20 +478,18 @@ class SpeculativeDecodeController:
                     output_ids.append(draft_token_id)
                 else:
                     row_res = mx.where(
-                        vocab_idx != draft_token_id, probs[draft_index], 0.0
+                        vocab_idx != draft_token_id, probs[r_base + j], 0.0
                     )
                     res_sum = float(mx.sum(row_res).item())
                     if res_sum <= 1e-12:
                         output_ids.append(draft_token_id)
                     else:
-                        output_ids.append(
-                            _sample_from_prob_row(row_res / res_sum, gen)
-                        )
+                        output_ids.append(_sample_from_prob_row(row_res / res_sum, gen))
                 rejected = True
                 break
             if not rejected:
-                output_ids.append(_sample_from_prob_row(probs[k_draft], gen))
-            sampled_token_ids.append(output_ids)
+                output_ids.append(_sample_from_prob_row(probs[r_base + k_draft], gen))
+            sampled_token_ids[idx] = output_ids
 
         return sampled_token_ids
 

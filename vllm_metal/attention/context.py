@@ -167,6 +167,10 @@ class PagedAttentionContext:
     # Per-row Llama 4 query scale memo keyed by (beta, original_max); every
     # scaled layer of this forward shares it (``impls.sdpa.llama4_query_scale``).
     llama4_query_scales: dict[tuple[float, int], Any] = field(default_factory=dict)
+    # Per-prefill total prompt length and prefix-caching config for exact causal-cone skips.
+    prefill_prompt_lens: tuple[int, ...] = ()
+    enable_prefix_caching: bool = False
+    prefix_cache_retention_interval: int | None = None
 
 
 def set_context(ctx: PagedAttentionContext) -> None:
@@ -241,6 +245,9 @@ def prepare_grouped(
     *,
     tq_prefill_workspace_bytes: int = 0,
     all_rows_consumed: bool = False,
+    prefill_prompt_lens: Sequence[int] | None = None,
+    enable_prefix_caching: bool = False,
+    prefix_cache_retention_interval: int | None = None,
 ) -> None:
     """Compute metadata for every scheduler KV-cache group in one forward pass.
 
@@ -375,6 +382,13 @@ def prepare_grouped(
             kv_groups=kv_groups,
             tq_prefill_workspace_bytes=tq_prefill_workspace_bytes,
             all_rows_consumed=all_rows_consumed,
+            prefill_prompt_lens=(
+                tuple(int(x) for x in prefill_prompt_lens)
+                if prefill_prompt_lens is not None
+                else ()
+            ),
+            enable_prefix_caching=bool(enable_prefix_caching),
+            prefix_cache_retention_interval=prefix_cache_retention_interval,
         )
     )
 

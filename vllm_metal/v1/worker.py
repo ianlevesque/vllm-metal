@@ -346,6 +346,9 @@ class MetalWorker(WorkerBase):
         set_random_seed(self.model_config.seed)
         start = time.perf_counter()
         self.model_runner.warm_up()
+        gc.collect()
+        # Reduce Python GC pause spikes during decode steps once steady-state objects exist.
+        gc.set_threshold(100_000, 50, 50)
         return CompilationTimes(language_model=time.perf_counter() - start, encoder=0.0)
 
     def reset_mm_cache(self) -> None:

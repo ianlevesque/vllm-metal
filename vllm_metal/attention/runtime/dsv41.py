@@ -5,10 +5,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import functools
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -20,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
 )
 
+from vllm_metal import envs
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.runtime.base import PagedAttentionRuntimeBase
@@ -29,6 +32,19 @@ WINDOW_SLOT_BYTES = 528
 FULL_ENTRY_BYTES = 356
 COMPRESS_HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
+_INDEXER_SCORE_CHUNK_ROWS = 1024
+_MOE_CUSTOM_MAX_TOKENS = 64
+_MOE_CUSTOM_MAX_ROUTES = 512
+_MOE_CUSTOM_MAX_EXPERTS = 512
+
+
+@functools.cache
+def _dsv41_mlx_modules() -> tuple[Any, Any, Any]:
+    from mlx_lm.layers import moe as moe_layers
+    from mlx_lm.models.deepseek_v41 import kernels as dsv41_kernels
+    from mlx_lm.models.deepseek_v41 import layers as dsv41_layers
+
+    return dsv41_kernels, dsv41_layers, moe_layers
 
 
 @dataclass(frozen=True)
@@ -196,7 +212,9 @@ class _PagedTextModel(nn.Module):
         h = inputs_embeds if inputs_embeds is not None else inner.embed_tokens(inputs)
         batch, length, _ = h.shape
         args = inner.args
+        k_mod, _, _ = _dsv41_mlx_modules()
 
+        inner._last_dspark_ced_skipped = False
         streams = mx.broadcast_to(
             h[:, :, None, :], (batch, length, args.hc_mult, args.hidden_size)
         )
@@ -213,7 +231,75 @@ class _PagedTextModel(nn.Module):
         captured_aux: list[mx.array] = []
         dummy_window_idx = mx.zeros((batch, length, 0), dtype=mx.int32)
 
+        kv_sources = tuple(getattr(args, "kv_source_layer_ids", ()))
+        engram_ids = tuple(getattr(args, "engram_layer_ids", ()))
+        ced_start = max(kv_sources) if kv_sources else -1
+        ced_tail = (
+            (int(args.num_hidden_layers) - ced_start)
+            + max(int(getattr(args, "num_nextn_predict_layers", 0)), 0)
+            + 1
+        ) * int(args.sliding_window)
+        ctx = runtime.context
+        prefill_spans = ctx.request_spans[ctx.num_decode_requests :]
+        ced_eligible = (
+            ced_start >= 0
+            and ced_start < int(args.num_hidden_layers)
+            and all(eid < ced_start for eid in engram_ids)
+            and ctx.num_decode_requests == 0
+            and bool(prefill_spans)
+            and not ctx.all_rows_consumed
+            and len(ctx.prefill_prompt_lens) == len(prefill_spans)
+            and (
+                not ctx.enable_prefix_caching
+                or ctx.prefix_cache_retention_interval is not None
+            )
+        )
+        if ced_eligible:
+            interval = (
+                int(ctx.prefix_cache_retention_interval)
+                if ctx.enable_prefix_caching
+                and ctx.prefix_cache_retention_interval is not None
+                else 0
+            )
+            for (_, start_pos, tok_lo, tok_hi), prompt_len in zip(
+                prefill_spans, ctx.prefill_prompt_lens, strict=True
+            ):
+                end_pos = start_pos + (tok_hi - tok_lo)
+                if end_pos > prompt_len - ced_tail:
+                    ced_eligible = False
+                    break
+                if interval > 0:
+                    next_ret = ((start_pos // interval) + 1) * interval
+                    if end_pos > next_ret - ced_tail:
+                        ced_eligible = False
+                        break
+
         for layer in inner.pipeline_layers:
+            if ced_eligible and layer.layer_idx == ced_start:
+                if (
+                    layer.engram is not None
+                    and inputs is not None
+                    and inner._engram_token_map is not None
+                ):
+                    streams = layer.engram(
+                        streams,
+                        inputs,
+                        step_cache,
+                        token_map=inner._engram_token_map,
+                    )
+                attn_wrapper = layer.self_attn
+                if isinstance(attn_wrapper, _PagedAttention) and attn_wrapper.inner.is_kv_source:
+                    normed = k_mod.hc_collapse_rmsnorm(
+                        streams,
+                        pre_mix,
+                        layer.input_layernorm.weight,
+                        eps=layer.input_layernorm.eps,
+                    )
+                    attn_wrapper._compress_and_write_full(normed[0], shared)
+                    inner._last_dspark_aux = []
+                    inner._last_dspark_ced_skipped = True
+                    return mx.zeros((batch, length, args.hidden_size), dtype=h.dtype)
+
             streams, pre_mix = layer(
                 streams,
                 pre_mix,
@@ -227,10 +313,115 @@ class _PagedTextModel(nn.Module):
             )
         inner._last_dspark_aux = captured_aux
 
-        from mlx_lm.models.deepseek_v41.layers import collapse
+        return k_mod.hc_collapse_rmsnorm(
+            streams,
+            pre_mix,
+            inner.norm.weight,
+            eps=inner.norm.eps,
+        )
 
-        out = collapse(streams, pre_mix)
-        return inner.norm(out)
+
+class _PagedMoE(nn.Module):
+    """Paged replacement dispatching small batches via custom MXFP4 MoE Metal kernels."""
+
+    def __init__(self, inner: nn.Module) -> None:
+        super().__init__()
+        self.inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            if "inner" not in self:
+                raise
+            return getattr(self["inner"], name)
+
+    def __call__(
+        self, x: mx.array, input_ids: mx.array | None = None
+    ) -> mx.array:
+        inner = self.inner
+        shape = x.shape
+        t_tokens = int(np.prod(shape[:-1])) if len(shape) > 1 else 1
+        if t_tokens <= 0 or t_tokens > _MOE_CUSTOM_MAX_TOKENS:
+            return inner(x, input_ids=input_ids)
+
+        _, l_mod, m_mod = _dsv41_mlx_modules()
+        experts = getattr(inner, "experts", None)
+        if type(experts) is not l_mod.Experts or not hasattr(experts, "switch_mlp"):
+            return inner(x, input_ids=input_ids)
+        switch_mlp = experts.switch_mlp
+        gp = getattr(switch_mlp, "gate_proj", None)
+        up = getattr(switch_mlp, "up_proj", None)
+        dp = getattr(switch_mlp, "down_proj", None)
+        qswitch_cls = m_mod.QuantizedSwitchLinear
+        if not (
+            isinstance(gp, qswitch_cls)
+            and isinstance(up, qswitch_cls)
+            and isinstance(dp, qswitch_cls)
+            and gp.mode == "mxfp4"
+            and up.mode == "mxfp4"
+            and dp.mode == "mxfp4"
+            and gp.bits == 4
+            and up.bits == 4
+            and dp.bits == 4
+            and gp.group_size == 32
+            and up.group_size == 32
+            and dp.group_size == 32
+            and "biases" not in gp
+            and "biases" not in up
+            and "biases" not in dp
+            and gp.global_scale is None
+            and up.global_scale is None
+            and dp.global_scale is None
+        ):
+            return inner(x, input_ids=input_ids)
+
+        num_experts = int(gp["weight"].shape[0])
+        top_k = int(inner.gate.top_k)
+        in_dim = int(inner.dim)
+        inter_dim = int(gp["weight"].shape[1])
+        if (
+            t_tokens * top_k > _MOE_CUSTOM_MAX_ROUTES
+            or num_experts > _MOE_CUSTOM_MAX_EXPERTS
+            or (in_dim % 32) != 0
+            or (inter_dim % 32) != 0
+        ):
+            return inner(x, input_ids=input_ids)
+
+        flat = x.reshape(-1, in_dim)
+        indices, weights = inner.gate(flat, input_ids=input_ids)
+        limit = float(getattr(switch_mlp.activation, "limit", 0.0))
+
+        ops = get_ops()
+        c_exp, c_pairs, p_to_out = ops.dsv41_moe_group_routes(indices, num_experts)
+        inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+            flat,
+            gp["weight"],
+            gp["scales"],
+            up["weight"],
+            up["scales"],
+            c_exp,
+            c_pairs,
+            top_k,
+            limit,
+        )
+        expert_out = ops.dsv41_mxfp4_moe_down(
+            inter,
+            dp["weight"],
+            dp["scales"],
+            c_exp,
+            c_pairs,
+        )
+        shared_out = inner.shared_experts(flat)
+        out = ops.dsv41_moe_combine(
+            expert_out,
+            weights,
+            p_to_out,
+            shared_out=shared_out,
+        )
+        if inner.sharding_group is not None and inner.sharding_group.size() > 1:
+            out = mx.distributed.all_sum(out, group=inner.sharding_group)
+        return out.reshape(shape).astype(x.dtype)
 
 
 class _PagedAttention(nn.Module):
@@ -279,29 +470,54 @@ class _PagedAttention(nn.Module):
             return mx.zeros_like(x)
 
         x_2d = x[0]
-        req_ids_per_tok, query_pos, max_end_pos, single_offset = runtime._token_meta()
+        _, l_mod, _ = _dsv41_mlx_modules()
+        req_ids_per_tok, query_pos, max_end_pos, _ = runtime._token_meta()
+        rope_scale = 1.0
+        rope_mscale = float(attn.rope.mscale)
+        rope_freqs = attn.rope._freqs
 
-        # 1. Q & window KV projection + interleaved RoPE
-        q_residual = attn.q_a_norm(attn.q_a_proj(x_2d))
+        # 1. Q & window KV projection + fused YarnRoPE & MXFP8 window scatter
+        fused_qk = getattr(attn, "_q_a_kv_fused", None)
+        if fused_qk is not None:
+            qkv = mx.quantized_matmul(
+                x_2d,
+                fused_qk.weight,
+                fused_qk.scales,
+                transpose=True,
+                group_size=fused_qk.group_size,
+                bits=fused_qk.bits,
+                mode=fused_qk.mode,
+            )
+            q_raw = qkv[..., : attn.q_lora_rank]
+            kv_raw = qkv[..., attn.q_lora_rank :]
+        else:
+            q_raw = attn.q_a_proj(x_2d)
+            kv_raw = attn.kv_proj(x_2d)
+
+        q_residual = attn.q_a_norm(q_raw)
         q = attn.q_b_proj(q_residual).reshape(t_count, attn.num_heads, attn.head_dim)
-        q = _apply_paged_rope(
-            q, attn.rope, rope_dim=attn.rope_dim, pos=query_pos, single_offset=single_offset
+        q = ops.dsv41_paged_rope(
+            q.astype(runtime.dtype),
+            query_pos,
+            rope_freqs,
+            scale=rope_scale,
+            mscale=rope_mscale,
+            inverse=False,
         )
-
-        kv = attn.kv_norm(attn.kv_proj(x_2d))[:, None, :]
-        kv = _apply_paged_rope(
-            kv,
-            attn.rope,
-            rope_dim=attn.rope_dim,
-            pos=query_pos,
-            single_offset=single_offset,
-        )[:, 0, :]
 
         win_group = runtime._groups[runtime.plan.window_name(self.layer_id)]
         win_slot_mapping, win_block_tables = runtime._group_meta(win_group)
         win_view = runtime.window_views[self.layer_id]
-        updated_win = ops.dsv41_write_window_cache(
-            kv.astype(runtime.dtype), win_view, win_slot_mapping
+        updated_win = ops.dsv41_kv_norm_rope_write_window(
+            kv_raw.astype(runtime.dtype),
+            attn.kv_norm.weight,
+            win_view,
+            win_slot_mapping,
+            query_pos,
+            rope_freqs,
+            float(attn.kv_norm.eps),
+            rope_scale=rope_scale,
+            mscale=rope_mscale,
         )
         runtime.window_views[self.layer_id] = updated_win
 
@@ -320,16 +536,16 @@ class _PagedAttention(nn.Module):
                     query_pos=query_pos,
                     req_ids_per_tok=req_ids_per_tok,
                     max_end_pos=max_end_pos,
-                    single_offset=single_offset,
+                    single_offset=None,
                     shared=shared,
                 )
             full_cache = shared.get("full_cache")
             full_block_tables = shared.get("full_block_tables")
             topk_indices = shared.get("topk_idx")
 
-        # 3. Paged sparse MLA with sink + MXFP8 window + FP4 compressed top-k
+        # 3. Paged sparse MLA with sink + MXFP8 window + FP4 compressed top-k + inv RoPE epilogue
         out = ops.dsv41_paged_sparse_mla(
-            q.astype(runtime.dtype),
+            q,
             attn.sinks.astype(mx.float32),
             updated_win,
             win_block_tables,
@@ -340,17 +556,15 @@ class _PagedAttention(nn.Module):
             full_cache=full_cache,
             full_block_tables=full_block_tables,
             topk_indices=topk_indices,
-        )
-        out = _apply_paged_rope(
-            out,
-            attn.rope,
-            rope_dim=attn.rope_dim,
-            pos=query_pos,
-            single_offset=single_offset,
-            inverse=True,
+            rope_freqs=rope_freqs,
+            rope_scale=rope_scale,
+            rope_inv_mscale=1.0 / rope_mscale,
         ).astype(x_2d.dtype)
-        out_grouped = out.reshape(t_count, attn.o_groups, 1, -1)
-        out_grouped = attn.o_a_proj(out_grouped, attn._group_ids)
+        out_grouped = l_mod.apply_o_a_proj(
+            attn.o_a_proj,
+            out.reshape(t_count, attn.o_groups, -1),
+            attn._group_ids,
+        )
         result = attn.o_b_proj(out_grouped.reshape(1, t_count, -1))
         if attn.sharding_group is not None and attn.sharding_group.size() > 1:
             result = mx.distributed.all_sum(result, group=attn.sharding_group)
@@ -381,19 +595,31 @@ class _PagedAttention(nn.Module):
             )
 
         if ratio == 1:
-            entry_pos_list: list[int] = []
-            entry_slot_list: list[int] = []
-            single_req = len(spans) == 1
+            entry_pos_parts: list[np.ndarray] = []
+            entry_slot_parts: list[np.ndarray] = []
             for seg_idx, req_start, tok_lo, tok_hi in spans:
-                bt = full_group.block_tables[seg_idx]
-                for abs_p in range(req_start, req_start + (tok_hi - tok_lo)):
-                    entry_pos_list.append(abs_p)
-                    blk = bt[abs_p // entries_per_block]
-                    entry_slot_list.append(blk * entries_per_block + (abs_p % entries_per_block))
+                seg_len = tok_hi - tok_lo
+                if seg_len <= 0:
+                    continue
+                pos_np = np.arange(req_start, req_start + seg_len, dtype=np.int32)
+                bt_np = np.asarray(full_group.block_tables[seg_idx], dtype=np.int32)
+                slots_np = (
+                    bt_np[pos_np // entries_per_block] * entries_per_block
+                    + (pos_np % entries_per_block)
+                )
+                entry_pos_parts.append(pos_np)
+                entry_slot_parts.append(slots_np)
             latent = comp.kv_norm(comp.kv_proj(x_2d))
-            entry_pos = mx.array(entry_pos_list, dtype=mx.int32)
-            entry_slots = mx.array(entry_slot_list, dtype=mx.int32)
-            single_entry_off = entry_pos_list[0] if (single_req and entry_pos_list) else None
+            entry_pos = (
+                mx.array(np.concatenate(entry_pos_parts), dtype=mx.int32)
+                if entry_pos_parts
+                else mx.zeros((0,), dtype=mx.int32)
+            )
+            entry_slots = (
+                mx.array(np.concatenate(entry_slot_parts), dtype=mx.int32)
+                if entry_slot_parts
+                else mx.zeros((0,), dtype=mx.int32)
+            )
         else:
             if ratio != 2:
                 raise NotImplementedError(
@@ -405,9 +631,8 @@ class _PagedAttention(nn.Module):
 
             pair_kvs: list[mx.array] = []
             pair_gates: list[mx.array] = []
-            entry_pos_list = []
-            entry_slot_list = []
-            single_entry_off = None
+            entry_pos_parts = []
+            entry_slot_parts = []
 
             for r_idx, (seg_idx, req_start, tok_lo, tok_hi) in enumerate(spans):
                 req_id = step_req_ids[r_idx]
@@ -415,7 +640,7 @@ class _PagedAttention(nn.Module):
                 even_cache = runtime._even_proj_by_req.setdefault(key, {})
                 seg_len = tok_hi - tok_lo
                 req_end = req_start + seg_len
-                bt = full_group.block_tables[seg_idx]
+                bt_np = np.asarray(full_group.block_tables[seg_idx], dtype=np.int32)
 
                 kv_r = kv_all[tok_lo:tok_hi]
                 gate_r = gate_all[tok_lo:tok_hi]
@@ -427,14 +652,14 @@ class _PagedAttention(nn.Module):
                     even_cache.pop(stale_pos, None)
 
                 keep_from = max(req_start, req_end - 8)
-                for local_i in range(seg_len):
-                    abs_p = req_start + local_i
-                    if abs_p % 2 == 0 and abs_p >= keep_from:
-                        kv_row = kv_r[local_i]
-                        gate_row = gate_r[local_i]
-                        even_cache[abs_p] = (kv_row, gate_row)
-                        runtime._pending_eval_arrays.append(kv_row)
-                        runtime._pending_eval_arrays.append(gate_row)
+                first_kept = keep_from + (keep_from % 2)
+                for abs_p in range(first_kept, req_end, 2):
+                    local_i = abs_p - req_start
+                    kv_row = kv_r[local_i]
+                    gate_row = gate_r[local_i]
+                    even_cache[abs_p] = (kv_row, gate_row)
+                    runtime._pending_eval_arrays.append(kv_row)
+                    runtime._pending_eval_arrays.append(gate_row)
 
                 if req_start % 2 == 1:
                     prev_pair = even_cache.get(req_start - 1)
@@ -458,53 +683,76 @@ class _PagedAttention(nn.Module):
                     pair_gates.append(
                         gate_seq[:usable].reshape(num_pairs, 2, COMPRESS_HEAD_DIM)
                     )
-                    for e in range(first_entry, first_entry + num_pairs):
-                        entry_pos_list.append(e)
-                        blk = bt[e // entries_per_block]
-                        entry_slot_list.append(
-                            blk * entries_per_block + (e % entries_per_block)
-                        )
+                    e_np = np.arange(first_entry, first_entry + num_pairs, dtype=np.int32)
+                    slots_np = (
+                        bt_np[e_np // entries_per_block] * entries_per_block
+                        + (e_np % entries_per_block)
+                    )
+                    entry_pos_parts.append(e_np)
+                    entry_slot_parts.append(slots_np)
 
             if pair_kvs:
-                pkv = mx.concatenate(pair_kvs, axis=0)
-                pgate = mx.concatenate(pair_gates, axis=0)
+                pkv = pair_kvs[0] if len(pair_kvs) == 1 else mx.concatenate(pair_kvs, axis=0)
+                pgate = (
+                    pair_gates[0]
+                    if len(pair_gates) == 1
+                    else mx.concatenate(pair_gates, axis=0)
+                )
                 pooled = mx.sum(pkv * mx.softmax(pgate, axis=1), axis=1).astype(x_2d.dtype)
                 latent = comp.kv_norm(pooled)
-                entry_pos = mx.array(entry_pos_list, dtype=mx.int32)
-                entry_slots = mx.array(entry_slot_list, dtype=mx.int32)
-                if len(spans) == 1:
-                    single_entry_off = entry_pos_list[0]
+                entry_pos = mx.array(np.concatenate(entry_pos_parts), dtype=mx.int32)
+                entry_slots = mx.array(np.concatenate(entry_slot_parts), dtype=mx.int32)
             else:
                 latent = None
                 entry_pos = None
                 entry_slots = None
 
         full_view = runtime.full_views[full_idx]
-        if latent is not None and entry_pos is not None and entry_slots is not None:
+        ops = get_ops()
+        if (
+            latent is not None
+            and entry_pos is not None
+            and entry_slots is not None
+            and int(latent.shape[0]) > 0
+        ):
             m_count = int(latent.shape[0])
-            latent_roped = _apply_paged_rope(
-                latent[:, None, :],
-                attn.rope,
-                rope_dim=attn.rope_dim,
-                pos=entry_pos,
-                single_offset=single_entry_off,
+            rope_freqs = attn.rope._freqs
+            rope_mscale = float(attn.rope.mscale)
+            comp_dt = mx.float32 if latent.dtype == mx.float32 else runtime.dtype
+            latent_roped = ops.dsv41_paged_rope(
+                latent.astype(comp_dt),
+                entry_pos,
+                rope_freqs,
                 scale=float(ratio),
-            )[:, 0, :]
+                mscale=rope_mscale,
+                inverse=False,
+            )
             if attn.is_index_source:
                 k_raw = attn.indexer.k_norm(attn.indexer.k_proj(latent))
-                index_k = _apply_paged_rope(
-                    k_raw[:, None, :],
-                    attn.rope,
-                    rope_dim=attn.rope_dim,
-                    pos=entry_pos,
-                    single_offset=single_entry_off,
+                k_dt = mx.float32 if k_raw.dtype == mx.float32 else runtime.dtype
+                index_k = ops.dsv41_paged_rope(
+                    k_raw.astype(k_dt),
+                    entry_pos,
+                    rope_freqs,
                     scale=float(ratio),
-                )[:, 0, :]
+                    mscale=rope_mscale,
+                    inverse=False,
+                )
+                write_dt = (
+                    mx.float32
+                    if (
+                        latent_roped.dtype == mx.float32
+                        or index_k.dtype == mx.float32
+                    )
+                    else runtime.dtype
+                )
+                latent_roped = latent_roped.astype(write_dt)
+                index_k = index_k.astype(write_dt)
             else:
-                index_k = mx.zeros((m_count, INDEX_HEAD_DIM), dtype=latent.dtype)
-            full_view = get_ops().dsv41_write_full_cache(
+                index_k = mx.zeros((m_count, INDEX_HEAD_DIM), dtype=latent_roped.dtype)
+            full_view = ops.dsv41_write_full_cache(
                 latent_roped,
-                index_k.astype(latent_roped.dtype),
+                index_k,
                 full_view,
                 entry_slots,
             )
@@ -513,6 +761,8 @@ class _PagedAttention(nn.Module):
         shared["full_cache"] = full_view
         shared["full_block_tables"] = full_req_bt
         shared["full_ratio"] = ratio
+        shared["cand_blocks"] = None
+        shared["cand_block_size"] = 0
 
     def _run_indexer(
         self,
@@ -525,6 +775,7 @@ class _PagedAttention(nn.Module):
         single_offset: int | None,
         shared: dict[str, Any],
     ) -> None:
+        del single_offset
         attn = self.inner
         indexer = attn.indexer
         t_count = int(x_2d.shape[0])
@@ -535,66 +786,162 @@ class _PagedAttention(nn.Module):
         if full_cache is None or full_bt is None or max_entries <= 0:
             shared["topk_idx"] = mx.zeros((t_count, 0), dtype=mx.int32)
             if indexer.is_candidate_source and indexer.candidate_topk_blocks > 0:
-                shared["candidates"] = None
+                shared["cand_blocks"] = None
+                shared["cand_block_size"] = 0
             return
 
+        ops = get_ops()
         iq = indexer.q_b_proj(q_residual).reshape(
             t_count, indexer.num_heads, indexer.head_dim
         )
-        iq = _apply_paged_rope(
-            iq,
-            attn.rope,
-            rope_dim=indexer.rope_dim,
-            pos=query_pos,
-            single_offset=single_offset,
+        iq = ops.dsv41_paged_rope(
+            iq.astype(self.runtime.dtype),
+            query_pos,
+            attn.rope._freqs,
+            scale=1.0,
+            mscale=float(attn.rope.mscale),
+            inverse=False,
         )
         weights = indexer.weights_proj(x_2d).astype(mx.float32) * (
             (indexer.num_heads**-0.5) * (indexer.head_dim**-0.5)
         )
-        scores = get_ops().dsv41_paged_indexer_scores(
-            iq.astype(self.runtime.dtype),
-            weights,
-            full_cache,
-            full_bt,
-            req_ids_per_tok,
-            query_pos,
-            attn.ratio,
-            max_entries,
-        )
 
-        lens = ((query_pos + 1) // attn.ratio)[:, None]
-        candidates = shared.get("candidates")
-        if indexer.is_candidate_source and indexer.candidate_topk_blocks > 0:
-            block = indexer.candidate_block_size
-            pad = (-scores.shape[-1]) % block
-            padded = (
-                mx.pad(scores, [(0, 0), (0, pad)], constant_values=-mx.inf)
-                if pad
-                else scores
+        cand_blocks = shared.get("cand_blocks")
+        cand_block_size = int(shared.get("cand_block_size", 0))
+        if (
+            not indexer.is_candidate_source
+            and cand_blocks is not None
+            and cand_block_size > 0
+        ):
+            k_blocks = int(cand_blocks.shape[1])
+            total_cand = k_blocks * cand_block_size
+            k = min(indexer.index_topk, total_cand, max_entries)
+            if k <= 0:
+                shared["topk_idx"] = mx.zeros((t_count, 0), dtype=mx.int32)
+                return
+            chunk_rows = (
+                _INDEXER_SCORE_CHUNK_ROWS
+                if (t_count > _INDEXER_SCORE_CHUNK_ROWS and total_cand > 4096)
+                else t_count
             )
-            block_scores = padded.reshape(t_count, -1, block).max(axis=-1)
-            last = mx.where(lens > 0, (lens - 1) // block, -1)
-            num_cand_blocks = block_scores.shape[-1]
-            block_scores = mx.where(
-                mx.arange(num_cand_blocks, dtype=mx.int32)[None, :] == last,
-                mx.inf,
-                block_scores,
+            topk_parts: list[mx.array] = []
+            for lo in range(0, t_count, chunk_rows):
+                hi = min(lo + chunk_rows, t_count)
+                sub_scores, sub_entries = ops.dsv41_paged_indexer_candidate_scores(
+                    iq[lo:hi],
+                    weights[lo:hi],
+                    full_cache,
+                    full_bt,
+                    req_ids_per_tok[lo:hi],
+                    query_pos[lo:hi],
+                    cand_blocks[lo:hi],
+                    attn.ratio,
+                    cand_block_size,
+                    max_entries,
+                )
+                if k == total_cand:
+                    topk_parts.append(sub_entries)
+                else:
+                    chosen = mx.argpartition(-sub_scores, k - 1, axis=-1)[:, :k]
+                    topk_parts.append(mx.take_along_axis(sub_entries, chosen, axis=-1))
+            shared["topk_idx"] = (
+                topk_parts[0] if len(topk_parts) == 1 else mx.concatenate(topk_parts, axis=0)
             )
-            k_blocks = min(indexer.candidate_topk_blocks, num_cand_blocks)
-            chosen_blocks = mx.argpartition(-block_scores, k_blocks - 1, axis=-1)[
-                :, :k_blocks
-            ]
-            reachable = mx.take_along_axis(block_scores, chosen_blocks, axis=-1) > -mx.inf
-            cand = mx.zeros(block_scores.shape, dtype=mx.bool_)
-            cand = mx.put_along_axis(cand, chosen_blocks, reachable, axis=-1)
-            candidates = mx.repeat(cand, block, axis=-1)[:, : scores.shape[-1]]
-            shared["candidates"] = candidates
-        elif candidates is not None:
-            scores = mx.where(candidates, scores, -mx.inf)
+            return
 
         k = min(indexer.index_topk, max_entries)
-        chosen = mx.argpartition(-scores, k - 1, axis=-1)[:, :k].astype(mx.int32)
-        shared["topk_idx"] = mx.where(chosen < lens, chosen, -1)
+        chunk_rows = (
+            _INDEXER_SCORE_CHUNK_ROWS
+            if (t_count > _INDEXER_SCORE_CHUNK_ROWS and max_entries > 4096)
+            else t_count
+        )
+        select_candidates = (
+            indexer.is_candidate_source and indexer.candidate_topk_blocks > 0
+        )
+        block = indexer.candidate_block_size
+        topk_parts = []
+        cand_blk_parts: list[mx.array] = []
+
+        for lo in range(0, t_count, chunk_rows):
+            hi = min(lo + chunk_rows, t_count)
+            slice_t = hi - lo
+            q_sub = iq[lo:hi]
+            w_sub = weights[lo:hi]
+            req_sub = req_ids_per_tok[lo:hi]
+            pos_sub = query_pos[lo:hi]
+            if slice_t >= 16:
+                q_fp4 = ops.dsv41_quant_fp4_q(q_sub)
+                s_sub = ops.dsv41_paged_indexer_scores_mma(
+                    q_fp4,
+                    w_sub,
+                    full_cache,
+                    full_bt,
+                    req_sub,
+                    pos_sub,
+                    attn.ratio,
+                    max_entries,
+                )
+            else:
+                s_sub = ops.dsv41_paged_indexer_scores(
+                    q_sub,
+                    w_sub,
+                    full_cache,
+                    full_bt,
+                    req_sub,
+                    pos_sub,
+                    attn.ratio,
+                    max_entries,
+                )
+
+            lens_sub = ((pos_sub + 1) // attn.ratio)[:, None]
+            if k == max_entries:
+                chosen_sub = mx.broadcast_to(
+                    mx.arange(max_entries, dtype=mx.int32)[None, :], (slice_t, max_entries)
+                )
+            else:
+                chosen_sub = mx.argpartition(-s_sub, k - 1, axis=-1)[:, :k].astype(mx.int32)
+            topk_parts.append(mx.where(chosen_sub < lens_sub, chosen_sub, -1))
+
+            if select_candidates:
+                pad = (-max_entries) % block
+                padded = (
+                    mx.pad(s_sub, [(0, 0), (0, pad)], constant_values=-mx.inf)
+                    if pad
+                    else s_sub
+                )
+                block_scores = padded.reshape(slice_t, -1, block).max(axis=-1)
+                last = mx.where(lens_sub > 0, (lens_sub - 1) // block, -1)
+                num_cand_blocks = int(block_scores.shape[-1])
+                block_scores = mx.where(
+                    mx.arange(num_cand_blocks, dtype=mx.int32)[None, :] == last,
+                    mx.inf,
+                    block_scores,
+                )
+                k_blocks = min(indexer.candidate_topk_blocks, num_cand_blocks)
+                if k_blocks == num_cand_blocks:
+                    chosen_blocks = mx.broadcast_to(
+                        mx.arange(num_cand_blocks, dtype=mx.int32)[None, :],
+                        (slice_t, num_cand_blocks),
+                    )
+                else:
+                    chosen_blocks = mx.argpartition(-block_scores, k_blocks - 1, axis=-1)[
+                        :, :k_blocks
+                    ]
+                reachable = mx.take_along_axis(block_scores, chosen_blocks, axis=-1) > -mx.inf
+                cand_blk_parts.append(
+                    mx.where(reachable, chosen_blocks.astype(mx.int32), -1)
+                )
+
+        shared["topk_idx"] = (
+            topk_parts[0] if len(topk_parts) == 1 else mx.concatenate(topk_parts, axis=0)
+        )
+        if select_candidates:
+            shared["cand_blocks"] = (
+                cand_blk_parts[0]
+                if len(cand_blk_parts) == 1
+                else mx.concatenate(cand_blk_parts, axis=0)
+            )
+            shared["cand_block_size"] = block
 
 
 class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
@@ -671,22 +1018,38 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     def _build_token_meta(self) -> tuple[mx.array, mx.array, int, int | None]:
         spans = self.context.request_spans
-        req_ids_per_tok: list[int] = []
-        query_pos: list[int] = []
+        if len(spans) == 1:
+            _, start_pos, tok_lo, tok_hi = spans[0]
+            seg_len = tok_hi - tok_lo
+            end_pos = start_pos + seg_len
+            single_offset = start_pos if seg_len > 0 else None
+            return (
+                mx.zeros((seg_len,), dtype=mx.int32),
+                mx.arange(start_pos, end_pos, dtype=mx.int32),
+                end_pos,
+                single_offset,
+            )
+        req_parts: list[np.ndarray] = []
+        pos_parts: list[np.ndarray] = []
         max_end_pos = 0
         for r_idx, (_, start_pos, tok_lo, tok_hi) in enumerate(spans):
             seg_len = tok_hi - tok_lo
             end_pos = start_pos + seg_len
             max_end_pos = max(max_end_pos, end_pos)
-            req_ids_per_tok.extend([r_idx] * seg_len)
-            query_pos.extend(range(start_pos, end_pos))
-        single_offset = spans[0][1] if len(spans) == 1 and query_pos else None
-        return (
-            mx.array(req_ids_per_tok, dtype=mx.int32),
-            mx.array(query_pos, dtype=mx.int32),
-            max_end_pos,
-            single_offset,
+            if seg_len > 0:
+                req_parts.append(np.full(seg_len, r_idx, dtype=np.int32))
+                pos_parts.append(np.arange(start_pos, end_pos, dtype=np.int32))
+        req_arr = (
+            mx.array(np.concatenate(req_parts), dtype=mx.int32)
+            if req_parts
+            else mx.zeros((0,), dtype=mx.int32)
         )
+        pos_arr = (
+            mx.array(np.concatenate(pos_parts), dtype=mx.int32)
+            if pos_parts
+            else mx.zeros((0,), dtype=mx.int32)
+        )
+        return req_arr, pos_arr, max_end_pos, None
 
     def _group_meta(self, group_idx: int) -> tuple[mx.array, mx.array]:
         return self._per_forward(
@@ -747,14 +1110,32 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
         )
 
     def patch_model(self, model: Any) -> int:
+        _, l_mod, _ = _dsv41_mlx_modules()
+        l_mod.fuse_quantized_projections(model)
         text = getattr(model, "model", model)
         if text.args.has_engram and text._engram_token_map is None:
             raise RuntimeError(
                 "DeepSeek-V4.1 ResidentEngram requires _engram_token_map to be "
                 "built from tokenizer.json during model loading"
             )
+        use_custom_moe = bool(envs.VLLM_METAL_DSV41_CUSTOM_MOE)
         for layer_id, layer in enumerate(text.layers):
             layer.self_attn = _PagedAttention(layer.self_attn, layer_id, self)
+            if (
+                use_custom_moe
+                and hasattr(layer, "mlp")
+                and isinstance(layer.mlp, l_mod.MoE)
+            ):
+                layer.mlp = _PagedMoE(layer.mlp)
+        mtp = getattr(model, "mtp", None)
+        if mtp is not None and hasattr(mtp, "layers"):
+            for layer in mtp.layers:
+                if (
+                    use_custom_moe
+                    and hasattr(layer, "mlp")
+                    and isinstance(layer.mlp, l_mod.MoE)
+                ):
+                    layer.mlp = _PagedMoE(layer.mlp)
         patched_text = _PagedTextModel(text, self)
         if hasattr(model, "model"):
             model.model = patched_text

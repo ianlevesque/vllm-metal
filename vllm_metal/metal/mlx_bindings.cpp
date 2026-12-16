@@ -9,6 +9,7 @@
 #include "ops_internal.h"
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
@@ -580,6 +581,59 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("full_block_tables").none() = nb::none(),
         nb::arg("topk_indices").none() = nb::none(),
         nb::arg("heads_per_tg") = 0,
+        nb::arg("rope_freqs").none() = nb::none(),
+        nb::arg("rope_scale") = 1.0f,
+        nb::arg("rope_inv_mscale") = 1.0f,
         "Fused paged Sparse MLA attention over MXFP8 window and FP4 full caches.");
+
+  m.def("dsv41_paged_rope", &dsv41_paged_rope_fn,
+        nb::arg("x"), nb::arg("query_pos"), nb::arg("freqs"),
+        nb::arg("scale") = 1.0f, nb::arg("mscale") = 1.0f,
+        nb::arg("inverse") = false,
+        "Single-launch trailing-64 interleaved YarnRoPE for paged tokens.");
+
+  m.def("dsv41_kv_norm_rope_write_window", &dsv41_kv_norm_rope_write_window_fn,
+        nb::arg("kv_raw"), nb::arg("norm_weight"), nb::arg("window_cache"),
+        nb::arg("slot_mapping"), nb::arg("query_pos"), nb::arg("freqs"),
+        nb::arg("eps"), nb::arg("rope_scale") = 1.0f, nb::arg("mscale") = 1.0f,
+        "Fused RMSNorm + trailing-64 YarnRoPE + MXFP8 window KV cache write.");
+
+  m.def("dsv41_moe_group_routes", &dsv41_moe_group_routes_fn,
+        nb::arg("inds"), nb::arg("num_experts"),
+        "Deterministic device-side MoE route deduplication into expert chunks <= 4.");
+
+  m.def("dsv41_mxfp4_moe_gate_up_swiglu", &dsv41_mxfp4_moe_gate_up_swiglu_fn,
+        nb::arg("x"), nb::arg("gate_w"), nb::arg("gate_s"),
+        nb::arg("up_w"), nb::arg("up_s"), nb::arg("chunk_expert"),
+        nb::arg("chunk_pairs"), nb::arg("top_k"), nb::arg("limit"),
+        "Expert-deduplicated MXFP4 gate+up projection with clamped SwiGLU.");
+
+  m.def("dsv41_mxfp4_moe_down", &dsv41_mxfp4_moe_down_fn,
+        nb::arg("inter"), nb::arg("down_w"), nb::arg("down_s"),
+        nb::arg("chunk_expert"), nb::arg("chunk_pairs"),
+        "Expert-deduplicated MXFP4 MoE down projection.");
+
+  m.def("dsv41_moe_combine", &dsv41_moe_combine_fn,
+        nb::arg("expert_out"), nb::arg("scores"), nb::arg("pair_to_out"),
+        nb::arg("shared_out").none() = nb::none(),
+        "Deterministic slot-order FP32 MoE combine with optional shared output.");
+
+  m.def("dsv41_paged_indexer_candidate_scores",
+        &dsv41_paged_indexer_candidate_scores_fn,
+        nb::arg("q"), nb::arg("weights"), nb::arg("full_cache"),
+        nb::arg("block_tables"), nb::arg("req_ids_per_tok"),
+        nb::arg("query_pos"), nb::arg("cand_blocks"), nb::arg("ratio"),
+        nb::arg("cand_block_size"), nb::arg("max_entries"),
+        "Score FP4 queries only over sparse candidate blocks of full_cache.");
+
+  m.def("dsv41_quant_fp4_q", &dsv41_quant_fp4_q_fn,
+        nb::arg("q"),
+        "Quantize [T, 32, 128] indexer queries into padded [32, T_pad, 128] bfloat16.");
+
+  m.def("dsv41_paged_indexer_scores_mma", &dsv41_paged_indexer_scores_mma_fn,
+        nb::arg("q_fp4"), nb::arg("weights"), nb::arg("full_cache"),
+        nb::arg("block_tables"), nb::arg("req_ids_per_tok"),
+        nb::arg("query_pos"), nb::arg("ratio"), nb::arg("max_entries"),
+        "Simdgroup MMA tiled indexer scoring over padded FP4 queries and paged keys.");
 
 }

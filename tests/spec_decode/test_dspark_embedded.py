@@ -271,3 +271,246 @@ class TestDSparkEmbeddedProposer:
         proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
         assert proposer.mtp_views is None
         proposer.profile_warmup(stub_runner, mx.zeros((1, 16), dtype=mx.int32))  # type: ignore[arg-type]
+
+    def test_dspark_survival_product_pruning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        args = _make_tiny_args(with_mtp=True)
+        model = Model(args)
+        _init_weights(model, seed=47)
+        plan = DSV41Plan.from_config(args)
+        ctrl = SpeculativeDecodeController()
+        spec = SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=4,
+            enable_adaptive_verification=False,
+            draft_sample_method="greedy",
+            rejection_sample_method="standard",
+        )
+        stub_runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                speculative_config=spec,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            ),
+            model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+            kv_cache_dtype=mx.bfloat16,
+            _forward_model=model,
+            _spec_decode_controller=ctrl,
+        )
+        proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+        specs = plan.cache_layer_configs(16)
+        specs.update(proposer.kv_layer_configs(16))
+        cfg = _grouping_config(16, 512)
+        groups = get_kv_cache_groups(cfg, specs)
+        kv_cfg = get_kv_cache_config_from_groups(cfg, groups, num_blocks=128)
+        kv_cfg.kv_cache_layout = "LBNHC"
+        runtime = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
+        runtime.initialize_from_config(kv_cfg)
+        runtime.patch_model(model)
+        proposer.bind_dsv41_cache(
+            runtime.storage, kv_cache_config=kv_cfg, max_model_len=512
+        )
+
+        # Mock _run_draft so survival products are exact:
+        # 0.8 -> 0.8 (keep 1), *0.5=0.4 (keep 2), *0.5=0.2 (keep 3), *0.5=0.1 < 0.12 (stop at 3).
+        conf = mx.array(
+            [[np.log(0.8 / 0.2), np.log(0.5 / 0.5), np.log(0.5 / 0.5), np.log(0.5 / 0.5)]],
+            dtype=mx.float32,
+        )
+        toks = mx.array([[10, 11, 12, 13]], dtype=mx.int32)
+        monkeypatch.setattr(proposer, "_run_draft", lambda *a, **k: (toks, conf))
+        proposer._valid_ends["r0"] = 1
+
+        bt = _alloc_tables(runtime, 0, 32)
+        st = _req_state(
+            token_ids=[5, 6],
+            block_ids=tuple(tuple(g) for g in bt),
+        )
+        ctx = ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=(),
+            decode_reqs=[("r0", st)],  # type: ignore[list-item]
+            decode_segments=(),
+            decode_token_ids=(),
+            prefill_reqs=(),
+            prefill_token_ids=(),
+            prefill_result_modes=(),
+            request_states={"r0": st},  # type: ignore[dict-item]
+            cu_seqlens=[0, 2],
+            num_decode_segments=0,
+            num_speculative_tokens=4,
+            finished_req_ids=set(),
+        )
+        monkeypatch.setattr(
+            proposer,
+            "_ingest_committed",
+            lambda _ctx: None,
+        )
+        monkeypatch.setattr(
+            proposer.controller,
+            "draft_eligible_requests",
+            lambda *a, **k: [("r0", st)],
+        )
+        monkeypatch.setenv("VLLM_METAL_DSPARK_TAU", "0.12")
+        out = proposer.propose(ctx)
+        assert out is not None
+        assert out.draft_token_ids == [[10, 11, 12]]
+
+        monkeypatch.setenv("VLLM_METAL_DSPARK_TAU", "1.0")
+        assert proposer.propose(ctx) is None
+
+    def test_dspark_ced_empty_aux_and_trailing_window_ingest(self) -> None:
+        args = _make_tiny_args(with_mtp=True)
+        args.sliding_window = 4
+        model = Model(args)
+        _init_weights(model, seed=59)
+        plan = DSV41Plan.from_config(args)
+        ctrl = SpeculativeDecodeController()
+        spec = SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=3,
+            enable_adaptive_verification=False,
+            draft_sample_method="greedy",
+            rejection_sample_method="standard",
+        )
+        stub_runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                speculative_config=spec,
+                cache_config=SimpleNamespace(enable_prefix_caching=True),
+            ),
+            model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+            kv_cache_dtype=mx.bfloat16,
+            _forward_model=model,
+            _spec_decode_controller=ctrl,
+        )
+        proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+        specs = plan.cache_layer_configs(16)
+        specs.update(proposer.kv_layer_configs(16))
+        cfg = _grouping_config(16, 512)
+        groups = get_kv_cache_groups(cfg, specs)
+        kv_cfg = get_kv_cache_config_from_groups(cfg, groups, num_blocks=256)
+        kv_cfg.kv_cache_layout = "LBNHC"
+        runtime = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
+        runtime.initialize_from_config(kv_cfg)
+        runtime.patch_model(model)
+        proposer.bind_dsv41_cache(
+            runtime.storage, kv_cache_config=kv_cfg, max_model_len=512
+        )
+        capture = proposer.target_capture(model)
+
+        # Simulate CED-skipped intermediate chunk [0..8) followed by final chunk [8..18) (> sliding_window=4).
+        bt = _alloc_tables(runtime, 0, 64)
+        model.model._last_dspark_ced_skipped = True
+        assert getattr(model.model, "_last_dspark_ced_skipped") is True
+        prepare_grouped(
+            [],
+            [(bt, 8, 0)],
+            runtime.kv_group_block_sizes(),
+            prefill_prompt_lens=(40,),
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=0,
+        )
+        try:
+            runtime.populate_step_context(req_ids=["rced"], ctx=runtime.context)
+            _, aux0 = capture.run(model, mx.zeros((1, 8), dtype=mx.int32))
+            assert aux0 == ()
+        finally:
+            clear_context()
+
+        pr0 = SimpleNamespace(req_id="rced", token_ids=list(range(8)), block_ids=bt, start_pos=0)
+        st0 = _req_state(token_ids=list(range(9)), block_ids=tuple(tuple(g) for g in bt))
+        assert (
+            proposer.propose(
+                ProposeContext(
+                    target_hidden_states=None,
+                    target_aux_hidden_states=aux0,
+                    decode_reqs=(),
+                    decode_segments=(),
+                    decode_token_ids=(),
+                    prefill_reqs=[pr0],  # type: ignore[list-item]
+                    prefill_token_ids=[0],
+                    prefill_result_modes=["intermediate"],
+                    request_states={"rced": st0},  # type: ignore[dict-item]
+                    cu_seqlens=[0, 8],
+                    num_decode_segments=0,
+                    num_speculative_tokens=3,
+                    finished_req_ids=set(),
+                )
+            )
+            is None
+        )
+        assert proposer._valid_ends["rced"] == 8
+
+        # Final chunk [8..18) with count=10 > sliding_window=4: ingests trailing 4 and proposes.
+        hidden_dim = int(args.hidden_size)
+        aux1 = tuple(
+            mx.random.normal((10, hidden_dim)).astype(mx.bfloat16)
+            for _ in args.dspark_target_layer_ids
+        )
+        pr1 = SimpleNamespace(req_id="rced", token_ids=list(range(8, 18)), block_ids=bt, start_pos=8)
+        st1 = _req_state(token_ids=list(range(19)), block_ids=tuple(tuple(g) for g in bt))
+        drafts = proposer.propose(
+            ProposeContext(
+                target_hidden_states=None,
+                target_aux_hidden_states=aux1,
+                decode_reqs=(),
+                decode_segments=(),
+                decode_token_ids=(),
+                prefill_reqs=[pr1],  # type: ignore[list-item]
+                prefill_token_ids=[18],
+                prefill_result_modes=["final"],
+                request_states={"rced": st1},  # type: ignore[dict-item]
+                cu_seqlens=[0, 10],
+                num_decode_segments=0,
+                num_speculative_tokens=3,
+                finished_req_ids=set(),
+            )
+        )
+        assert proposer._valid_ends["rced"] == 18
+        assert drafts is not None and drafts.req_ids == ["rced"]
+
+    def test_stochastic_verify_batched_unseeded_and_seeded(self) -> None:
+        ctrl = SpeculativeDecodeController(allow_stochastic=True)
+        logits = mx.log(
+            mx.array(
+                [
+                    [
+                        [0.05, 0.70, 0.15, 0.10],
+                        [0.10, 0.10, 0.60, 0.20],
+                        [0.25, 0.25, 0.25, 0.25],
+                        [0.10, 0.80, 0.05, 0.05],
+                        [0.05, 0.05, 0.10, 0.80],
+                    ]
+                ],
+                dtype=mx.float32,
+            )
+        )
+        r0 = _req_state(temperature=0.8, top_k=3, top_p=0.9)
+        r1 = _req_state(temperature=0.9, top_k=0, top_p=0.95)
+        segs = (
+            PagedDecodeSegment(
+                req_id="r0",
+                input_token_ids=(1, 1, 2),
+                start_row=0,
+                num_query_tokens=3,
+                draft_token_ids=(1, 2),
+                cache_start_pos=4,
+                block_ids=((0,),),
+            ),
+            PagedDecodeSegment(
+                req_id="r1",
+                input_token_ids=(2, 1),
+                start_row=3,
+                num_query_tokens=2,
+                draft_token_ids=(1,),
+                cache_start_pos=4,
+                block_ids=((1,),),
+            ),
+        )
+        out = ctrl.verify_greedy(logits, [("r0", r0), ("r1", r1)], segs)
+        assert len(out) == 2 and all(1 <= len(x) <= s.num_query_tokens for x, s in zip(out, segs, strict=True))
+
+        # Seeded reproducibility with batched path.
+        s0 = _req_state(temperature=0.8, top_k=3, top_p=0.9, seed=1234)
+        s1 = _req_state(temperature=0.8, top_k=3, top_p=0.9, seed=1234)
+        out_s0 = ctrl.verify_greedy(logits, [("r0", s0)], (segs[0],))
+        out_s1 = ctrl.verify_greedy(logits, [("r0", s1)], (segs[0],))
+        assert out_s0 == out_s1

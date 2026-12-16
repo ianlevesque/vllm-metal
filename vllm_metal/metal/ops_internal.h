@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "metal_device.h"
@@ -252,4 +253,44 @@ array dsv41_paged_sparse_mla_fn(
     const array& win_block_tables, const array& req_ids_per_tok,
     const array& query_pos, int sliding_window, float scale,
     const array* full_cache = nullptr, const array* full_block_tables = nullptr,
-    const array* topk_indices = nullptr, int heads_per_tg = 0);
+    const array* topk_indices = nullptr, int heads_per_tg = 0,
+    const array* rope_freqs = nullptr, float rope_scale = 1.0f,
+    float rope_inv_mscale = 1.0f);
+
+array dsv41_paged_rope_fn(
+    const array& x, const array& query_pos, const array& freqs,
+    float scale = 1.0f, float mscale = 1.0f, bool inverse = false);
+
+array dsv41_kv_norm_rope_write_window_fn(
+    const array& kv_raw, const array& norm_weight, const array& window_cache,
+    const array& slot_mapping, const array& query_pos, const array& freqs,
+    float eps, float rope_scale = 1.0f, float mscale = 1.0f);
+
+std::tuple<array, array, array> dsv41_moe_group_routes_fn(
+    const array& inds, int num_experts);
+
+array dsv41_mxfp4_moe_gate_up_swiglu_fn(
+    const array& x, const array& gate_w, const array& gate_s,
+    const array& up_w, const array& up_s, const array& chunk_expert,
+    const array& chunk_pairs, int top_k, float limit);
+
+array dsv41_mxfp4_moe_down_fn(
+    const array& inter, const array& down_w, const array& down_s,
+    const array& chunk_expert, const array& chunk_pairs);
+
+array dsv41_moe_combine_fn(
+    const array& expert_out, const array& scores, const array& pair_to_out,
+    const array* shared_out = nullptr);
+
+std::pair<array, array> dsv41_paged_indexer_candidate_scores_fn(
+    const array& q, const array& weights, const array& full_cache,
+    const array& block_tables, const array& req_ids_per_tok,
+    const array& query_pos, const array& cand_blocks, int ratio,
+    int cand_block_size, int max_entries);
+
+array dsv41_quant_fp4_q_fn(const array& q);
+
+array dsv41_paged_indexer_scores_mma_fn(
+    const array& q_fp4, const array& weights, const array& full_cache,
+    const array& block_tables, const array& req_ids_per_tok,
+    const array& query_pos, int ratio, int max_entries);

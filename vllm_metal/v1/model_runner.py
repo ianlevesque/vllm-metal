@@ -114,6 +114,7 @@ from vllm_metal.v1.prompt_logprobs import (
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
+    _SamplingResult,
     create_request_generator,
     native_sampling_key,
     sample_decode_tokens,
@@ -1642,6 +1643,12 @@ class MetalModelRunner:
         # Prompt logprobs read every prompt row, so no forward path may prune rows.
         needs_prompt_logprob_rows = self._needs_prompt_logprob_rows(prefill_reqs)
 
+        prefill_prompt_lens = tuple(
+            self._request_states[pr.req_id].prompt_len
+            if pr.req_id in self._request_states
+            else (pr.prompt_len if pr.prompt_len is not None else pr.start_pos + len(pr.token_ids))
+            for pr in prefill_reqs
+        )
         prepare_grouped(
             decode_info,
             prefill_info,
@@ -1652,6 +1659,11 @@ class MetalModelRunner:
             # YOCO) would leave the adapter layers with fewer rows than routes.
             all_rows_consumed=(
                 needs_prompt_logprob_rows or self._lora.step_uses_adapter
+            ),
+            prefill_prompt_lens=prefill_prompt_lens,
+            enable_prefix_caching=bool(self.cache_config.enable_prefix_caching),
+            prefix_cache_retention_interval=getattr(
+                self.cache_config, "prefix_cache_retention_interval", None
             ),
         )
         try:
@@ -2091,97 +2103,124 @@ class MetalModelRunner:
             and not scheduler_output.has_structured_output_requests
             else None
         )
+        needs_rank1_sampling = any(
+            getattr(state.sampling_params, "logprobs", None) is not None
+            or getattr(state.sampling_params, "num_logprobs", None) is not None
+            for _, state in decode_reqs
+        ) or any(
+            pr.prompt_len is not None
+            and pr.sampling_params is not None
+            and (
+                getattr(pr.sampling_params, "logprobs", None) is not None
+                or getattr(pr.sampling_params, "num_logprobs", None) is not None
+            )
+            for pr in prefill_reqs
+        )
+        skip_rank1_sampling = (
+            self.tp is not None
+            and self.tp.size > 1
+            and self.tp.rank != 0
+            and grammar_output is None
+            and not scheduler_output.has_structured_output_requests
+            and not needs_rank1_sampling
+        )
         decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
         decode_logprobs_rows: list[LogprobsLists | None] = [None for _ in decode_reqs]
-        if has_scheduled_drafts:
-            spec_items = [
-                (i, req, segment)
-                for i, (req, segment) in enumerate(
-                    zip(decode_reqs, decode_segments, strict=True)
-                )
-                if segment.draft_token_ids
-            ]
-            if spec_items:
-                spec_token_ids = self._spec_decode_controller.verify_greedy(
-                    logits,
-                    [req for _, req, _ in spec_items],
-                    [segment for _, _, segment in spec_items],
-                )
-                for (decode_index, _, _), sampled_ids in zip(
-                    spec_items,
-                    spec_token_ids,
-                    strict=True,
-                ):
-                    decode_token_ids[decode_index] = sampled_ids
+        if skip_rank1_sampling:
+            if target_hidden_states is None:
+                mx.eval(logits)
+            decode_logprobs = None
+            prefill_result = _SamplingResult([0] * len(prefill_reqs), None)
+        else:
+            if has_scheduled_drafts:
+                spec_items = [
+                    (i, req, segment)
+                    for i, (req, segment) in enumerate(
+                        zip(decode_reqs, decode_segments, strict=True)
+                    )
+                    if segment.draft_token_ids
+                ]
+                if spec_items:
+                    spec_token_ids = self._spec_decode_controller.verify_greedy(
+                        logits,
+                        [req for _, req, _ in spec_items],
+                        [segment for _, _, segment in spec_items],
+                    )
+                    for (decode_index, _, _), sampled_ids in zip(
+                        spec_items,
+                        spec_token_ids,
+                        strict=True,
+                    ):
+                        decode_token_ids[decode_index] = sampled_ids
 
-            plain_items = [
-                (i, req, segment)
-                for i, (req, segment) in enumerate(
-                    zip(decode_reqs, decode_segments, strict=True)
-                )
-                if not segment.draft_token_ids
-            ]
-            if plain_items:
-                plain_logits = mx.stack(
-                    [logits[0, segment.start_row, :] for _, _, segment in plain_items]
-                )
-                plain_reqs = [req for _, req, _ in plain_items]
-                sampling_params_list = [
-                    state.sampling_params for _, state in plain_reqs
+                plain_items = [
+                    (i, req, segment)
+                    for i, (req, segment) in enumerate(
+                        zip(decode_reqs, decode_segments, strict=True)
+                    )
+                    if not segment.draft_token_ids
                 ]
-                prompt_token_ids_list = [
-                    state.token_ids[: state.prompt_len] for _, state in plain_reqs
-                ]
-                output_tokens_list = [
-                    state.token_ids[state.prompt_len :] for _, state in plain_reqs
-                ]
-                generators = {
-                    i: state.generator
-                    for i, (_, state) in enumerate(plain_reqs)
-                    if state.generator is not None
-                }
-                plain_batch = SamplingBatch(
-                    sampling_params_list,
-                    prompt_token_ids_list,
-                    output_tokens_list,
-                    vocab_size=vocab_size,
-                    generators=generators,
-                )
-                plain_result = sample_from_logits(
-                    plain_logits,
-                    plain_batch,
+                if plain_items:
+                    plain_logits = mx.stack(
+                        [logits[0, segment.start_row, :] for _, _, segment in plain_items]
+                    )
+                    plain_reqs = [req for _, req, _ in plain_items]
+                    sampling_params_list = [
+                        state.sampling_params for _, state in plain_reqs
+                    ]
+                    prompt_token_ids_list = [
+                        state.token_ids[: state.prompt_len] for _, state in plain_reqs
+                    ]
+                    output_tokens_list = [
+                        state.token_ids[state.prompt_len :] for _, state in plain_reqs
+                    ]
+                    generators = {
+                        i: state.generator
+                        for i, (_, state) in enumerate(plain_reqs)
+                        if state.generator is not None
+                    }
+                    plain_batch = SamplingBatch(
+                        sampling_params_list,
+                        prompt_token_ids_list,
+                        output_tokens_list,
+                        vocab_size=vocab_size,
+                        generators=generators,
+                    )
+                    plain_result = sample_from_logits(
+                        plain_logits,
+                        plain_batch,
+                        self._sampler,
+                        next_native_rng_key=next_native_rng_key,
+                    )
+                    for plain_index, (decode_index, _, _) in enumerate(plain_items):
+                        decode_token_ids[decode_index] = [
+                            plain_result.token_ids[plain_index]
+                        ]
+                        if plain_result.logprobs is not None:
+                            decode_logprobs_rows[decode_index] = (
+                                plain_result.logprobs.slice_request(plain_index, 1)
+                            )
+                decode_logprobs = SamplingBatch.merge_logprobs_rows(decode_logprobs_rows)
+            else:
+                decode_result = sample_decode_tokens(
+                    logits,
+                    decode_reqs,
+                    num_decode_tokens,
                     self._sampler,
+                    vocab_size=vocab_size,
                     next_native_rng_key=next_native_rng_key,
                 )
-                for plain_index, (decode_index, _, _) in enumerate(plain_items):
-                    decode_token_ids[decode_index] = [
-                        plain_result.token_ids[plain_index]
-                    ]
-                    if plain_result.logprobs is not None:
-                        decode_logprobs_rows[decode_index] = (
-                            plain_result.logprobs.slice_request(plain_index, 1)
-                        )
-            decode_logprobs = SamplingBatch.merge_logprobs_rows(decode_logprobs_rows)
-        else:
-            decode_result = sample_decode_tokens(
+                decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
+                decode_logprobs = decode_result.logprobs
+            prefill_result = sample_prefill_tokens(
                 logits,
-                decode_reqs,
-                num_decode_tokens,
+                prefill_reqs,
+                logits_cu_seqlens,
+                num_decode_segments,
                 self._sampler,
                 vocab_size=vocab_size,
                 next_native_rng_key=next_native_rng_key,
             )
-            decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
-            decode_logprobs = decode_result.logprobs
-        prefill_result = sample_prefill_tokens(
-            logits,
-            prefill_reqs,
-            logits_cu_seqlens,
-            num_decode_segments,
-            self._sampler,
-            vocab_size=vocab_size,
-            next_native_rng_key=next_native_rng_key,
-        )
 
         # ---- broadcast canonical rank-0 tokens across TP ranks ----
         if (
