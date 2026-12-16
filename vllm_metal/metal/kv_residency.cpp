@@ -34,6 +34,7 @@ bool kv_refresh_stop = false;
 NS::SharedPtr<MTL::ResidencySet> kv_set;
 size_t kv_owners = 0;
 bool kv_requested = false;
+bool kv_shutting_down = false;
 uint64_t kv_epoch = 1;
 std::atomic<uint64_t> kv_ready_epoch{0};
 std::vector<MTL::CommandQueue*> kv_attached_queues;
@@ -76,11 +77,35 @@ void stop_kv_refresh_thread(std::unique_lock<std::mutex>& lock) {
 struct KVResidencyThreadGuard {
   ~KVResidencyThreadGuard() {
     std::unique_lock lock(kv_mutex);
+    kv_shutting_down = true;
     kv_ready_epoch.store(0, std::memory_order_release);
     kv_attached_queues.clear();
     stop_kv_refresh_thread(lock);
   }
 } kv_refresh_guard;
+
+void shutdown_kv_residency() {
+  std::unique_lock lock(kv_mutex);
+  if (kv_shutting_down) {
+    return;
+  }
+  kv_shutting_down = true;
+  kv_ready_epoch.store(0, std::memory_order_release);
+  ++kv_epoch;
+  if (kv_set) {
+    for (auto* q : kv_attached_queues) {
+      q->removeResidencySet(kv_set.get());
+    }
+    kv_attached_queues.clear();
+    if (kv_requested) {
+      kv_set->endResidency();
+      kv_requested = false;
+    }
+    kv_set.reset();
+  }
+  kv_owners = 0;
+  stop_kv_refresh_thread(lock);
+}
 
 MTL::Buffer* buffer_of(array& region) {
   return static_cast<MTL::Buffer*>(region.buffer().ptr());
@@ -109,6 +134,9 @@ class KVCacheResidency {
       return;
     }
     std::lock_guard lock(kv_mutex);
+    if (kv_shutting_down) {
+      return;
+    }
     if (!kv_set) {
       kv_set = new_residency_set();
     }
@@ -139,6 +167,9 @@ class KVCacheResidency {
       return;
     }
     std::unique_lock lock(kv_mutex);
+    if (kv_shutting_down || !kv_set) {
+      return;
+    }
     for (auto& region : regions_) {
       kv_set->removeAllocation(buffer_of(region));
     }
@@ -238,4 +269,6 @@ void register_kv_residency(nb::module_& m) {
         "Make the bound KV pools resident; does nothing once requested.");
   m.def("kv_residency_requested", &kv_residency_requested,
         "Whether residency has been requested since the first pool was bound.");
+  nb::module_::import_("atexit").attr("register")(
+      nb::cpp_function(&shutdown_kv_residency));
 }
