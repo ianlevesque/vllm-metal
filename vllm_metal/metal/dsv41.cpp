@@ -24,17 +24,46 @@ static std::string dsv41_kernel_suffix(Dtype dt, bool allow_float32 = false) {
       dtype_to_metal(dt));
 }
 
-static inline array contiguous_if_needed(const array& a) {
+static bool is_guaranteed_row_contiguous(const array& a, int depth = 0) {
   if (!a.flags().row_contiguous) {
-    return contiguous(a);
+    return false;
   }
-  // Unscheduled lazy Slice ops can report row_contiguous=true before
-  // Slice::eval_gpu updates strides for stepped slices.
-  if (a.status() == array::Status::unscheduled && a.has_primitive() &&
-      std::strncmp(a.primitive().name(), "Slice", 5) == 0) {
-    return contiguous(a);
+  if (a.status() != array::Status::unscheduled) {
+    return true;
   }
-  return a;
+  if (!a.has_primitive() || depth > 8) {
+    return false;
+  }
+  const char* name = a.primitive().name();
+  if (std::strncmp(name, "DSV41", 5) == 0 &&
+      std::strncmp(name, "DSV41Write", 10) != 0 &&
+      std::strcmp(name, "DSV41KvNormRopeWriteWindow") != 0) {
+    return true;
+  }
+  if (std::strcmp(name, "QuantizedMatmul") == 0 ||
+      std::strcmp(name, "Matmul") == 0 ||
+      std::strcmp(name, "GatherQMM") == 0 ||
+      std::strcmp(name, "QQMatmul") == 0 ||
+      std::strcmp(name, "Concatenate") == 0 ||
+      std::strncmp(name, "AllReduce", 9) == 0 ||
+      std::strncmp(name, "AllGather", 9) == 0) {
+    return true;
+  }
+  if ((std::strcmp(name, "Reshape") == 0 ||
+       std::strcmp(name, "Flatten") == 0 ||
+       std::strcmp(name, "Unflatten") == 0 ||
+       std::strcmp(name, "Squeeze") == 0 ||
+       std::strcmp(name, "ExpandDims") == 0 ||
+       std::strcmp(name, "StopGradient") == 0 ||
+       std::strcmp(name, "AsType") == 0) &&
+      a.inputs().size() == 1) {
+    return is_guaranteed_row_contiguous(a.inputs()[0], depth + 1);
+  }
+  return false;
+}
+
+static inline array contiguous_if_needed(const array& a) {
+  return is_guaranteed_row_contiguous(a) ? a : contiguous(a);
 }
 
 static void check_cache_row_contiguous(const array& cache, const char* name) {

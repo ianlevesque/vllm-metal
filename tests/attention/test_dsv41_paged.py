@@ -1884,7 +1884,7 @@ def test_wave9_kernel_and_contiguous_parity() -> None:
         # Verify contiguous_if_needed handles unscheduled non-Slice AND unscheduled strided Slice views.
         x_wide = (mx.random.normal((5, 256)) * 0.5).astype(mx.bfloat16)
         mx.eval(x_wide)
-        x_non_slice = x_wide[:, :128] + mx.bfloat16(0.05)  # unscheduled Add
+        x_non_slice = x_wide[:, :128] + mx.array(0.05, dtype=mx.bfloat16)  # unscheduled Add
         x_strided_slice = x_wide[:, ::2]  # unscheduled stepped Slice
         for inp in (x_non_slice, x_strided_slice):
             r_i, r_w = router(inp)
@@ -1918,7 +1918,7 @@ def test_wave9_kernel_and_contiguous_parity() -> None:
             streams = (mx.random.normal((1, t_tok, 4, h_dim)) * 0.4).astype(mx.bfloat16)
             pre_in = mx.random.uniform(0.1, 1.0, shape=(1, t_tok, 4)).astype(mx.float32)
             # Keep streams unscheduled for the first case to exercise non-Slice fast path.
-            streams_in = streams + mx.bfloat16(0.01) if t_tok == 1 else streams
+            streams_in = streams + mx.array(0.01, dtype=mx.bfloat16) if t_tok == 1 else streams
             pre_ref, post_ref, comb_ref = hc(streams_in)
             h_ref = hc_collapse_rmsnorm(streams_in, pre_in, ln_w, eps=1e-6)
             s_out, h_out, pre_out, post_out, comb_out = ops.dsv41_hc_fused(
@@ -1978,6 +1978,36 @@ def test_wave9_kernel_and_contiguous_parity() -> None:
     np.testing.assert_allclose(
         np.asarray(out_s[1].astype(mx.float32)),
         np.asarray(h_rs.astype(mx.float32)),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+    # Guard Layer-0 unscheduled mx.broadcast_to into dsv41_hc_fused.
+    h0 = (mx.random.normal((1, 4, 256)) * 0.4).astype(mx.bfloat16)
+    mx.eval(h0)
+    streams_bcast = mx.broadcast_to(h0[:, :, None, :], (1, 4, 4, 256))
+    pre_bcast = mx.ones((1, 4, 4), dtype=mx.float32) * 0.25
+    pre_rb, post_rb, comb_rb = hc_s(streams_bcast)
+    h_rb = hc_collapse_rmsnorm(streams_bcast, pre_bcast, ln_s, eps=1e-6)
+    out_b = ops.dsv41_hc_fused(
+        streams_bcast,
+        pre_bcast,
+        hc_s.fn,
+        hc_s.scale,
+        hc_s.base,
+        ln_s,
+        hc_eps=float(hc_s.hc_eps),
+        norm_eps=float(hc_s.norm_eps),
+        iters=int(hc_s.iters),
+        capture_aux=False,
+    )
+    mx.eval(*out_b, pre_rb, post_rb, comb_rb, h_rb)
+    np.testing.assert_allclose(np.asarray(out_b[2]), np.asarray(pre_rb), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_b[3]), np.asarray(post_rb), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_b[4]), np.asarray(comb_rb), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(out_b[1].astype(mx.float32)),
+        np.asarray(h_rb.astype(mx.float32)),
         atol=2e-2,
         rtol=2e-2,
     )
