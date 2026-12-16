@@ -24,7 +24,11 @@ static std::string dsv41_kernel_suffix(Dtype dt, bool allow_float32 = false) {
 }
 
 static inline array contiguous_if_needed(const array& a) {
-  return a.flags().row_contiguous ? a : contiguous(a);
+  // Only trust row_contiguous once evaluated; unscheduled lazy Slice ops can
+  // still report row_contiguous=true before Slice::eval_gpu sets strides.
+  return (a.status() != array::Status::unscheduled && a.flags().row_contiguous)
+      ? a
+      : contiguous(a);
 }
 
 static void check_cache_row_contiguous(const array& cache, const char* name) {

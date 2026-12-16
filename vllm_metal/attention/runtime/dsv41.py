@@ -1326,8 +1326,14 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     def patch_model(self, model: Any) -> int:
         _, l_mod, _ = _dsv41_mlx_modules()
-        l_mod.fuse_quantized_projections(model)
         text = getattr(model, "model", model)
+        first_attn = (
+            getattr(text.layers[0].self_attn, "inner", text.layers[0].self_attn)
+            if getattr(text, "layers", None)
+            else None
+        )
+        if first_attn is None or getattr(first_attn, "_q_a_kv_fused", None) is None:
+            l_mod.fuse_quantized_projections(model)
         if text.args.has_engram and text._engram_token_map is None:
             raise RuntimeError(
                 "DeepSeek-V4.1 ResidentEngram requires _engram_token_map to be "

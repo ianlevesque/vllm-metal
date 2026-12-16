@@ -1110,3 +1110,45 @@ class TestDSV41FusedKernels:
                 atol=2e-2,
                 rtol=2e-2,
             )
+
+    def test_unscheduled_slice_inputs_are_made_contiguous(self) -> None:
+        ops = get_ops()
+        a = mx.arange(10 * 1792, dtype=mx.float32).reshape(10, 1792).astype(mx.bfloat16)
+        w = mx.eye(1792, dtype=mx.bfloat16)
+        rn_w = mx.ones((512,), dtype=mx.bfloat16)
+        freqs = mx.full((32,), 100.0, dtype=mx.float32)
+        slots = mx.arange(10, dtype=mx.int32)
+        pos = mx.arange(10, dtype=mx.int32)
+        wc0 = mx.zeros((2, 16, 528), dtype=mx.uint8)
+        mx.eval(a, w, rn_w, freqs, slots, pos, wc0)
+
+        # Build an unscheduled matmul + slices (do NOT eval before passing to ops).
+        lazy_qkv = a @ w
+        lazy_kv = lazy_qkv[:, 1280:]
+        lazy_q = lazy_qkv[:, :1024].reshape(10, 2, 512)
+
+        wc_lazy = ops.dsv41_kv_norm_rope_write_window(
+            lazy_kv, rn_w, wc0, slots, pos, freqs, 1e-20, rope_scale=1.0, mscale=1.0
+        )
+        q_lazy = ops.dsv41_paged_rope(
+            lazy_q, pos, freqs, scale=1.0, mscale=1.0, inverse=False
+        )
+
+        mx.eval(lazy_kv, lazy_q)
+        wc_ref = ops.dsv41_kv_norm_rope_write_window(
+            mx.contiguous(lazy_kv),
+            rn_w,
+            wc0,
+            slots,
+            pos,
+            freqs,
+            1e-20,
+            rope_scale=1.0,
+            mscale=1.0,
+        )
+        q_ref = ops.dsv41_paged_rope(
+            mx.contiguous(lazy_q), pos, freqs, scale=1.0, mscale=1.0, inverse=False
+        )
+        mx.eval(wc_lazy, q_lazy, wc_ref, q_ref)
+        assert np.array_equal(np.asarray(wc_lazy), np.asarray(wc_ref))
+        assert np.array_equal(np.asarray(q_lazy.astype(mx.float32)), np.asarray(q_ref.astype(mx.float32)))
