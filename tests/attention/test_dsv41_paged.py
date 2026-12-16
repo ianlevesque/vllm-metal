@@ -2360,19 +2360,31 @@ def test_wave21_bank_free_gu_ktiled_dn_tg256_and_comp_r2_memo() -> None:
     # K in {384, 5120}, and tail N % 64 != 0 against dequantized FP32 reference.
     num_exp, top_k = 4, 2
     for k_in, n_mid, n_out in ((5120, 128, 130), (384, 1152, 70)):
-        gp_w = mx.random.randint(0, 2**31 - 1, shape=(num_exp, n_mid, k_in // 8), dtype=mx.uint32)
-        gp_s = mx.random.randint(123, 129, shape=(num_exp, n_mid, k_in // 32), dtype=mx.uint8)
-        up_w = mx.random.randint(0, 2**31 - 1, shape=(num_exp, n_mid, k_in // 8), dtype=mx.uint32)
-        up_s = mx.random.randint(123, 129, shape=(num_exp, n_mid, k_in // 32), dtype=mx.uint8)
-        dn_w = mx.random.randint(0, 2**31 - 1, shape=(num_exp, n_out, n_mid // 8), dtype=mx.uint32)
-        dn_s = mx.random.randint(123, 129, shape=(num_exp, n_out, n_mid // 32), dtype=mx.uint8)
+        gp_w, gp_s = mx.quantize(
+            (mx.random.normal((num_exp, n_mid, k_in)) * 0.03).astype(mx.bfloat16),
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+        )
+        up_w, up_s = mx.quantize(
+            (mx.random.normal((num_exp, n_mid, k_in)) * 0.03).astype(mx.bfloat16),
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+        )
+        dn_w, dn_s = mx.quantize(
+            (mx.random.normal((num_exp, n_out, n_mid)) * 0.03).astype(mx.bfloat16),
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+        )
         gp_f = mx.dequantize(gp_w, gp_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
         up_f = mx.dequantize(up_w, up_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
         dn_f = mx.dequantize(dn_w, dn_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
 
         for mv in (1, 2, 3, 4):
             t_tok = max(2, mv)
-            x = (mx.random.normal((t_tok, k_in)) * 0.25).astype(mx.bfloat16)
+            x = (mx.random.normal((t_tok, k_in)) * 0.2).astype(mx.bfloat16)
             inds_rows = [[0, 1] for _ in range(mv)] + [[2, 3] for _ in range(t_tok - mv)]
             inds = mx.array(inds_rows, dtype=mx.uint32)
             scores = mx.full((t_tok, top_k), 0.5, dtype=mx.float32)
@@ -2390,15 +2402,15 @@ def test_wave21_bank_free_gu_ktiled_dn_tg256_and_comp_r2_memo() -> None:
             xf = x.astype(mx.float32)
             g_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, gp_f[inds]), None, 10.0)
             u_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, up_f[inds]), -10.0, 10.0)
-            inter_ref = nn.silu(g_ref) * u_ref
+            inter_ref = (nn.silu(g_ref) * u_ref).astype(mx.bfloat16).astype(mx.float32)
             eo_ref = mx.einsum("ten,teon->teo", inter_ref, dn_f[inds])
             ref = mx.sum(eo_ref * scores[:, :, None], axis=1)
             mx.eval(got, ref)
             np.testing.assert_allclose(
                 np.asarray(got.astype(mx.float32)),
                 np.asarray(ref),
-                atol=1.5e-1,
-                rtol=4e-2,
+                atol=6e-2,
+                rtol=3e-2,
             )
 
     # 2. Verify ratio=2 per-forward entry_pos/entry_slots memo reuses identical tensors across kv_sources

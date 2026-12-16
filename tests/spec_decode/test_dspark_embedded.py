@@ -2298,7 +2298,7 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
             mx.ones((3, args.hidden_size), dtype=mx.bfloat16) * 0.05
             for _ in args.dspark_target_layer_ids
         )
-        prefill = SimpleNamespace(req_id="r0", token_ids=[5, 6, 7], start_pos=0)
+        prefill = SimpleNamespace(req_id="r0", token_ids=[5, 6, 7], start_pos=0, block_ids=bt)
         ctx_pref = ProposeContext(
             target_hidden_states=None,
             target_aux_hidden_states=aux_pref,
