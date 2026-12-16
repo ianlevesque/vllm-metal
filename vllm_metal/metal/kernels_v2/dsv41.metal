@@ -1643,57 +1643,59 @@ inline void dsv41_moe_gu_tg256_body(
           }
         }
       } else {
-        // Skip xv[MV][16] and row unrolling for MV >= 3 so 256-thread TGs stay register-resident.
-#pragma clang loop unroll(disable)
-        for (int r = 0; r < valid_rows; ++r) {
-          const uint2 gq = gwp[r * w_vec_words];
-          const uint2 uq = uwp[r * w_vec_words];
-          const float gsc = dsv41_decode_ue8m0(gsp[r * s_groups]) * 16384.0f;
-          const float usc = dsv41_decode_ue8m0(usp[r * s_groups]) * 16384.0f;
-          float w8[8];
-          float dg[MV];
-          float du[MV];
+        // Unroll r in 0..3 while skipping xv[MV][16] for MV >= 3 so 256-thread TGs keep ga/ua in registers without stack spills.
 #pragma clang loop unroll(full)
-          for (int m = 0; m < MV; ++m) {
-            dg[m] = 0.0f;
-            du[m] = 0.0f;
-          }
-          dsv41_unpack_fp4x8(gq.x, w8);
-#pragma clang loop unroll(full)
-          for (int i = 0; i < 8; ++i) {
+        for (int r = 0; r < 4; ++r) {
+          if (valid_rows == 4 || r < valid_rows) {
+            const uint2 gq = gwp[r * w_vec_words];
+            const uint2 uq = uwp[r * w_vec_words];
+            const float gsc = dsv41_decode_ue8m0(gsp[r * s_groups]) * 16384.0f;
+            const float usc = dsv41_decode_ue8m0(usp[r * s_groups]) * 16384.0f;
+            float w8[8];
+            float dg[MV];
+            float du[MV];
 #pragma clang loop unroll(full)
             for (int m = 0; m < MV; ++m) {
-              dg[m] = fma(float(sh_x[m][lb + i]), w8[i], dg[m]);
+              dg[m] = 0.0f;
+              du[m] = 0.0f;
             }
-          }
-          dsv41_unpack_fp4x8(uq.x, w8);
+            dsv41_unpack_fp4x8(gq.x, w8);
 #pragma clang loop unroll(full)
-          for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+              for (int m = 0; m < MV; ++m) {
+                dg[m] = fma(float(sh_x[m][lb + i]), w8[i], dg[m]);
+              }
+            }
+            dsv41_unpack_fp4x8(uq.x, w8);
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+              for (int m = 0; m < MV; ++m) {
+                du[m] = fma(float(sh_x[m][lb + i]), w8[i], du[m]);
+              }
+            }
+            dsv41_unpack_fp4x8(gq.y, w8);
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+              for (int m = 0; m < MV; ++m) {
+                dg[m] = fma(float(sh_x[m][lb + 8 + i]), w8[i], dg[m]);
+              }
+            }
+            dsv41_unpack_fp4x8(uq.y, w8);
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+              for (int m = 0; m < MV; ++m) {
+                du[m] = fma(float(sh_x[m][lb + 8 + i]), w8[i], du[m]);
+              }
+            }
 #pragma clang loop unroll(full)
             for (int m = 0; m < MV; ++m) {
-              du[m] = fma(float(sh_x[m][lb + i]), w8[i], du[m]);
+              ga[m][r] = fma(dg[m], gsc, ga[m][r]);
+              ua[m][r] = fma(du[m], usc, ua[m][r]);
             }
-          }
-          dsv41_unpack_fp4x8(gq.y, w8);
-#pragma clang loop unroll(full)
-          for (int i = 0; i < 8; ++i) {
-#pragma clang loop unroll(full)
-            for (int m = 0; m < MV; ++m) {
-              dg[m] = fma(float(sh_x[m][lb + 8 + i]), w8[i], dg[m]);
-            }
-          }
-          dsv41_unpack_fp4x8(uq.y, w8);
-#pragma clang loop unroll(full)
-          for (int i = 0; i < 8; ++i) {
-#pragma clang loop unroll(full)
-            for (int m = 0; m < MV; ++m) {
-              du[m] = fma(float(sh_x[m][lb + 8 + i]), w8[i], du[m]);
-            }
-          }
-#pragma clang loop unroll(full)
-          for (int m = 0; m < MV; ++m) {
-            ga[m][r] = fma(dg[m], gsc, ga[m][r]);
-            ua[m][r] = fma(du[m], usc, ua[m][r]);
           }
         }
       }
@@ -1912,29 +1914,31 @@ inline void dsv41_moe_dn_tg256_body(
               }
             }
           } else {
-            // Skip xv[MV][8] and row unrolling for MV >= 3 so 256-thread TGs stay register-resident.
+            // Unroll r in 0..3 while skipping xv[MV][8] for MV >= 3 so 256-thread TGs keep da in registers without stack spills.
             const int lb = ks + int(sub_lane) * 8;
-#pragma clang loop unroll(disable)
-            for (int r = 0; r < valid_rows; ++r) {
-              const uint32_t dq = dwp[r * w_words];
-              const float dsc = dsv41_decode_ue8m0(dsp[r * s_groups]) * 16384.0f;
-              float w8[8];
-              dsv41_unpack_fp4x8(dq, w8);
-              float dd[MV];
 #pragma clang loop unroll(full)
-              for (int m = 0; m < MV; ++m) {
-                dd[m] = 0.0f;
-              }
-#pragma clang loop unroll(full)
-              for (int i = 0; i < 8; ++i) {
+            for (int r = 0; r < 4; ++r) {
+              if (valid_rows == 4 || r < valid_rows) {
+                const uint32_t dq = dwp[r * w_words];
+                const float dsc = dsv41_decode_ue8m0(dsp[r * s_groups]) * 16384.0f;
+                float w8[8];
+                dsv41_unpack_fp4x8(dq, w8);
+                float dd[MV];
 #pragma clang loop unroll(full)
                 for (int m = 0; m < MV; ++m) {
-                  dd[m] = fma(float(sh_in[m][lb + i]), w8[i], dd[m]);
+                  dd[m] = 0.0f;
                 }
-              }
 #pragma clang loop unroll(full)
-              for (int m = 0; m < MV; ++m) {
-                da[m][r] = fma(dd[m], dsc, da[m][r]);
+                for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+                  for (int m = 0; m < MV; ++m) {
+                    dd[m] = fma(float(sh_in[m][lb + i]), w8[i], dd[m]);
+                  }
+                }
+#pragma clang loop unroll(full)
+                for (int m = 0; m < MV; ++m) {
+                  da[m][r] = fma(dd[m], dsc, da[m][r]);
+                }
               }
             }
           }
@@ -3304,7 +3308,7 @@ instantiate_dsv41_router_gemm_bms(half, float);
   }
 }
 
-template <int E_FIXED, int TOPK_FIXED, int SCORE_FUNC = 0>
+template <int E_FIXED, int TOPK_FIXED, int SCORE_FUNC = 0, int SPLIT_K = 8>
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 dsv41_router_topk_fast_sig_sk8(
     device int *chosen [[buffer(0)]],
@@ -3342,7 +3346,7 @@ dsv41_router_topk_fast_sig_sk8(
     const int e = s * 32 + int(lane);
     float lsum_k = 0.0f;
 #pragma clang loop unroll(full)
-    for (int sk = 0; sk < 8; ++sk) {
+    for (int sk = 0; sk < SPLIT_K; ++sk) {
       lsum_k += logits[int64_t(sk) * slice_stride + l_base + e];
     }
     const float lv = lsum_k / gate_temp;
@@ -3414,25 +3418,49 @@ dsv41_router_topk_fast_sig_sk8(
 }
 
 template [[host_name("dsv41_router_topk_fast_sig_sk8_384_6")]]
-[[kernel]] void dsv41_router_topk_fast_sig_sk8<384, 6, 0>(
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<384, 6, 0, 8>(
     device int *, device float *, const device float *, const device float *,
     const device float *, const device int *, constant int &, constant int &,
     constant float &, constant int &, constant float &, constant int &,
     uint3, uint, uint);
 template [[host_name("dsv41_router_topk_fast_sig_sk8_128_3")]]
-[[kernel]] void dsv41_router_topk_fast_sig_sk8<128, 3, 0>(
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<128, 3, 0, 8>(
     device int *, device float *, const device float *, const device float *,
     const device float *, const device int *, constant int &, constant int &,
     constant float &, constant int &, constant float &, constant int &,
     uint3, uint, uint);
 template [[host_name("dsv41_router_topk_fast_sp_sk8_384_6")]]
-[[kernel]] void dsv41_router_topk_fast_sig_sk8<384, 6, 2>(
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<384, 6, 2, 8>(
     device int *, device float *, const device float *, const device float *,
     const device float *, const device int *, constant int &, constant int &,
     constant float &, constant int &, constant float &, constant int &,
     uint3, uint, uint);
 template [[host_name("dsv41_router_topk_fast_sp_sk8_128_3")]]
-[[kernel]] void dsv41_router_topk_fast_sig_sk8<128, 3, 2>(
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<128, 3, 2, 8>(
+    device int *, device float *, const device float *, const device float *,
+    const device float *, const device int *, constant int &, constant int &,
+    constant float &, constant int &, constant float &, constant int &,
+    uint3, uint, uint);
+template [[host_name("dsv41_router_topk_fast_sig_sk1_384_6")]]
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<384, 6, 0, 1>(
+    device int *, device float *, const device float *, const device float *,
+    const device float *, const device int *, constant int &, constant int &,
+    constant float &, constant int &, constant float &, constant int &,
+    uint3, uint, uint);
+template [[host_name("dsv41_router_topk_fast_sig_sk1_128_3")]]
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<128, 3, 0, 1>(
+    device int *, device float *, const device float *, const device float *,
+    const device float *, const device int *, constant int &, constant int &,
+    constant float &, constant int &, constant float &, constant int &,
+    uint3, uint, uint);
+template [[host_name("dsv41_router_topk_fast_sp_sk1_384_6")]]
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<384, 6, 2, 1>(
+    device int *, device float *, const device float *, const device float *,
+    const device float *, const device int *, constant int &, constant int &,
+    constant float &, constant int &, constant float &, constant int &,
+    uint3, uint, uint);
+template [[host_name("dsv41_router_topk_fast_sp_sk1_128_3")]]
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<128, 3, 2, 1>(
     device int *, device float *, const device float *, const device float *,
     const device float *, const device int *, constant int &, constant int &,
     constant float &, constant int &, constant float &, constant int &,

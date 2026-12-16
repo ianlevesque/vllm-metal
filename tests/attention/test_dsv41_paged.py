@@ -2728,3 +2728,102 @@ def test_wave24_switchless_kv_bit_parity_and_tp2_moe_down_k576() -> None:
             atol=1e-2,
             rtol=1e-2,
         )
+
+
+def test_wave29_moe_mv34_unroll_and_router_sk1() -> None:
+    ops = get_ops()
+    mx.random.seed(2901)
+
+    # 1. MoE MV=3 and MV=4 at TP=2 hidden dimensions (k_in=5120, n_mid=1152) and tail N=130.
+    for num_exp, top_k, k_in, n_mid, n_out in (
+        (6, 2, 5120, 1152, 5120),
+        (6, 2, 256, 130, 130),
+    ):
+        gp_w, gp_s = mx.quantize(
+            (mx.random.normal((num_exp, n_mid, k_in)) * 0.02).astype(mx.bfloat16),
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+        )
+        up_w, up_s = mx.quantize(
+            (mx.random.normal((num_exp, n_mid, k_in)) * 0.02).astype(mx.bfloat16),
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+        )
+        dn_w, dn_s = mx.quantize(
+            (mx.random.normal((num_exp, n_out, n_mid)) * 0.02).astype(mx.bfloat16),
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+        )
+        gp_f = mx.dequantize(gp_w, gp_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
+        up_f = mx.dequantize(up_w, up_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
+        dn_f = mx.dequantize(dn_w, dn_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
+
+        for mv in (3, 4):
+            t_tok = mv
+            x = (mx.random.normal((t_tok, k_in)) * 0.15).astype(mx.bfloat16)
+            inds = mx.array([[0, 1] for _ in range(mv)], dtype=mx.uint32)
+            scores = mx.full((t_tok, top_k), 0.5, dtype=mx.float32)
+            c_exp, c_pairs, p2o, ind_args = ops.dsv41_moe_group_routes_indirect(
+                inds, num_exp, (n_mid + 31) // 32, (n_out + 63) // 64
+            )
+            inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+                x, gp_w, gp_s, up_w, up_s, c_exp, c_pairs, top_k, 10.0, indirect_args=ind_args
+            )
+            exp_out = ops.dsv41_mxfp4_moe_down(
+                inter, dn_w, dn_s, c_exp, c_pairs, indirect_args=ind_args, kernel_threads=256
+            )
+            got = ops.dsv41_moe_combine(exp_out, scores, p2o)
+
+            xf = x.astype(mx.float32)
+            g_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, gp_f[inds]), None, 10.0)
+            u_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, up_f[inds]), -10.0, 10.0)
+            inter_ref = (nn.silu(g_ref) * u_ref).astype(mx.bfloat16).astype(mx.float32)
+            eo_ref = mx.einsum("ten,teon->teo", inter_ref, dn_f[inds])
+            ref = mx.sum(eo_ref * scores[:, :, None], axis=1)
+            mx.eval(got, ref)
+            np.testing.assert_allclose(
+                np.asarray(got.astype(mx.float32)),
+                np.asarray(ref),
+                atol=8e-2,
+                rtol=4e-2,
+            )
+
+    # 2. Router split_k=1 fast top-k for both score_func=0 (sigmoid) and score_func=2 (sqrtsoftplus) across bm=4,8,16.
+    h_dim = 5120
+    for num_experts, top_k in ((384, 6), (128, 3)):
+        weight = (mx.random.normal((num_experts, h_dim)) * 0.05).astype(mx.bfloat16)
+        bias = (mx.random.normal((num_experts,)) * 0.02).astype(mx.float32)
+        mx.eval(weight, bias)
+        bias_np = np.asarray(bias, dtype=np.float32)
+        for t_toks in (1, 4, 8, 13, 17, 33):
+            x = (mx.random.normal((t_toks, h_dim)) * 0.2).astype(mx.bfloat16)
+            mx.eval(x)
+            logits_ref = x.astype(mx.float32) @ weight.astype(mx.float32).T
+            mx.eval(logits_ref)
+            logits_np = np.asarray(logits_ref, dtype=np.float32)
+            for score_func in (0, 2):
+                if score_func == 0:
+                    raw = 1.0 / (1.0 + np.exp(-np.clip(logits_np, -40.0, 40.0)))
+                else:
+                    raw = np.sqrt(np.log1p(np.exp(np.clip(logits_np, -40.0, 40.0))))
+                chosen, weights = ops.dsv41_router_gate_topk(
+                    x,
+                    weight,
+                    bias,
+                    top_k=top_k,
+                    score_func=score_func,
+                    gate_temp=1.0,
+                    norm_topk_prob=True,
+                    route_scale=2.5,
+                )
+                mx.eval(chosen, weights)
+                for row in range(t_toks):
+                    order = np.argsort(-(raw[row] + bias_np), kind="stable")[:top_k]
+                    assert chosen[row].tolist() == order.tolist()
+                    exp_w = (raw[row, order] / (np.sum(raw[row, order]) + 1e-20)) * 2.5
+                    np.testing.assert_allclose(
+                        np.asarray(weights[row]), exp_w, atol=1e-4, rtol=1e-4
+                    )

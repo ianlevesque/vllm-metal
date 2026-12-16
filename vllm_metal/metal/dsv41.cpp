@@ -1534,9 +1534,9 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
       return;
     }
 
-    const int bm = (t_toks <= 4) ? 4 : ((t_toks <= 16) ? 8 : 16);
-    const int split_k = (h_dim >= 2048) ? 8 : ((h_dim >= 512) ? 2 : 1);
-    const int k_chunk = (((h_dim + split_k - 1) / split_k) + 7) & ~7;
+    const int bm = (t_toks <= 16) ? 4 : ((t_toks <= 32) ? 8 : 16);
+    const int split_k = 1;
+    const int k_chunk = (h_dim + 7) & ~7;
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string k_gemm_name = "dsv41_router_gemm_" +
@@ -1563,15 +1563,14 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
 
     const int norm_topk_i = norm_topk_prob_ ? 1 : 0;
     const int use_vl_i = use_vl_ ? 1 : 0;
-    const bool use_fast_sk8 =
-        (score_func_ == 0 || score_func_ == 2) && (split_k == 8) &&
+    const bool use_fast_sk =
+        (score_func_ == 0 || score_func_ == 2) && (split_k == 1 || split_k == 8) &&
         ((e_dim == 384 && top_k_ == 6) || (e_dim == 128 && top_k_ == 3));
-    if (use_fast_sk8) {
-      const std::string k_fast_name = (score_func_ == 0)
-          ? ((e_dim == 384) ? "dsv41_router_topk_fast_sig_sk8_384_6"
-                            : "dsv41_router_topk_fast_sig_sk8_128_3")
-          : ((e_dim == 384) ? "dsv41_router_topk_fast_sp_sk8_384_6"
-                            : "dsv41_router_topk_fast_sp_sk8_128_3");
+    if (use_fast_sk) {
+      const char* sk_tag = (split_k == 1) ? "sk1" : "sk8";
+      const std::string k_fast_name = std::string("dsv41_router_topk_fast_") +
+          ((score_func_ == 0) ? "sig_" : "sp_") + sk_tag + "_" +
+          ((e_dim == 384) ? "384_6" : "128_3");
       auto* k_topk_fast = d.get_kernel(k_fast_name, lib, k_fast_name, {});
       enc.set_compute_pipeline_state(k_topk_fast);
       enc.set_output_array(outputs[0], 0);
