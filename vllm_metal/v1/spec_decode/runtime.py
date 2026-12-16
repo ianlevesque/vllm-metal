@@ -410,6 +410,7 @@ class SpeculativeDecodeController:
         row_topk: list[int] = []
         row_topp: list[float] = []
         row_minp: list[float] = []
+        row_draft_toks: list[int] = []
         draft_row_offsets: list[int] = []
         draft_tok_flat: list[int] = []
         bonus_row_offsets: list[int] = []
@@ -441,9 +442,12 @@ class SpeculativeDecodeController:
             row_topp.extend([tp] * n_rows)
             row_minp.extend([0.0] * n_rows)
             for j, d_tok in enumerate(segment.draft_token_ids):
+                tok_i = int(d_tok)
                 draft_row_offsets.append(cur_row + j)
-                draft_tok_flat.append(int(d_tok))
+                draft_tok_flat.append(tok_i)
+                row_draft_toks.append(tok_i)
             bonus_row_offsets.append(cur_row + k_draft)
+            row_draft_toks.append(-1)
             seg_row_spans.append((idx, cur_row, len(draft_row_offsets) - k_draft))
             cur_row += n_rows
 
@@ -468,67 +472,38 @@ class SpeculativeDecodeController:
         )
 
         if not has_seeded:
-            if step_seed is not None:
-                keys = mx.random.split(
-                    mx.random.key(int(step_seed) & 0xFFFFFFFF), 3
-                )
-                bonus_key, res_key, unif_key = keys[0], keys[1], keys[2]
-            else:
-                bonus_key = None
-                res_key = None
-                unif_key = None
-            n_draft_rows = len(draft_row_offsets)
-            bonus_logits = filtered[mx.array(bonus_row_offsets, dtype=mx.int32)]
-            bonus_draws_mx = (
-                mx.random.categorical(bonus_logits, key=bonus_key)
-                if bonus_key is not None
-                else mx.random.categorical(bonus_logits)
+            seed_u32 = (
+                (int(step_seed) & 0xFFFFFFFF)
+                if step_seed is not None
+                else random.getrandbits(32)
             )
-            if n_draft_rows > 0:
-                draft_idx_arr = mx.array(draft_row_offsets, dtype=mx.int32)
-                draft_tok_arr = mx.array(draft_tok_flat, dtype=mx.int32)
-                filtered_draft = filtered[draft_idx_arr]
-                lse = mx.logsumexp(filtered_draft, axis=-1)
-                draft_logit = mx.take_along_axis(
-                    filtered_draft, draft_tok_arr[:, None], axis=-1
-                )[:, 0]
-                p_accept_mx = mx.where(
-                    mx.isfinite(draft_logit), mx.exp(draft_logit - lse), 0.0
+            unif_key = (
+                mx.random.key((seed_u32 ^ 0x9E3779B9) & 0xFFFFFFFF)
+                if step_seed is not None
+                else None
+            )
+            n_draft_rows = len(draft_row_offsets)
+            p_accept_all, res_sum_all, draws_all = get_ops().dsv41_stoch_verify(
+                filtered,
+                mx.array(row_draft_toks, dtype=mx.int32),
+                seed_u32,
+            )
+            if n_draft_rows > 0 and unif_key is not None:
+                unif_draws_mx = mx.random.uniform(
+                    shape=(n_draft_rows,), dtype=mx.float32, key=unif_key
                 )
-                res_sum_mx = mx.maximum(1.0 - p_accept_mx, 0.0)
-                res_logits = filtered_draft
-                res_logits[mx.arange(n_draft_rows, dtype=mx.int32), draft_tok_arr] = -1e9
-                res_draws_mx = (
-                    mx.random.categorical(res_logits, key=res_key)
-                    if res_key is not None
-                    else mx.random.categorical(res_logits)
-                )
-
-                if unif_key is not None:
-                    unif_draws_mx = mx.random.uniform(
-                        shape=(n_draft_rows,), dtype=mx.float32, key=unif_key
-                    )
-                    mx.eval(
-                        p_accept_mx,
-                        res_sum_mx,
-                        res_draws_mx,
-                        bonus_draws_mx,
-                        unif_draws_mx,
-                    )
-                    unif_draws_host: list[float] | None = unif_draws_mx.tolist()  # type: ignore[assignment]
-                else:
-                    mx.eval(p_accept_mx, res_sum_mx, res_draws_mx, bonus_draws_mx)
-                    unif_draws_host = None
-                p_accept_host = p_accept_mx.tolist()
-                res_sum_host = res_sum_mx.tolist()
-                res_draws_host = res_draws_mx.tolist()
+                mx.eval(p_accept_all, res_sum_all, draws_all, unif_draws_mx)
+                unif_draws_host: list[float] | None = unif_draws_mx.tolist()  # type: ignore[assignment]
             else:
-                mx.eval(bonus_draws_mx)
-                p_accept_host = []
-                res_sum_host = []
-                res_draws_host = []
+                mx.eval(p_accept_all, res_sum_all, draws_all)
                 unif_draws_host = None
-            bonus_draws_host = bonus_draws_mx.tolist()
+            p_all_host: list[float] = p_accept_all.tolist()  # type: ignore[assignment]
+            r_all_host: list[float] = res_sum_all.tolist()  # type: ignore[assignment]
+            d_all_host: list[int] = draws_all.tolist()  # type: ignore[assignment]
+            p_accept_host = [p_all_host[r] for r in draft_row_offsets]
+            res_sum_host = [r_all_host[r] for r in draft_row_offsets]
+            res_draws_host = [d_all_host[r] for r in draft_row_offsets]
+            bonus_draws_host = [d_all_host[r] for r in bonus_row_offsets]
 
             for s_pos, (idx, _, d_base) in enumerate(seg_row_spans):
                 segment = decode_segments[idx]

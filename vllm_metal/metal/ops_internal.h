@@ -343,3 +343,8 @@ array dsv41_top2_argmax_fn(
     const array* bias = nullptr);
 
 array dsv41_swiglu_split_fn(const array& gu, float limit = 0.0f);
+
+std::tuple<array, array, array> dsv41_stoch_verify_fn(
+    const array& filtered,
+    const array& draft_tokens,
+    uint64_t seed = 0ULL);

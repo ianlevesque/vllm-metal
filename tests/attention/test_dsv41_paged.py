@@ -2234,3 +2234,94 @@ def test_dsv41_swiglu_split_and_paged_moe_shared_experts_parity() -> None:
         y_got = wrapped(x_test)
         mx.eval(y_ref, y_got)
         assert mx.allclose(y_got, y_ref, atol=2e-2, rtol=2e-2)
+
+
+def test_dsv41_router_gate_topk_wide_and_sub_256_dims() -> None:
+    ops = get_ops()
+    mx.random.seed(1801)
+    num_experts = 384
+    top_k = 6
+    for h_dim in (64, 136, 512):
+        weight = (mx.random.normal((num_experts, h_dim)) * 0.05).astype(mx.bfloat16)
+        bias = (mx.random.normal((num_experts,)) * 0.02).astype(mx.float32)
+        bias_vl = (mx.random.normal((num_experts,)) * 0.02).astype(mx.float32)
+        mx.eval(weight, bias, bias_vl)
+        for t_toks in (1, 4, 7, 13, 20):
+            x = (mx.random.normal((t_toks, h_dim)) * 0.25).astype(mx.bfloat16)
+            input_ids = mx.array([60 if i % 2 == 0 else 5 for i in range(t_toks)], dtype=mx.int32)
+            mx.eval(x, input_ids)
+            logits_ref = x.astype(mx.float32) @ weight.astype(mx.float32).T
+            mx.eval(logits_ref)
+            for score_func in (0, 2):
+                chosen, weights = ops.dsv41_router_gate_topk(
+                    x,
+                    weight,
+                    bias,
+                    bias_vl=bias_vl,
+                    input_ids=input_ids,
+                    top_k=top_k,
+                    image_token_id=60,
+                    score_func=score_func,
+                    gate_temp=1.0,
+                    norm_topk_prob=True,
+                    route_scale=1.5,
+                )
+                mx.eval(chosen, weights)
+                assert chosen.shape == (t_toks, top_k)
+                assert weights.shape == (t_toks, top_k)
+
+                logits_np = np.asarray(logits_ref, dtype=np.float32)
+                bias_np = np.asarray(bias, dtype=np.float32)
+                bias_vl_np = np.asarray(bias_vl, dtype=np.float32)
+                if score_func == 0:
+                    raw = 1.0 / (1.0 + np.exp(-logits_np))
+                else:
+                    raw = np.sqrt(np.log1p(np.exp(np.clip(logits_np, -40.0, 40.0))))
+                for row in range(t_toks):
+                    b_row = bias_vl_np if (row % 2 == 0) else bias_np
+                    order = np.argsort(-(raw[row] + b_row), kind="stable")[:top_k]
+                    assert chosen[row].tolist() == order.tolist()
+                    exp_w = (raw[row, order] / (np.sum(raw[row, order]) + 1e-20)) * 1.5
+                    np.testing.assert_allclose(np.asarray(weights[row]), exp_w, atol=1e-4, rtol=1e-4)
+
+
+def test_dsv41_stoch_verify_exact_mass_and_edge_cases() -> None:
+    ops = get_ops()
+    # Row 0: normal finite logits with draft=1
+    # Row 1: single survivor (only draft=2 is finite -> p_accept=1, res_sum=0)
+    # Row 2: pruned draft (draft=0 is -inf -> p_accept=0, res_sum=1, sampled in {1, 3})
+    # Row 3: bonus row (draft=-1 -> p_accept=0, res_sum=0, sampled from all finite)
+    v = 512
+    row0 = np.full(v, -np.inf, dtype=np.float32)
+    row0[:4] = np.array([1.0, 2.0, 0.5, -1.0], dtype=np.float32)
+    row1 = np.full(v, -np.inf, dtype=np.float32)
+    row1[2] = 3.5
+    row2 = np.full(v, -np.inf, dtype=np.float32)
+    row2[1] = 2.0
+    row2[3] = 1.0
+    row3 = np.full(v, -np.inf, dtype=np.float32)
+    row3[0] = 0.0
+    row3[400] = 2.0
+    filtered = mx.array(np.stack([row0, row1, row2, row3], axis=0), dtype=mx.float32)
+    draft_tokens = mx.array([1, 2, 0, -1], dtype=mx.int32)
+
+    p_a, r_s, tok_a = ops.dsv41_stoch_verify(filtered, draft_tokens, 0x123456789ABCDEF0)
+    p_b, r_b, tok_b = ops.dsv41_stoch_verify(filtered, draft_tokens, 0x123456789ABCDEF0)
+    mx.eval(p_a, r_s, tok_a, p_b, r_b, tok_b)
+
+    assert mx.array_equal(tok_a, tok_b)
+    assert mx.allclose(p_a, p_b, atol=1e-7)
+    probs0 = np.exp(row0[:4] - np.max(row0[:4]))
+    probs0 /= probs0.sum()
+    np.testing.assert_allclose(float(p_a[0].item()), float(probs0[1]), atol=1e-6)
+    np.testing.assert_allclose(float(r_s[0].item()), float(1.0 - probs0[1]), atol=1e-6)
+    assert int(tok_a[0].item()) in (0, 2, 3)
+
+    assert float(p_a[1].item()) == pytest.approx(1.0)
+    assert float(r_s[1].item()) == pytest.approx(0.0)
+    assert float(p_a[2].item()) == pytest.approx(0.0)
+    assert float(r_s[2].item()) == pytest.approx(1.0)
+    assert int(tok_a[2].item()) in (1, 3)
+    assert float(p_a[3].item()) == pytest.approx(0.0)
+    assert float(r_s[3].item()) == pytest.approx(0.0)
+    assert int(tok_a[3].item()) in (0, 400)

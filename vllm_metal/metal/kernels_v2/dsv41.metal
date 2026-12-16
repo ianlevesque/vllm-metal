@@ -3002,8 +3002,8 @@ template [[host_name("dsv41_hc_expand_half")]]
 // 10. Fused BF16-Weight Exact-FP32 Router Projection + Top-K Gating
 // ---------------------------------------------------------------------------
 
-template <typename X_T, typename W_T>
-[[kernel, max_total_threads_per_threadgroup(64)]] void dsv41_router_gemm(
+template <typename X_T, typename W_T, int BM>
+[[kernel, max_total_threads_per_threadgroup(256)]] void dsv41_router_gemm(
     device float *out_logits [[buffer(0)]],
     const device X_T *x [[buffer(1)]],
     const device W_T *weight [[buffer(2)]],
@@ -3011,67 +3011,90 @@ template <typename X_T, typename W_T>
     constant int &E [[buffer(4)]],
     constant int &H [[buffer(5)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const int exp_row = int(tg_pos.x) * 2 + int(sg);
-  const int t_base = int(tg_pos.y) * 4;
-  const int valid_m = min(4, T_toks - t_base);
-  if (valid_m <= 0 || exp_row >= E) {
+  const int exp_row = int(tg_pos.x) * 8 + int(sg);
+  const int t_base = int(tg_pos.y) * BM;
+  const int valid_m = min(BM, T_toks - t_base);
+  if (valid_m <= 0) {
     return;
   }
 
-  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  const device W_T *w_row = weight + int64_t(exp_row) * H;
-
-  for (int k = int(lane) * 8; k + 7 < H; k += 256) {
-    const Vec8<W_T> wv = *reinterpret_cast<const device Vec8<W_T> *>(w_row + k);
-    const float w8[8] = {
-        float(wv.x[0]), float(wv.x[1]), float(wv.x[2]), float(wv.x[3]),
-        float(wv.y[0]), float(wv.y[1]), float(wv.y[2]), float(wv.y[3])};
-    for (int m = 0; m < valid_m; ++m) {
-      const Vec8<X_T> xv = *reinterpret_cast<const device Vec8<X_T> *>(
-          x + int64_t(t_base + m) * H + k);
-      float d = 0.0f;
+  threadgroup float sh_x[BM][256];
+  float acc[BM];
 #pragma clang loop unroll(full)
-      for (int i = 0; i < 4; ++i) {
-        d = fma(w8[i], float(xv.x[i]), d);
-        d = fma(w8[4 + i], float(xv.y[i]), d);
-      }
-      acc[m] += d;
-    }
+  for (int m = 0; m < BM; ++m) {
+    acc[m] = 0.0f;
   }
-  if ((H & 7) != 0) {
-    const int k_tail = (H & ~7) + int(lane);
-    if (k_tail < H) {
-      const float wv = float(w_row[k_tail]);
+  const device W_T *w_row = weight + int64_t(min(exp_row, E - 1)) * H;
+
+  for (int kb = 0; kb < H; kb += 256) {
+    const int col = kb + int(tid);
+    if (col < H) {
       for (int m = 0; m < valid_m; ++m) {
-        acc[m] = fma(wv, float(x[int64_t(t_base + m) * H + k_tail]), acc[m]);
+        sh_x[m][tid] = float(x[int64_t(t_base + m) * H + col]);
       }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (exp_row < E) {
+      const int k = kb + int(lane) * 8;
+      if (k + 7 < H) {
+        const Vec8<W_T> wv = *reinterpret_cast<const device Vec8<W_T> *>(w_row + k);
+        const float w0 = float(wv.x[0]);
+        const float w1 = float(wv.x[1]);
+        const float w2 = float(wv.x[2]);
+        const float w3 = float(wv.x[3]);
+        const float w4 = float(wv.y[0]);
+        const float w5 = float(wv.y[1]);
+        const float w6 = float(wv.y[2]);
+        const float w7 = float(wv.y[3]);
+        const int sl = int(lane) * 8;
+        for (int m = 0; m < valid_m; ++m) {
+          float d = fma(w0, sh_x[m][sl + 0], 0.0f);
+          d = fma(w1, sh_x[m][sl + 1], d);
+          d = fma(w2, sh_x[m][sl + 2], d);
+          d = fma(w3, sh_x[m][sl + 3], d);
+          d = fma(w4, sh_x[m][sl + 4], d);
+          d = fma(w5, sh_x[m][sl + 5], d);
+          d = fma(w6, sh_x[m][sl + 6], d);
+          d = fma(w7, sh_x[m][sl + 7], d);
+          acc[m] += d;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  for (int m = 0; m < valid_m; ++m) {
-    const float tot = simd_sum(acc[m]);
-    if (lane == 0u) {
-      out_logits[int64_t(t_base + m) * E + exp_row] = tot;
+  if (exp_row < E) {
+    for (int m = 0; m < valid_m; ++m) {
+      const float tot = simd_sum(acc[m]);
+      if (lane == 0u) {
+        out_logits[int64_t(t_base + m) * E + exp_row] = tot;
+      }
     }
   }
 }
 
-#define instantiate_dsv41_router_gemm(x_type, w_type)                            \
-  template [[host_name("dsv41_router_gemm_" #x_type "_" #w_type)]]               \
-  [[kernel]] void dsv41_router_gemm<x_type, w_type>(                             \
+#define instantiate_dsv41_router_gemm(x_type, w_type, bm_val)                  \
+  template [[host_name("dsv41_router_gemm_" #x_type "_" #w_type "_bm" #bm_val)]] \
+  [[kernel]] void dsv41_router_gemm<x_type, w_type, bm_val>(                   \
       device float *, const device x_type *, const device w_type *,              \
-      constant int &, constant int &, constant int &, uint3, uint, uint);
+      constant int &, constant int &, constant int &, uint3, uint, uint, uint);
 
-instantiate_dsv41_router_gemm(bfloat16_t, bfloat16_t);
-instantiate_dsv41_router_gemm(bfloat16_t, half);
-instantiate_dsv41_router_gemm(bfloat16_t, float);
-instantiate_dsv41_router_gemm(half, bfloat16_t);
-instantiate_dsv41_router_gemm(half, half);
-instantiate_dsv41_router_gemm(half, float);
+#define instantiate_dsv41_router_gemm_bms(x_type, w_type)                      \
+  instantiate_dsv41_router_gemm(x_type, w_type, 4);                            \
+  instantiate_dsv41_router_gemm(x_type, w_type, 8);                            \
+  instantiate_dsv41_router_gemm(x_type, w_type, 16);
 
-[[kernel, max_total_threads_per_threadgroup(256)]] void dsv41_router_topk(
+instantiate_dsv41_router_gemm_bms(bfloat16_t, bfloat16_t);
+instantiate_dsv41_router_gemm_bms(bfloat16_t, half);
+instantiate_dsv41_router_gemm_bms(bfloat16_t, float);
+instantiate_dsv41_router_gemm_bms(half, bfloat16_t);
+instantiate_dsv41_router_gemm_bms(half, half);
+instantiate_dsv41_router_gemm_bms(half, float);
+
+[[kernel, max_total_threads_per_threadgroup(32)]] void dsv41_router_topk(
     device int *chosen [[buffer(0)]],
     device float *weights [[buffer(1)]],
     const device float *logits [[buffer(2)]],
@@ -3088,9 +3111,8 @@ instantiate_dsv41_router_gemm(half, float);
     constant float &route_scale [[buffer(13)]],
     constant int &use_vl [[buffer(14)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const int m = int(tg_pos.y) * 8 + int(sg);
+  const int m = int(tg_pos.y);
   if (m >= T_toks) {
     return;
   }
@@ -3435,3 +3457,212 @@ template [[host_name("dsv41_swiglu_split_float")]]
 [[kernel]] void dsv41_swiglu_split<float>(
     device float *, const device float *, constant int &,
     constant int &, constant float &, uint);
+
+// ---------------------------------------------------------------------------
+// 13. Fused Stochastic Speculative Verify (Excluded-Draft LogSumExp + Gumbel)
+// ---------------------------------------------------------------------------
+
+inline float dsv41_stoch_gumbel(uint seed_lo, uint seed_hi, uint row, uint col) {
+  uint h = seed_lo ^ 0x9E3779B9u;
+  h = (h ^ (row * 0x85EBCA6Bu)) * 0xCC9E2D51u;
+  h = ((h << 13) | (h >> 19)) ^ (seed_hi + col * 0x27D4EB2Du);
+  h ^= h >> 16;
+  h *= 0x85EBCA6Bu;
+  h ^= h >> 13;
+  h *= 0xC2B2AE35u;
+  h ^= h >> 16;
+  // 23-bit mantissa + 0.5 guarantees u strictly inside (0, 1) without rounding to 1.0f.
+  const float u = (float(h >> 9) + 0.5f) * 1.1920928955078125e-07f;
+  return -metal::log(-metal::log(u));
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void dsv41_stoch_verify_part(
+    device float *part_max [[buffer(0)]],
+    device float *part_sum [[buffer(1)]],
+    device float *part_g [[buffer(2)]],
+    device int *part_idx [[buffer(3)]],
+    const device float *filtered [[buffer(4)]],
+    const device int *draft_tokens [[buffer(5)]],
+    constant int &vocab_size [[buffer(6)]],
+    constant uint &seed_lo [[buffer(7)]],
+    constant uint &seed_hi [[buffer(8)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int p = int(tg_pos.x);
+  const int r = int(tg_pos.y);
+  const int d_tok = draft_tokens[r];
+  const device float *row_ptr = filtered + int64_t(r) * int64_t(vocab_size);
+
+  float local_max = -INFINITY;
+  float local_sum = 0.0f;
+  float best_g = -INFINITY;
+  int best_col = 0x7FFFFFFF;
+
+  for (int col = p * 256 + int(tid); col < vocab_size; col += 64 * 256) {
+    if (col == d_tok) {
+      continue;
+    }
+    const float v = row_ptr[col];
+    if (!isfinite(v)) {
+      continue;
+    }
+    if (v > local_max) {
+      local_sum = (local_sum > 0.0f && isfinite(local_max))
+          ? (local_sum * metal::exp(local_max - v) + 1.0f)
+          : 1.0f;
+      local_max = v;
+    } else if (v == local_max) {
+      local_sum += 1.0f;
+    } else {
+      const float diff = v - local_max;
+      if (diff > -88.0f) {
+        local_sum += metal::exp(diff);
+      }
+    }
+    const float g = v + dsv41_stoch_gumbel(seed_lo, seed_hi, uint(r), uint(col));
+    if (g > best_g || (g == best_g && col < best_col)) {
+      best_g = g;
+      best_col = col;
+    }
+  }
+
+  const float sg_max = simd_max(local_max);
+  const float term = (local_sum > 0.0f && isfinite(local_max) && isfinite(sg_max))
+      ? ((local_max == sg_max) ? local_sum : local_sum * metal::exp(local_max - sg_max))
+      : 0.0f;
+  const float sg_sum = simd_sum(term);
+  const float sg_g = simd_max(best_g);
+  const int sg_col = simd_min((best_g == sg_g) ? best_col : 0x7FFFFFFF);
+
+  threadgroup float sh_m[8];
+  threadgroup float sh_s[8];
+  threadgroup float sh_g[8];
+  threadgroup int sh_c[8];
+  if (lane == 0u) {
+    sh_m[sg] = sg_max;
+    sh_s[sg] = sg_sum;
+    sh_g[sg] = sg_g;
+    sh_c[sg] = sg_col;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const float m = (lane < 8u) ? sh_m[lane] : -INFINITY;
+    const float s = (lane < 8u) ? sh_s[lane] : 0.0f;
+    const float bg = (lane < 8u) ? sh_g[lane] : -INFINITY;
+    const int bc = (lane < 8u) ? sh_c[lane] : 0x7FFFFFFF;
+
+    const float tg_max = simd_max(m);
+    const float tterm = (s > 0.0f && isfinite(m) && isfinite(tg_max))
+        ? ((m == tg_max) ? s : s * metal::exp(m - tg_max))
+        : 0.0f;
+    const float tg_sum = simd_sum(tterm);
+    const float tg_g = simd_max(bg);
+    const int tg_col = simd_min((bg == tg_g) ? bc : 0x7FFFFFFF);
+    if (lane == 0u) {
+      const int out_idx = r * 64 + p;
+      part_max[out_idx] = tg_max;
+      part_sum[out_idx] = tg_sum;
+      part_g[out_idx] = tg_g;
+      part_idx[out_idx] = tg_col;
+    }
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(64)]] void dsv41_stoch_verify_reduce(
+    device float *p_accept [[buffer(0)]],
+    device float *res_sum [[buffer(1)]],
+    device int *sampled_tok [[buffer(2)]],
+    const device float *part_max [[buffer(3)]],
+    const device float *part_sum [[buffer(4)]],
+    const device float *part_g [[buffer(5)]],
+    const device int *part_idx [[buffer(6)]],
+    const device float *filtered [[buffer(7)]],
+    const device int *draft_tokens [[buffer(8)]],
+    constant int &vocab_size [[buffer(9)]],
+    uint tg_pos [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int r = int(tg_pos);
+  const int idx = r * 64 + int(sg * 32u + lane);
+  const float m = part_max[idx];
+  const float s = part_sum[idx];
+  const float bg = part_g[idx];
+  const int bc = part_idx[idx];
+
+  const float sg_max = simd_max(m);
+  const float term = (s > 0.0f && isfinite(m) && isfinite(sg_max))
+      ? ((m == sg_max) ? s : s * metal::exp(m - sg_max))
+      : 0.0f;
+  const float sg_sum = simd_sum(term);
+  const float sg_g = simd_max(bg);
+  const int sg_col = simd_min((bg == sg_g) ? bc : 0x7FFFFFFF);
+
+  threadgroup float sh_m[2];
+  threadgroup float sh_s[2];
+  threadgroup float sh_g[2];
+  threadgroup int sh_c[2];
+  if (lane == 0u) {
+    sh_m[sg] = sg_max;
+    sh_s[sg] = sg_sum;
+    sh_g[sg] = sg_g;
+    sh_c[sg] = sg_col;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg != 0u || lane != 0u) {
+    return;
+  }
+  const float m0 = sh_m[0], m1 = sh_m[1];
+  const float s0 = sh_s[0], s1 = sh_s[1];
+  const bool ok0 = (s0 > 0.0f) && isfinite(m0);
+  const bool ok1 = (s1 > 0.0f) && isfinite(m1);
+  float m_other = -INFINITY;
+  float s_other = 0.0f;
+  if (ok0 && ok1) {
+    m_other = metal::max(m0, m1);
+    s_other = s0 * metal::exp(m0 - m_other) + s1 * metal::exp(m1 - m_other);
+  } else if (ok0) {
+    m_other = m0;
+    s_other = s0;
+  } else if (ok1) {
+    m_other = m1;
+    s_other = s1;
+  }
+
+  const float g0 = sh_g[0], g1 = sh_g[1];
+  const int c0 = sh_c[0], c1 = sh_c[1];
+  const int best_tok = (g0 > g1 || (g0 == g1 && c0 < c1)) ? c0 : c1;
+  const int valid_best = (best_tok >= 0 && best_tok < vocab_size) ? best_tok : 0;
+
+  const int d_tok = draft_tokens[r];
+  if (d_tok < 0 || d_tok >= vocab_size) {
+    p_accept[r] = 0.0f;
+    res_sum[r] = 0.0f;
+    sampled_tok[r] = valid_best;
+    return;
+  }
+  const float d_val = filtered[int64_t(r) * int64_t(vocab_size) + d_tok];
+  const bool d_ok = isfinite(d_val);
+  if (!(s_other > 0.0f && isfinite(m_other))) {
+    p_accept[r] = d_ok ? 1.0f : 0.0f;
+    res_sum[r] = 0.0f;
+    sampled_tok[r] = d_tok;
+    return;
+  }
+  if (!d_ok) {
+    p_accept[r] = 0.0f;
+    res_sum[r] = 1.0f;
+    sampled_tok[r] = valid_best;
+    return;
+  }
+  const float m_all = metal::max(d_val, m_other);
+  const float d_mass = metal::exp(d_val - m_all);
+  const float o_mass = s_other * metal::exp(m_other - m_all);
+  const float tot = d_mass + o_mass;
+  p_accept[r] = (tot > 0.0f) ? (d_mass / tot) : 0.0f;
+  res_sum[r] = (tot > 0.0f) ? (o_mass / tot) : 0.0f;
+  sampled_tok[r] = valid_best;
+}

@@ -229,6 +229,7 @@ class MacRDMAExecutor(Executor):
         self._futures_queue: deque[_MacTPFuture] = deque()
         self._pending_exec_future: _MacTPFuture | None = None
         self._queue_lock = threading.Lock()
+        self._defer_sample_ack = os.environ.get("VLLM_METAL_TP_DEFER_SAMPLE_ACK", "1") != "0"
         self._worker_sockets: dict[int, socket.socket] = {}
         self._listen_sock: socket.socket | None = None
         self.driver_worker: WorkerWrapperBase | None = None
@@ -402,17 +403,36 @@ class MacRDMAExecutor(Executor):
             non_block=True,
             single_value=True,
         )
+        if (
+            not non_block
+            and getattr(self, "_defer_sample_ack", False)
+            and not isinstance(
+                sample_fut._local_result, (BaseException, AsyncModelRunnerOutput)
+            )
+        ):
+            if pending is not None:
+                try:
+                    pending.result()
+                except BaseException:
+                    self._pending_exec_future = sample_fut
+                    raise
+            self._pending_exec_future = sample_fut
+            return sample_fut._local_result
         sample_fut._prior_future = pending
         if non_block:
             return sample_fut
         return sample_fut.result()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
-        self._drain_pending_exec()
+        if not getattr(self, "_defer_sample_ack", False):
+            self._drain_pending_exec()
         assert self.driver_worker is not None
         return self.driver_worker.take_draft_token_ids()
 
     def check_health(self) -> None:
+        pending = getattr(self, "_pending_exec_future", None)
+        if pending is not None and pending.poll():
+            self._drain_pending_exec()
         return
 
     def shutdown(self) -> None:

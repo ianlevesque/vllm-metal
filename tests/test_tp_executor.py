@@ -314,3 +314,37 @@ def test_mac_rdma_executor_non_none_execute_model_does_not_defer() -> None:
     finally:
         srv.close()
         cli.close()
+
+
+def test_mac_rdma_executor_defers_sync_sample_ack_until_next_execute_model() -> None:
+    srv, cli = socket.socketpair()
+    try:
+        ex = _make_pipelined_stub_executor(cli, exec_return=None, sample_return="tok-w18")
+        ex._defer_sample_ack = True
+
+        # Step 1: synchronous execute_model -> deferred future stays in _pending_exec_future.
+        assert ex.execute_model("sched-1", non_block=False) is None
+        _ = _recv_frame(srv)
+        # Peer finishes execute_model before or during sample_tokens.
+        _send_frame(srv, b"\x01")
+
+        # Synchronous sample_tokens drains step 1's execute_model ACK, returns rank-0
+        # sampled tokens immediately, and defers sample_tokens' ACK until next step.
+        assert ex.sample_tokens("gram-1", non_block=False) == "tok-w18"
+        _ = _recv_frame(srv)
+        assert ex._pending_exec_future is not None
+        assert len(ex._futures_queue) == 1
+
+        # take_draft_token_ids reads rank 0 locally without blocking on remote sample ACK.
+        assert ex.take_draft_token_ids() == ["draft-1"]
+        assert len(ex._futures_queue) == 1
+
+        # Peer returns a delayed sample_tokens error; next execute_model surfaces it cleanly.
+        _send_frame(srv, b"\x00" + cloudpickle.dumps(RuntimeError("remote sample boom")))
+        with pytest.raises(RuntimeError, match="remote sample boom"):
+            ex.execute_model("sched-2", non_block=False)
+        assert ex._pending_exec_future is None
+        assert len(ex._futures_queue) == 0
+    finally:
+        srv.close()
+        cli.close()

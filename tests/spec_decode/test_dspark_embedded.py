@@ -2064,6 +2064,102 @@ def test_wave17_max_draft_b4_stoch_override(
     )
 
 
+def test_wave18_stoch_calibration_verify_caps_and_fp8_draft_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
+
+    from vllm_metal.v1.spec_decode.dspark_embedded import _OnlineAcceptanceEstimator
+
+    # 1. Estimator stochastic margin bonus is isolated to non-greedy rows (~greedy_mask).
+    est = _OnlineAcceptanceEstimator(5)
+    feats = np.zeros((2, 4), dtype=np.float64)
+    p_base = est.predict(feats, greedy_mask=[True, False], greedy_bonus_scale=0.0, stoch_bonus_scale=0.0)
+    p_stoch = est.predict(feats, greedy_mask=[True, False], greedy_bonus_scale=0.0, stoch_bonus_scale=0.65)
+    np.testing.assert_allclose(p_stoch[0], p_base[0], atol=1e-12)
+    assert np.all(p_stoch[1] > p_base[1])
+
+    # 2. c1_stoch_scale, max_verify_rows_b2, max_verify_rows_b4_stoch, and fp8_draft_lm_head.
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=1802)
+    assert isinstance(model.lm_head, PackedBF16LMHead)
+    mx.random.seed(1803)
+    w_bf16 = (mx.random.normal((args.vocab_size, args.hidden_size)) * 0.1).astype(mx.bfloat16)
+    mx.eval(w_bf16)
+    model.lm_head.weight = w_bf16
+    model.lm_head.row_offsets = mx.zeros((1,), dtype=mx.int32)
+    model.lm_head.exception_entries = mx.zeros((1,), dtype=mx.int32)
+    model.lm_head._has_exceptions = False
+
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_ROW_COST", "0.034")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C1_SCALE", "1.32")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C1_STOCH_SCALE", "1.05")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C2_SCALE", "1.35")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C2_STOCH_SCALE", "0.85")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_SCALE", "0.54")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_STOCH_SCALE", "0.78")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", "0.12")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4", "0.11")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4_STOCH", "0.16")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_STOCH_BONUS_SCALE", "0.65")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B2", "8")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4", "0")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4_STOCH", "14")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_FP8_LM_HEAD", "1")
+
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    assert proposer.stoch_bonus_scale == pytest.approx(0.65)
+    assert proposer.c1_stoch_scale == pytest.approx(1.05)
+    assert proposer.max_verify_rows_b2 == 8
+    assert proposer.max_verify_rows_b4_stoch == 14
+    assert proposer.fp8_draft_lm_head is True
+
+    # Verify max_verify_rows_b2=8 caps B=2 to <=6 draft rows, and max_verify_rows_b4_stoch=14
+    # caps stochastic B=4 to <=10 draft rows while leaving greedy B=4 uncapped (all 20).
+    hi_probs_b2 = np.full((2, 5), 0.98, dtype=np.float64)
+    counts_b2 = proposer._allocate_adaptive_counts(["r0", "r1"], hi_probs_b2, [5, 5], stochastic=True)
+    assert sum(counts_b2) <= 6
+
+    hi_probs_b4 = np.full((4, 5), 0.98, dtype=np.float64)
+    counts_b4_stoch = proposer._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"], hi_probs_b4, [5, 5, 5, 5], stochastic=True
+    )
+    counts_b4_greedy = proposer._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"], hi_probs_b4, [5, 5, 5, 5], stochastic=False
+    )
+    assert sum(counts_b4_stoch) == 10
+    assert sum(counts_b4_greedy) > 10
+
+    # Verify cached MXFP8 draft LM head projection closely matches exact BF16 head.
+    x_2d = (mx.random.normal((6, args.hidden_size)) * 0.25).astype(mx.bfloat16)
+    mx.eval(x_2d)
+    logits_fp8 = proposer._project_draft_lm_local(x_2d)
+    logits_bf16 = model.lm_head._project_local(x_2d)
+    mx.eval(logits_fp8, logits_bf16)
+    assert proposer._draft_lm_fp8_cache is not None
+    assert proposer._draft_lm_fp8_cache[0] == id(w_bf16)
+    assert mx.allclose(logits_fp8, logits_bf16, atol=2e-2, rtol=2e-2)
+
+
 
 
 

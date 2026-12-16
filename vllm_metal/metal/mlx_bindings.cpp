@@ -710,4 +710,8 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("gu"), nb::arg("limit") = 0.0f,
         "Fused last-dim split + clamped SiLU(gate) * up in input dtype.");
 
+  m.def("dsv41_stoch_verify", &dsv41_stoch_verify_fn,
+        nb::arg("filtered"), nb::arg("draft_tokens"), nb::arg("seed") = 0ULL,
+        "Fused excluded-draft logsumexp + SplitMix Gumbel-max stochastic verify.");
+
 }

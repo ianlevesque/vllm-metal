@@ -1534,11 +1534,13 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
       return;
     }
 
+    const int bm = (t_toks <= 4) ? 4 : ((t_toks <= 8) ? 8 : 16);
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string k_gemm_name = "dsv41_router_gemm_" +
         dsv41_kernel_suffix(x.dtype()) + "_" +
-        dsv41_kernel_suffix(weight.dtype(), true);
+        dsv41_kernel_suffix(weight.dtype(), true) +
+        "_bm" + std::to_string(bm);
     auto* lib = d.get_library("paged_mla_kern");
     auto* k_gemm = d.get_kernel(k_gemm_name, lib, k_gemm_name, {});
     auto* k_topk = d.get_kernel("dsv41_router_topk", lib, "dsv41_router_topk", {});
@@ -1554,8 +1556,8 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
     enc.set_bytes(e_dim, 4);
     enc.set_bytes(h_dim, 5);
     enc.dispatch_threadgroups(
-        MTL::Size::Make((e_dim + 1) / 2, (t_toks + 3) / 4, 1),
-        MTL::Size::Make(64, 1, 1));
+        MTL::Size::Make((e_dim + 7) / 8, (t_toks + bm - 1) / bm, 1),
+        MTL::Size::Make(256, 1, 1));
 
     const int norm_topk_i = norm_topk_prob_ ? 1 : 0;
     const int use_vl_i = use_vl_ ? 1 : 0;
@@ -1576,8 +1578,8 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
     enc.set_bytes(route_scale_, 13);
     enc.set_bytes(use_vl_i, 14);
     enc.dispatch_threadgroups(
-        MTL::Size::Make(1, (t_toks + 7) / 8, 1),
-        MTL::Size::Make(256, 1, 1));
+        MTL::Size::Make(1, t_toks, 1),
+        MTL::Size::Make(32, 1, 1));
   }
 
   const char* name() const override { return "DSV41RouterGateTopk"; }
@@ -1735,6 +1737,83 @@ class DSV41SwigluSplitPrimitive : public UnaryPrimitive {
  private:
   int half_dim_;
   float limit_;
+};
+
+class DSV41StochVerifyPrimitive : public Primitive {
+ public:
+  DSV41StochVerifyPrimitive(Stream stream, uint32_t seed_lo, uint32_t seed_hi)
+      : Primitive(stream), seed_lo_(seed_lo), seed_hi_(seed_hi) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("dsv41_stoch_verify only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    for (auto& o : outputs) {
+      o.set_data(allocator::malloc(o.nbytes()));
+    }
+    const array& filtered = inputs[0];
+    const array& draft_tokens = inputs[1];
+    const int m_rows = static_cast<int>(filtered.shape(0));
+    const int vocab_size = static_cast<int>(filtered.shape(1));
+    if (m_rows == 0 || vocab_size == 0) {
+      return;
+    }
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* k_part = d.get_kernel(
+        "dsv41_stoch_verify_part", lib, "dsv41_stoch_verify_part", {});
+    auto* k_red = d.get_kernel(
+        "dsv41_stoch_verify_reduce", lib, "dsv41_stoch_verify_reduce", {});
+
+    auto& enc = metal::get_command_encoder(s);
+    array part_max = make_dsv41_temp(enc, {m_rows, 64}, float32);
+    array part_sum = make_dsv41_temp(enc, {m_rows, 64}, float32);
+    array part_g = make_dsv41_temp(enc, {m_rows, 64}, float32);
+    array part_idx = make_dsv41_temp(enc, {m_rows, 64}, int32);
+
+    enc.set_compute_pipeline_state(k_part);
+    enc.set_output_array(part_max, 0);
+    enc.set_output_array(part_sum, 1);
+    enc.set_output_array(part_g, 2);
+    enc.set_output_array(part_idx, 3);
+    enc.set_input_array(filtered, 4);
+    enc.set_input_array(draft_tokens, 5);
+    enc.set_bytes(vocab_size, 6);
+    enc.set_bytes(seed_lo_, 7);
+    enc.set_bytes(seed_hi_, 8);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(64, m_rows, 1),
+        MTL::Size::Make(256, 1, 1));
+
+    enc.set_compute_pipeline_state(k_red);
+    enc.set_output_array(outputs[0], 0);
+    enc.set_output_array(outputs[1], 1);
+    enc.set_output_array(outputs[2], 2);
+    enc.set_input_array(part_max, 3);
+    enc.set_input_array(part_sum, 4);
+    enc.set_input_array(part_g, 5);
+    enc.set_input_array(part_idx, 6);
+    enc.set_input_array(filtered, 7);
+    enc.set_input_array(draft_tokens, 8);
+    enc.set_bytes(vocab_size, 9);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(m_rows, 1, 1),
+        MTL::Size::Make(64, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41StochVerify"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41StochVerifyPrimitive*>(&other);
+    return rhs && rhs->seed_lo_ == seed_lo_ && rhs->seed_hi_ == seed_hi_;
+  }
+
+ private:
+  uint32_t seed_lo_;
+  uint32_t seed_hi_;
 };
 
 }  // namespace
@@ -2967,4 +3046,35 @@ array dsv41_swiglu_split_fn(const array& gu, float limit) {
       gu.dtype(),
       std::move(prim),
       {contiguous_if_needed(gu)});
+}
+
+std::tuple<array, array, array> dsv41_stoch_verify_fn(
+    const array& filtered,
+    const array& draft_tokens,
+    uint64_t seed) {
+  if (filtered.ndim() != 2 || draft_tokens.ndim() != 1 ||
+      draft_tokens.shape(0) != filtered.shape(0) || filtered.shape(1) <= 0) {
+    throw std::invalid_argument(
+        "dsv41_stoch_verify: expected [M, V>0] filtered logits and [M] draft_tokens");
+  }
+  const int m_rows = static_cast<int>(filtered.shape(0));
+  if (m_rows == 0) {
+    return {zeros({0}, float32), zeros({0}, float32), zeros({0}, int32)};
+  }
+  auto s = default_stream(Device::gpu);
+  array f_in = (filtered.dtype() == float32)
+      ? contiguous_if_needed(filtered)
+      : contiguous_if_needed(astype(filtered, float32, s));
+  array dt_in = (draft_tokens.dtype() == int32)
+      ? contiguous_if_needed(draft_tokens)
+      : contiguous_if_needed(astype(draft_tokens, int32, s));
+  const uint32_t seed_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
+  const uint32_t seed_hi = static_cast<uint32_t>((seed >> 32) & 0xFFFFFFFFULL);
+  auto prim = std::make_shared<DSV41StochVerifyPrimitive>(s, seed_lo, seed_hi);
+  auto outputs = array::make_arrays(
+      {Shape{m_rows}, Shape{m_rows}, Shape{m_rows}},
+      {float32, float32, int32},
+      std::move(prim),
+      {std::move(f_in), std::move(dt_in)});
+  return {outputs[0], outputs[1], outputs[2]};
 }

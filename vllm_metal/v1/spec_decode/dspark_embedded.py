@@ -194,24 +194,31 @@ class _OnlineAcceptanceEstimator:
         *,
         greedy_mask: Sequence[bool] | np.ndarray | None = None,
         greedy_bonus_scale: float = 0.0,
+        stoch_bonus_scale: float = 0.0,
     ) -> np.ndarray:
         n_cols = int(features.shape[1])
         z = self.intercept[None, :n_cols] + (self.slope * features)
-        if greedy_mask is not None and greedy_bonus_scale > 0.0 and n_cols > 0:
-            bonus = (
-                np.array(
-                    [
-                        _GREEDY_MARGIN_CONFIDENCE_LOGIT_BONUS[
-                            min(t, len(_GREEDY_MARGIN_CONFIDENCE_LOGIT_BONUS) - 1)
-                        ]
-                        for t in range(n_cols)
-                    ],
-                    dtype=np.float64,
-                )
-                * float(greedy_bonus_scale)
+        if (
+            greedy_mask is not None
+            and (greedy_bonus_scale > 0.0 or stoch_bonus_scale > 0.0)
+            and n_cols > 0
+        ):
+            bonus = np.array(
+                [
+                    _GREEDY_MARGIN_CONFIDENCE_LOGIT_BONUS[
+                        min(t, len(_GREEDY_MARGIN_CONFIDENCE_LOGIT_BONUS) - 1)
+                    ]
+                    for t in range(n_cols)
+                ],
+                dtype=np.float64,
             )
             mask = np.asarray(greedy_mask, dtype=bool).reshape(-1, 1)
-            z = z + np.where(mask, bonus[None, :], 0.0)
+            scale = np.where(
+                mask,
+                max(float(greedy_bonus_scale), 0.0),
+                max(float(stoch_bonus_scale), 0.0),
+            )
+            z = z + scale * bonus[None, :]
         z = np.clip(z, -_MAX_LOG_ODDS, _MAX_LOG_ODDS)
         return 1.0 / (1.0 + np.exp(-z))
 
@@ -635,14 +642,30 @@ class DSparkEmbeddedProposer:
         self.greedy_bonus_scale = float(
             os.environ.get("VLLM_METAL_DSPARK_GREEDY_BONUS_SCALE", "1.0")
         )
+        self.stoch_bonus_scale = float(
+            os.environ.get("VLLM_METAL_DSPARK_STOCH_BONUS_SCALE", "0.0")
+        )
+        self.c1_stoch_scale = float(
+            os.environ.get("VLLM_METAL_ADAPTIVE_C1_STOCH_SCALE", "0.0")
+        )
         self.max_draft_b2 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B2", "0"))
         self.max_draft_b4 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0"))
         self.max_draft_b4_stoch = int(
             os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4_STOCH", "0")
         )
+        self.max_verify_rows_b2 = int(
+            os.environ.get("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B2", "0")
+        )
         self.max_verify_rows_b4 = int(
             os.environ.get("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4", "0")
         )
+        self.max_verify_rows_b4_stoch = int(
+            os.environ.get("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4_STOCH", "0")
+        )
+        self.fp8_draft_lm_head = (
+            os.environ.get("VLLM_METAL_DSPARK_FP8_LM_HEAD", "1") != "0"
+        )
+        self._draft_lm_fp8_cache: tuple[int, mx.array, mx.array] | None = None
         self.online_irls = (
             os.environ.get("VLLM_METAL_DSPARK_ONLINE_IRLS", "0") == "1"
         )
@@ -830,6 +853,9 @@ class DSparkEmbeddedProposer:
             [storage.tensors[name][:, 0] for name in self.layer_names]
         )
         self._mtp_layer_specs = self._build_mtp_layer_specs()
+        _ = self._project_draft_lm_local(
+            mx.zeros((1, int(self.mtp.args.hidden_size)), dtype=self.dtype)
+        )
         if (
             self.mtp_views
             and int(self.mtp.args.head_dim) == 512
@@ -976,10 +1002,23 @@ class DSparkEmbeddedProposer:
 
         candidates.sort(key=lambda item: item[0], reverse=True)
         total_avail = len(candidates)
-        max_verify_b4 = int(getattr(self, "max_verify_rows_b4", 0))
-        if b >= 4 and max_verify_b4 > b:
-            total_avail = min(total_avail, max_verify_b4 - b)
-        c1_scale = getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
+        max_verify_b4_stoch = int(getattr(self, "max_verify_rows_b4_stoch", 0))
+        eff_max_verify_b4 = (
+            max_verify_b4_stoch
+            if (stochastic and max_verify_b4_stoch > 0)
+            else int(getattr(self, "max_verify_rows_b4", 0))
+        )
+        max_verify_b2 = int(getattr(self, "max_verify_rows_b2", 0))
+        if b >= 4 and eff_max_verify_b4 > b:
+            total_avail = min(total_avail, eff_max_verify_b4 - b)
+        elif 2 <= b <= 3 and max_verify_b2 > b:
+            total_avail = min(total_avail, max_verify_b2 - b)
+        c1_stoch_scale = float(getattr(self, "c1_stoch_scale", 0.0))
+        c1_scale = (
+            c1_stoch_scale
+            if (stochastic and b == 1 and c1_stoch_scale > 0.0)
+            else getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
+        )
         c2_scale = (
             float(getattr(self, "c2_stoch_scale", 0.0))
             if (stochastic and b >= 2)
@@ -1224,10 +1263,16 @@ class DSparkEmbeddedProposer:
                     if getattr(self, "online_irls", False)
                     else float(getattr(self, "greedy_bonus_scale", 1.0))
                 )
+                stoch_bonus_scale = (
+                    0.0
+                    if getattr(self, "online_irls", False)
+                    else float(getattr(self, "stoch_bonus_scale", 0.0))
+                )
                 probs_np = self._estimator.predict(
                     feats_np,
                     greedy_mask=greedy_mask,
                     greedy_bonus_scale=bonus_scale,
+                    stoch_bonus_scale=stoch_bonus_scale,
                 )
                 # Override per request if suffix copy beats DSpark expected yield.
                 for idx, (c_toks, c_rate, limit) in enumerate(
@@ -1806,6 +1851,38 @@ class DSparkEmbeddedProposer:
         mx.async_eval(head_hidden, hidden)
         return self._markov_readout(head_hidden, hidden, anchor_mx, n_draft=n_draft)
 
+    def _project_draft_lm_local(self, x_2d: mx.array) -> mx.array:
+        """Project draft hidden states using cached MXFP8 LM head weights when eligible."""
+        lm_head = self.target_model.lm_head
+        if int(x_2d.shape[0]) == 0:
+            return lm_head._project_local(x_2d)
+        w = getattr(lm_head, "weight", None)
+        if (
+            getattr(self, "fp8_draft_lm_head", True)
+            and isinstance(w, mx.array)
+            and w.ndim == 2
+            and w.dtype in (mx.bfloat16, mx.float16)
+            and int(w.shape[1]) % 32 == 0
+        ):
+            cache = getattr(self, "_draft_lm_fp8_cache", None)
+            wid = id(w)
+            if cache is None or cache[0] != wid:
+                wq, ws = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")
+                mx.eval(wq, ws)
+                cache = (wid, wq, ws)
+                self._draft_lm_fp8_cache = cache
+            out = mx.quantized_matmul(
+                x_2d,
+                cache[1],
+                cache[2],
+                transpose=True,
+                group_size=32,
+                bits=8,
+                mode="mxfp8",
+            )
+            return out if out.dtype == x_2d.dtype else out.astype(x_2d.dtype)
+        return lm_head._project_local(x_2d)
+
     def _markov_readout(
         self,
         head_hidden: mx.array,
@@ -1848,7 +1925,7 @@ class DSparkEmbeddedProposer:
             local_v = target.lm_head.local_vocab_size
             offset = rank * local_v
             valid_cols = max(0, min(local_v, vocab_size - offset))
-            base_local = target.lm_head._project_local(
+            base_local = self._project_draft_lm_local(
                 hidden_nb.reshape(-1, hidden.shape[-1])
             ).reshape(n_draft, b, local_v)
             use_unfused_markov = (
@@ -1883,7 +1960,17 @@ class DSparkEmbeddedProposer:
                 margins_list.append(margin[:, None])
                 out_toks.append(prev[:, None])
         else:
-            base_logits = target.lm_head(hidden_nb)
+            if isinstance(target.lm_head, PackedBF16LMHead) and (
+                target.lm_head.sharding_group is None
+                or target.lm_head.sharding_group.size() <= 1
+            ):
+                base_logits = self._project_draft_lm_local(
+                    hidden_nb.reshape(-1, hidden.shape[-1])
+                ).reshape(n_draft, b, target.lm_head.local_vocab_size)
+                if int(base_logits.shape[-1]) > vocab_size:
+                    base_logits = base_logits[:, :, :vocab_size]
+            else:
+                base_logits = target.lm_head(hidden_nb)
             if (
                 base_logits.shape[-1] != vocab_size
                 and group is not None
