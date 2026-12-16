@@ -2199,23 +2199,31 @@ def test_dsv41_swiglu_split_and_paged_moe_shared_experts_parity() -> None:
 
     args = _make_tiny_args()
     ref_moe = MoE(args)
-    rng = np.random.default_rng(1702)
+    mx.random.seed(1702)
+    weights = []
     for name, p in tree_flatten(ref_moe.parameters()):
-        if isinstance(p, mx.array):
-            arr = (rng.normal(0.0, 0.05, size=p.shape)).astype(np.float32)
-            p_new = mx.array(arr, dtype=p.dtype)
-            ref_moe.update({name: p_new})  # type: ignore[arg-type]
-    mx.eval(ref_moe.parameters())
+        dt = mx.float32 if "bias" in name else mx.bfloat16
+        weights.append((name, (mx.random.normal(p.shape) * 0.05).astype(dt)))
+    ref_moe.load_weights(weights)
+    nn.quantize(ref_moe.experts, group_size=32, bits=4, mode="mxfp4")
     nn.quantize(ref_moe.shared_experts, group_size=32, bits=8, mode="mxfp8")
     mx.eval(ref_moe.parameters())
 
     paged_moe = MoE(args)
-    paged_moe.update(ref_moe.parameters())
+    nn.quantize(paged_moe.experts, group_size=32, bits=4, mode="mxfp4")
     nn.quantize(paged_moe.shared_experts, group_size=32, bits=8, mode="mxfp8")
+    paged_moe.load_weights([(k, mx.array(v)) for k, v in tree_flatten(ref_moe.parameters())])
     mx.eval(paged_moe.parameters())
-    fuse_quantized_projections(SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(self_attn=SimpleNamespace(), mlp=paged_moe)])))
+    fuse_quantized_projections(
+        SimpleNamespace(
+            model=SimpleNamespace(
+                layers=[SimpleNamespace(self_attn=SimpleNamespace(), mlp=paged_moe)]
+            )
+        )
+    )
     assert paged_moe.shared_experts._gate_up_fused is not None
     wrapped = _PagedMoE(paged_moe)
+    assert wrapped._custom_mxfp4_ok is True
 
     x_small = (mx.random.normal((1, 4, args.hidden_size)) * 0.25).astype(mx.bfloat16)
     x_large = (mx.random.normal((1, 85, args.hidden_size)) * 0.25).astype(mx.bfloat16)
