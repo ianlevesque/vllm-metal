@@ -1519,7 +1519,7 @@ std::tuple<array, array, array> dsv41_moe_group_routes_fn(
       : contiguous_if_needed(astype(inds, uint32, s));
   auto prim = std::make_shared<DSV41MoeGroupRoutesPrimitive>(s, p, num_experts);
   auto outputs = array::make_arrays(
-      {Shape{p}, Shape{p * 8}, Shape{p}},
+      {Shape{p}, Shape{p * 4}, Shape{p}},
       {int32, int32, int32},
       std::move(prim),
       {inds_u32});
@@ -1557,7 +1557,7 @@ array dsv41_mxfp4_moe_gate_up_swiglu_fn(
   const int p = static_cast<int>(chunk_expert.shape(0));
   if (chunk_expert.ndim() != 1 || chunk_expert.dtype() != int32 ||
       chunk_pairs.ndim() != 1 || chunk_pairs.dtype() != int32 ||
-      chunk_pairs.shape(0) != p * 8 || top_k <= 0) {
+      chunk_pairs.shape(0) != p * 4 || top_k <= 0) {
     throw std::invalid_argument(
         "dsv41_mxfp4_moe_gate_up_swiglu: invalid routing metadata");
   }
@@ -1596,7 +1596,7 @@ array dsv41_mxfp4_moe_down_fn(
   const int n = static_cast<int>(down_w.shape(1));
   if (chunk_expert.ndim() != 1 || chunk_expert.dtype() != int32 ||
       chunk_pairs.ndim() != 1 || chunk_pairs.dtype() != int32 ||
-      chunk_pairs.shape(0) != p * 8 || inter.shape(0) != p) {
+      chunk_pairs.shape(0) != p * 4 || inter.shape(0) != p) {
     throw std::invalid_argument(
         "dsv41_mxfp4_moe_down: invalid chunk shapes");
   }

@@ -1000,13 +1000,28 @@ template [[host_name("dsv41_kv_norm_rope_write_window_half")]]
     constant int64_t &, constant int64_t &, uint, uint, uint);
 
 // ---------------------------------------------------------------------------
-// 6. Expert-Deduplicated MXFP4 MoE (MAX_M = 8, zero-barrier, compact [P, N])
+// 6. Expert-Deduplicated MXFP4 MoE (MAX_M = 4, zero-barrier, compact [P, N])
 // ---------------------------------------------------------------------------
 
-constant float kFp4FloatLut[16] = {
-    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-};
+// Decode 8 FP4 E2M1 nibbles from one uint32 into 4 half2s scaled by 2^-14 (0 branches).
+inline void dsv41_unpack_fp4x8(uint32_t q, thread float *w8) {
+  const half2 v0 =
+      as_type<half2>(((q & 0x00070007u) << 9) | ((q & 0x00080008u) << 12));
+  const half2 v1 =
+      as_type<half2>(((q & 0x00700070u) << 5) | ((q & 0x00800080u) << 8));
+  const half2 v2 =
+      as_type<half2>(((q & 0x07000700u) << 1) | ((q & 0x08000800u) << 4));
+  const half2 v3 =
+      as_type<half2>(((q & 0x70007000u) >> 3) | (q & 0x80008000u));
+  w8[0] = float(v0.x);
+  w8[1] = float(v1.x);
+  w8[2] = float(v2.x);
+  w8[3] = float(v3.x);
+  w8[4] = float(v0.y);
+  w8[5] = float(v1.y);
+  w8[6] = float(v2.y);
+  w8[7] = float(v3.y);
+}
 
 [[kernel, max_total_threads_per_threadgroup(512)]] void dsv41_moe_group_routes(
     device int *chunk_expert [[buffer(0)]],
@@ -1027,8 +1042,8 @@ constant float kFp4FloatLut[16] = {
     sh_expert[idx] = int(inds[idx]);
     chunk_expert[idx] = -1;
     pair_to_out[idx] = idx;
-    for (int m = 0; m < 8; ++m) {
-      chunk_pairs[idx * 8 + m] = -1;
+    for (int m = 0; m < 4; ++m) {
+      chunk_pairs[idx * 4 + m] = -1;
     }
   }
   sh_chunks[idx] = 0;
@@ -1045,7 +1060,7 @@ constant float kFp4FloatLut[16] = {
         count_e += 1;
       }
     }
-    chunks_e = (count_e + 7) >> 3;
+    chunks_e = (count_e + 3) >> 2;
     sh_chunks[idx] = chunks_e;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1074,7 +1089,7 @@ constant float kFp4FloatLut[16] = {
     int seen = 0;
     for (int p = 0; p < P; ++p) {
       if (sh_expert[p] == idx) {
-        const int slot = (c_start + (seen >> 3)) * 8 + (seen & 7);
+        const int slot = (c_start + (seen >> 2)) * 4 + (seen & 3);
         chunk_pairs[slot] = p;
         seen += 1;
       }
@@ -1105,93 +1120,125 @@ template <typename T>
     return;
   }
 
-  int pair_ids[8];
-  int tok_ids[8];
+  int ps[4];
+  int toks[4];
   int n_valid = 0;
-  for (int m = 0; m < 8; ++m) {
-    const int p = chunk_pairs[chunk * 8 + m];
-    if (p < 0) {
-      break;
+#pragma clang loop unroll(full)
+  for (int m = 0; m < 4; ++m) {
+    const int p = chunk_pairs[chunk * 4 + m];
+    ps[m] = p;
+    if (p >= 0) {
+      toks[m] = p / top_k;
+      n_valid = m + 1;
+    } else {
+      toks[m] = 0;
     }
-    pair_ids[m] = p;
-    tok_ids[m] = p / top_k;
-    n_valid = m + 1;
   }
   if (n_valid == 0) {
     return;
   }
 
-  const int col_base = int(tg_pos.x) * 8 + int(sg) * 4;
-  if (col_base >= N) {
+  const int out_row = int(tg_pos.x) * 8 + int(sg) * 4;
+  if (out_row >= N) {
     return;
   }
 
-  float g_acc[8][4] = {{0.0f}};
-  float u_acc[8][4] = {{0.0f}};
+  const int w_words = K >> 3;
+  const int w_vec_words = w_words >> 1;
+  const int s_groups = K >> 5;
+  const device uint2 *gwp = reinterpret_cast<const device uint2 *>(
+      gate_w + (int64_t(exp_id) * N + out_row) * w_words + int(lane) * 2);
+  const device uint2 *uwp = reinterpret_cast<const device uint2 *>(
+      up_w + (int64_t(exp_id) * N + out_row) * w_words + int(lane) * 2);
+  const device uint8_t *gsp =
+      gate_s + (int64_t(exp_id) * N + out_row) * s_groups + (int(lane) >> 1);
+  const device uint8_t *usp =
+      up_s + (int64_t(exp_id) * N + out_row) * s_groups + (int(lane) >> 1);
 
-  const int w_k_words = K >> 3;
-  const int s_k_groups = K >> 5;
-  const int64_t exp_w_off = int64_t(exp_id) * N * w_k_words;
-  const int64_t exp_s_off = int64_t(exp_id) * N * s_k_groups;
-  const uint w_half_shift = (lane & 1u) * 16u;
+  float ga[4][4] = {{0.0f}};
+  float ua[4][4] = {{0.0f}};
+  const int valid_rows = min(4, N - out_row);
 
-  for (int k_base = 0; k_base < K; k_base += 128) {
-    const int k_elem = k_base + int(lane) * 4;
-    if (k_elem < K) {
-      T x_reg[8][4];
+  for (int k = 0; k < K; k += 512) {
+    const int rem = min(512, K - k);
+    if (int(lane) * 16 < rem) {
+      float xv[4][16];
       for (int m = 0; m < n_valid; ++m) {
-        const device T *xp = x + int64_t(tok_ids[m]) * K + k_elem;
-        x_reg[m][0] = xp[0];
-        x_reg[m][1] = xp[1];
-        x_reg[m][2] = xp[2];
-        x_reg[m][3] = xp[3];
+        const device vec<T, 8> *xp = reinterpret_cast<const device vec<T, 8> *>(
+            x + int64_t(toks[m]) * K + k + int(lane) * 16);
+        const vec<T, 8> x0 = xp[0];
+        const vec<T, 8> x1 = xp[1];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+          xv[m][i] = float(x0[i]);
+          xv[m][8 + i] = float(x1[i]);
+        }
       }
 
-      const int w_off = k_elem >> 3;
-      const int s_off = k_elem >> 5;
-      for (int c = 0; c < 4; ++c) {
-        const int col = col_base + c;
-        if (col >= N) {
-          break;
+      if (valid_rows == 4) {
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+          const uint2 gq = gwp[r * w_vec_words];
+          const uint2 uq = uwp[r * w_vec_words];
+          const float gsc = dsv41_decode_ue8m0(gsp[r * s_groups]);
+          const float usc = dsv41_decode_ue8m0(usp[r * s_groups]);
+          float gw16[16];
+          float uw16[16];
+          dsv41_unpack_fp4x8(gq.x, gw16);
+          dsv41_unpack_fp4x8(gq.y, gw16 + 8);
+          dsv41_unpack_fp4x8(uq.x, uw16);
+          dsv41_unpack_fp4x8(uq.y, uw16 + 8);
+          for (int m = 0; m < n_valid; ++m) {
+            float dg = 0.0f;
+            float du = 0.0f;
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 16; ++i) {
+              dg = fma(xv[m][i], gw16[i], dg);
+              du = fma(xv[m][i], uw16[i], du);
+            }
+            ga[m][r] = fma(dg * 16384.0f, gsc, ga[m][r]);
+            ua[m][r] = fma(du * 16384.0f, usc, ua[m][r]);
+          }
         }
-        const int64_t row_w = exp_w_off + int64_t(col) * w_k_words + w_off;
-        const int64_t row_s = exp_s_off + int64_t(col) * s_k_groups + s_off;
-
-        const float gs = dsv41_decode_ue8m0(gate_s[row_s]);
-        const float us = dsv41_decode_ue8m0(up_s[row_s]);
-        const uint16_t gn = uint16_t((gate_w[row_w] >> w_half_shift) & 0xFFFFu);
-        const uint16_t un = uint16_t((up_w[row_w] >> w_half_shift) & 0xFFFFu);
-
-        const float4 gw = float4(
-            kFp4FloatLut[gn & 0xFu],
-            kFp4FloatLut[(gn >> 4) & 0xFu],
-            kFp4FloatLut[(gn >> 8) & 0xFu],
-            kFp4FloatLut[gn >> 12]);
-        const float4 uw = float4(
-            kFp4FloatLut[un & 0xFu],
-            kFp4FloatLut[(un >> 4) & 0xFu],
-            kFp4FloatLut[(un >> 8) & 0xFu],
-            kFp4FloatLut[un >> 12]);
-
-        for (int m = 0; m < n_valid; ++m) {
-          const float4 xm = float4(
-              float(x_reg[m][0]),
-              float(x_reg[m][1]),
-              float(x_reg[m][2]),
-              float(x_reg[m][3]));
-          g_acc[m][c] = fma(dot(gw, xm), gs, g_acc[m][c]);
-          u_acc[m][c] = fma(dot(uw, xm), us, u_acc[m][c]);
+      } else {
+        for (int r = 0; r < valid_rows; ++r) {
+          const uint2 gq = gwp[r * w_vec_words];
+          const uint2 uq = uwp[r * w_vec_words];
+          const float gsc = dsv41_decode_ue8m0(gsp[r * s_groups]);
+          const float usc = dsv41_decode_ue8m0(usp[r * s_groups]);
+          float gw16[16];
+          float uw16[16];
+          dsv41_unpack_fp4x8(gq.x, gw16);
+          dsv41_unpack_fp4x8(gq.y, gw16 + 8);
+          dsv41_unpack_fp4x8(uq.x, uw16);
+          dsv41_unpack_fp4x8(uq.y, uw16 + 8);
+          for (int m = 0; m < n_valid; ++m) {
+            float dg = 0.0f;
+            float du = 0.0f;
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 16; ++i) {
+              dg = fma(xv[m][i], gw16[i], dg);
+              du = fma(xv[m][i], uw16[i], du);
+            }
+            ga[m][r] = fma(dg * 16384.0f, gsc, ga[m][r]);
+            ua[m][r] = fma(du * 16384.0f, usc, ua[m][r]);
+          }
         }
       }
     }
+    gwp += 32;
+    uwp += 32;
+    gsp += 16;
+    usp += 16;
   }
 
   for (int m = 0; m < n_valid; ++m) {
-    device T *dst = out + int64_t(pair_ids[m]) * N + col_base;
-    for (int c = 0; c < 4; ++c) {
-      float gv = simd_sum(g_acc[m][c]);
-      float uv = simd_sum(u_acc[m][c]);
-      if (lane == 0u && col_base + c < N) {
+    device T *dst = out + int64_t(ps[m]) * N + out_row;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      float gv = simd_sum(ga[m][r]);
+      float uv = simd_sum(ua[m][r]);
+      if (lane == 0u && r < valid_rows) {
         if (limit > 0.0f) {
           gv = min(gv, limit);
           uv = clamp(uv, -limit, limit);
@@ -1199,7 +1246,7 @@ template <typename T>
         const float sig = (gv >= 0.0f)
             ? (1.0f / (1.0f + metal::exp(-gv)))
             : (metal::exp(gv) / (1.0f + metal::exp(gv)));
-        dst[c] = T((gv * sig) * uv);
+        dst[r] = T((gv * sig) * uv);
       }
     }
   }
@@ -1237,80 +1284,98 @@ template <typename T>
     return;
   }
 
-  int pair_ids[8];
+  int ps[4];
   int n_valid = 0;
-  for (int m = 0; m < 8; ++m) {
-    const int p = chunk_pairs[chunk * 8 + m];
-    if (p < 0) {
-      break;
+#pragma clang loop unroll(full)
+  for (int m = 0; m < 4; ++m) {
+    const int p = chunk_pairs[chunk * 4 + m];
+    ps[m] = p;
+    if (p >= 0) {
+      n_valid = m + 1;
     }
-    pair_ids[m] = p;
-    n_valid = m + 1;
   }
   if (n_valid == 0) {
     return;
   }
 
-  const int col_base = int(tg_pos.x) * 8 + int(sg) * 4;
-  if (col_base >= N) {
+  const int out_row = int(tg_pos.x) * 8 + int(sg) * 4;
+  if (out_row >= N) {
     return;
   }
 
-  float acc[8][4] = {{0.0f}};
-  const int w_k_words = K >> 3;
-  const int s_k_groups = K >> 5;
-  const int64_t exp_w_off = int64_t(exp_id) * N * w_k_words;
-  const int64_t exp_s_off = int64_t(exp_id) * N * s_k_groups;
-  const uint w_half_shift = (lane & 1u) * 16u;
+  const int w_words = K >> 3;
+  const int w_vec_words = w_words >> 1;
+  const int s_groups = K >> 5;
+  const device uint2 *dwp = reinterpret_cast<const device uint2 *>(
+      down_w + (int64_t(exp_id) * N + out_row) * w_words + int(lane) * 2);
+  const device uint8_t *dsp =
+      down_s + (int64_t(exp_id) * N + out_row) * s_groups + (int(lane) >> 1);
 
-  for (int k_base = 0; k_base < K; k_base += 128) {
-    const int k_elem = k_base + int(lane) * 4;
-    if (k_elem < K) {
-      T x_reg[8][4];
+  float da[4][4] = {{0.0f}};
+  const int valid_rows = min(4, N - out_row);
+
+  for (int k = 0; k < K; k += 512) {
+    const int rem = min(512, K - k);
+    if (int(lane) * 16 < rem) {
+      float xv[4][16];
       for (int m = 0; m < n_valid; ++m) {
-        const device T *xp = inter + int64_t(pair_ids[m]) * K + k_elem;
-        x_reg[m][0] = xp[0];
-        x_reg[m][1] = xp[1];
-        x_reg[m][2] = xp[2];
-        x_reg[m][3] = xp[3];
+        const device vec<T, 8> *xp = reinterpret_cast<const device vec<T, 8> *>(
+            inter + int64_t(ps[m]) * K + k + int(lane) * 16);
+        const vec<T, 8> x0 = xp[0];
+        const vec<T, 8> x1 = xp[1];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+          xv[m][i] = float(x0[i]);
+          xv[m][8 + i] = float(x1[i]);
+        }
       }
 
-      const int w_off = k_elem >> 3;
-      const int s_off = k_elem >> 5;
-      for (int c = 0; c < 4; ++c) {
-        const int col = col_base + c;
-        if (col >= N) {
-          break;
+      if (valid_rows == 4) {
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+          const uint2 dq = dwp[r * w_vec_words];
+          const float dsc = dsv41_decode_ue8m0(dsp[r * s_groups]);
+          float dw16[16];
+          dsv41_unpack_fp4x8(dq.x, dw16);
+          dsv41_unpack_fp4x8(dq.y, dw16 + 8);
+          for (int m = 0; m < n_valid; ++m) {
+            float dd = 0.0f;
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 16; ++i) {
+              dd = fma(xv[m][i], dw16[i], dd);
+            }
+            da[m][r] = fma(dd * 16384.0f, dsc, da[m][r]);
+          }
         }
-        const int64_t row_w = exp_w_off + int64_t(col) * w_k_words + w_off;
-        const int64_t row_s = exp_s_off + int64_t(col) * s_k_groups + s_off;
-
-        const float ds = dsv41_decode_ue8m0(down_s[row_s]);
-        const uint16_t dn = uint16_t((down_w[row_w] >> w_half_shift) & 0xFFFFu);
-        const float4 dw = float4(
-            kFp4FloatLut[dn & 0xFu],
-            kFp4FloatLut[(dn >> 4) & 0xFu],
-            kFp4FloatLut[(dn >> 8) & 0xFu],
-            kFp4FloatLut[dn >> 12]);
-
-        for (int m = 0; m < n_valid; ++m) {
-          const float4 xm = float4(
-              float(x_reg[m][0]),
-              float(x_reg[m][1]),
-              float(x_reg[m][2]),
-              float(x_reg[m][3]));
-          acc[m][c] = fma(dot(dw, xm), ds, acc[m][c]);
+      } else {
+        for (int r = 0; r < valid_rows; ++r) {
+          const uint2 dq = dwp[r * w_vec_words];
+          const float dsc = dsv41_decode_ue8m0(dsp[r * s_groups]);
+          float dw16[16];
+          dsv41_unpack_fp4x8(dq.x, dw16);
+          dsv41_unpack_fp4x8(dq.y, dw16 + 8);
+          for (int m = 0; m < n_valid; ++m) {
+            float dd = 0.0f;
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 16; ++i) {
+              dd = fma(xv[m][i], dw16[i], dd);
+            }
+            da[m][r] = fma(dd * 16384.0f, dsc, da[m][r]);
+          }
         }
       }
     }
+    dwp += 32;
+    dsp += 16;
   }
 
   for (int m = 0; m < n_valid; ++m) {
-    device T *dst = out + int64_t(pair_ids[m]) * N + col_base;
-    for (int c = 0; c < 4; ++c) {
-      const float dv = simd_sum(acc[m][c]);
-      if (lane == 0u && col_base + c < N) {
-        dst[c] = T(dv);
+    device T *dst = out + int64_t(ps[m]) * N + out_row;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      const float dv = simd_sum(da[m][r]);
+      if (lane == 0u && r < valid_rows) {
+        dst[r] = T(dv);
       }
     }
   }

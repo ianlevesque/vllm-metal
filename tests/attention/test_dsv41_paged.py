@@ -694,7 +694,7 @@ class TestDSV41FusedKernels:
         scores = mx.random.uniform(0.1, 1.0, shape=(t_tok, top_k)).astype(mx.float32)
 
         c_exp, c_pairs, p_to_out = ops.dsv41_moe_group_routes(inds, num_exp)
-        assert c_pairs.shape == (t_tok * top_k * 8,)
+        assert c_pairs.shape == (t_tok * top_k * 4,)
         inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
             x, gp["weight"], gp["scales"], up["weight"], up["scales"], c_exp, c_pairs, top_k, 10.0
         )
