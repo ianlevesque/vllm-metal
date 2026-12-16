@@ -2324,8 +2324,9 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
         out1 = proposer.propose(ctx_pref)
         assert out1 is not None
 
-        # Step 2 (steady-state decode): verify zero intermediate async_eval calls and
-        # a single mx.eval covering only draft outputs + mtp_views (not all target storage buffers).
+        # Step 2 (steady-state decode): verify overlapped async_eval flushes for
+        # ingest, MTP layer 0, and readout pre-eval, plus a single mx.eval covering
+        # only draft outputs + mtp_views (not all target storage buffers).
         st.token_ids.append(9)
         seg = PagedDecodeSegment(
             req_id="r0",
@@ -2374,7 +2375,11 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
         out2 = proposer.propose(ctx_dec)
         assert out2 is not None
         assert len(out2.draft_token_ids[0]) == 3
-        assert async_calls == []
+        expected_async = [len(proposer.mtp_views or ())]
+        if len(proposer.mtp.layers) > 1:
+            expected_async.append(5 if proposer.mtp.args.hc_mult == 4 else 2)
+        expected_async.append(2)
+        assert async_calls == expected_async
         assert len(sync_calls) == 1
         assert len(sync_calls[0]) == 3 + len(proposer.mtp_views or ())
         target_storage_ids = {id(buf) for buf in runtime.storage.buffers}

@@ -1113,11 +1113,7 @@ class DSparkEmbeddedProposer:
         if ctx.finished_req_ids:
             self.release_requests(ctx.finished_req_ids)
 
-        self._defer_ingest_flush = True
-        try:
-            self._ingest_committed(ctx)
-        finally:
-            self._defer_ingest_flush = False
+        self._ingest_committed(ctx)
         self._observe_verified_step(ctx)
 
         eligible = self.controller.draft_eligible_requests(
@@ -1872,6 +1868,12 @@ class DSparkEmbeddedProposer:
                 streams = _expand(h, streams, ffn_post, ffn_comb)
                 pre_mix = ffn_pre
 
+            if m == 0 and len(layer_specs) > 1:
+                if pending_prev is not None:
+                    mx.async_eval(streams, pre_mix, *pending_prev)
+                else:
+                    mx.async_eval(streams, pre_mix)
+
         if pending_prev is not None:
             px, pp, pc = pending_prev
             streams = ops.dsv41_hc_expand(px, streams, pp, pc)[0]
@@ -1880,6 +1882,7 @@ class DSparkEmbeddedProposer:
         hidden = mx.fast.rms_norm(
             head_hidden, self.mtp.norm.weight, float(self.mtp.norm.eps)
         )
+        mx.async_eval(head_hidden, hidden)
         return self._markov_readout(head_hidden, hidden, anchor_mx, n_draft=n_draft)
 
     def _project_draft_lm_local(self, x_2d: mx.array) -> mx.array:

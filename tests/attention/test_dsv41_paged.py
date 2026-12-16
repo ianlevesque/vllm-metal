@@ -2454,3 +2454,49 @@ def test_wave21_bank_free_gu_ktiled_dn_tg256_and_comp_r2_memo() -> None:
         clear_context()
         runtime.release_kv_memory()
 
+
+def test_wave22_router_fast_sqrtsoftplus_sk8_and_bm8() -> None:
+    ops = get_ops()
+    mx.random.seed(2201)
+    h_dim = 5120
+    for num_experts, top_k in ((384, 6), (128, 3)):
+        weight = (mx.random.normal((num_experts, h_dim)) * 0.05).astype(mx.bfloat16)
+        bias = (mx.random.normal((num_experts,)) * 0.02).astype(mx.float32)
+        bias_vl = (mx.random.normal((num_experts,)) * 0.02).astype(mx.float32)
+        mx.eval(weight, bias, bias_vl)
+        for t_toks in (1, 4, 8, 15, 20):
+            x = (mx.random.normal((t_toks, h_dim)) * 0.25).astype(mx.bfloat16)
+            input_ids = mx.array(
+                [60 if i % 2 == 0 else 5 for i in range(t_toks)], dtype=mx.int32
+            )
+            mx.eval(x, input_ids)
+            logits_ref = x.astype(mx.float32) @ weight.astype(mx.float32).T
+            mx.eval(logits_ref)
+            logits_np = np.asarray(logits_ref, dtype=np.float32)
+            bias_np = np.asarray(bias, dtype=np.float32)
+            bias_vl_np = np.asarray(bias_vl, dtype=np.float32)
+            raw = np.sqrt(np.log1p(np.exp(np.clip(logits_np, -40.0, 40.0))))
+            for use_vl in (False, True):
+                chosen, weights = ops.dsv41_router_gate_topk(
+                    x,
+                    weight,
+                    bias,
+                    bias_vl=bias_vl if use_vl else None,
+                    input_ids=input_ids if use_vl else None,
+                    top_k=top_k,
+                    image_token_id=60,
+                    score_func=2,
+                    gate_temp=1.0,
+                    norm_topk_prob=True,
+                    route_scale=1.5,
+                )
+                mx.eval(chosen, weights)
+                for row in range(t_toks):
+                    b_row = bias_vl_np if (use_vl and row % 2 == 0) else bias_np
+                    order = np.argsort(-(raw[row] + b_row), kind="stable")[:top_k]
+                    assert chosen[row].tolist() == order.tolist()
+                    exp_w = (raw[row, order] / (np.sum(raw[row, order]) + 1e-20)) * 1.5
+                    np.testing.assert_allclose(
+                        np.asarray(weights[row]), exp_w, atol=1e-4, rtol=1e-4
+                    )
+

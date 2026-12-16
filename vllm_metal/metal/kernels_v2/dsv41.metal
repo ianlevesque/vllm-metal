@@ -3275,7 +3275,7 @@ instantiate_dsv41_router_gemm_bms(half, float);
   }
 }
 
-template <int E_FIXED, int TOPK_FIXED>
+template <int E_FIXED, int TOPK_FIXED, int SCORE_FUNC = 0>
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 dsv41_router_topk_fast_sig_sk8(
     device int *chosen [[buffer(0)]],
@@ -3317,7 +3317,18 @@ dsv41_router_topk_fast_sig_sk8(
       lsum_k += logits[int64_t(sk) * slice_stride + l_base + e];
     }
     const float lv = lsum_k / gate_temp;
-    const float sc = 1.0f / (1.0f + metal::exp(-lv));
+    float sc;
+    if (SCORE_FUNC == 0) {
+      sc = 1.0f / (1.0f + metal::exp(-lv));
+    } else {
+      const float sp = (lv > 20.0f)
+          ? lv
+          : ((lv > 0.0f)
+                 ? (lv + metal::log(1.0f + metal::exp(-lv)))
+                 : ((lv < -20.0f) ? metal::exp(lv)
+                                  : metal::log(1.0f + metal::exp(lv))));
+      sc = metal::sqrt(sp);
+    }
     const float b = tok_vl ? bias_vl[e] : bias[e];
     raw_s[s] = sc;
     biased_s[s] = sc + b;
@@ -3374,13 +3385,25 @@ dsv41_router_topk_fast_sig_sk8(
 }
 
 template [[host_name("dsv41_router_topk_fast_sig_sk8_384_6")]]
-[[kernel]] void dsv41_router_topk_fast_sig_sk8<384, 6>(
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<384, 6, 0>(
     device int *, device float *, const device float *, const device float *,
     const device float *, const device int *, constant int &, constant int &,
     constant float &, constant int &, constant float &, constant int &,
     uint3, uint, uint);
 template [[host_name("dsv41_router_topk_fast_sig_sk8_128_3")]]
-[[kernel]] void dsv41_router_topk_fast_sig_sk8<128, 3>(
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<128, 3, 0>(
+    device int *, device float *, const device float *, const device float *,
+    const device float *, const device int *, constant int &, constant int &,
+    constant float &, constant int &, constant float &, constant int &,
+    uint3, uint, uint);
+template [[host_name("dsv41_router_topk_fast_sp_sk8_384_6")]]
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<384, 6, 2>(
+    device int *, device float *, const device float *, const device float *,
+    const device float *, const device int *, constant int &, constant int &,
+    constant float &, constant int &, constant float &, constant int &,
+    uint3, uint, uint);
+template [[host_name("dsv41_router_topk_fast_sp_sk8_128_3")]]
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<128, 3, 2>(
     device int *, device float *, const device float *, const device float *,
     const device float *, const device int *, constant int &, constant int &,
     constant float &, constant int &, constant float &, constant int &,
