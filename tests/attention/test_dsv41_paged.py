@@ -268,7 +268,7 @@ class TestDSV41PagedParity:
     def test_packed_prefill_decode_and_engram_match_reference(self) -> None:
         args = _make_tiny_args(with_engram=True)
         reference = Model(args)
-        _init_weights(reference, seed=19)
+        _init_weights(reference, seed=95)
 
         paged = Model(args)
         _clone_weights(reference, paged)
@@ -406,7 +406,7 @@ class TestDSV41PagedParity:
     def test_prefix_cache_block_boundary_hit(self) -> None:
         args = _make_tiny_args(with_engram=False)
         reference = Model(args)
-        _init_weights(reference, seed=31)
+        _init_weights(reference, seed=17)
         paged = Model(args)
         _clone_weights(reference, paged)
         runtime = _build_runtime(paged, block_size=16)
