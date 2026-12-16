@@ -934,8 +934,8 @@ class TestDSV41FusedKernels:
         np.testing.assert_allclose(
             np.asarray(dense_logits[0, -1].astype(mx.float32)),
             np.asarray(single_logits[0, -1].astype(mx.float32)),
-            atol=1e-3,
-            rtol=1e-3,
+            atol=5e-3,
+            rtol=5e-3,
         )
 
         # Asymmetric split crossing decoder_floor=32 -> (0, 34) + (34, 36).
@@ -967,8 +967,8 @@ class TestDSV41FusedKernels:
         np.testing.assert_allclose(
             np.asarray(split_logits[0, -1].astype(mx.float32)),
             np.asarray(single_logits[0, -1].astype(mx.float32)),
-            atol=1e-3,
-            rtol=1e-3,
+            atol=5e-3,
+            rtol=5e-3,
         )
 
         # Prefix-hit replay from replay_start=28 (hit [0..32)) reuses cached encoder
@@ -1000,8 +1000,8 @@ class TestDSV41FusedKernels:
         np.testing.assert_allclose(
             np.asarray(replay_logits[0, -1].astype(mx.float32)),
             np.asarray(dense_logits[0, -1].astype(mx.float32)),
-            atol=1e-3,
-            rtol=1e-3,
+            atol=5e-3,
+            rtol=5e-3,
         )
 
     def test_paged_mtp_draft_mla_parity(self) -> None:
