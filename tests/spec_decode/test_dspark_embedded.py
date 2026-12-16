@@ -1663,5 +1663,77 @@ def test_wave13_markov_readout_multibatch_unsharded_and_sharded(
     assert mx.allclose(sharded_conf, ref_conf, atol=1e-5, rtol=1e-5)
 
 
+def test_wave14_c4_scale_and_max_draft_b4(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_metal.v1.spec_decode.dspark_embedded import _step_cost_factor
+
+    # Verify c4_scale applies strictly to num_reqs >= 4, while c4_scale=0.0 preserves
+    # 1.0 + 0.76 / 4.0 and num_reqs=1 / num_reqs=2 stay controlled by c1_scale / c2_scale.
+    assert _step_cost_factor(
+        12, num_reqs=4, row_cost=0.034, k_draft=5, c1_scale=1.32, c2_scale=1.54, c4_scale=0.55
+    ) == pytest.approx(1.0 + 12.0 * (0.034 * 0.55), rel=1e-12)
+    assert _step_cost_factor(
+        12, num_reqs=4, row_cost=0.034, k_draft=5, c1_scale=1.32, c2_scale=1.54, c4_scale=0.0
+    ) == pytest.approx(1.0 + 12.0 * (0.034 * (1.0 + 0.76 / 4.0)), rel=1e-12)
+    assert _step_cost_factor(
+        4, num_reqs=1, row_cost=0.034, k_draft=5, c1_scale=1.32, c2_scale=1.54, c4_scale=0.55
+    ) == pytest.approx(1.0 + 4.0 * (0.034 * 1.32), rel=1e-12)
+    assert _step_cost_factor(
+        6, num_reqs=2, row_cost=0.034, k_draft=5, c1_scale=1.32, c2_scale=1.54, c4_scale=0.55
+    ) == pytest.approx(1.0 + 6.0 * (0.034 * 1.54), rel=1e-12)
+
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=141)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_ROW_COST", "0.034")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C1_SCALE", "1.32")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C2_SCALE", "1.54")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_SCALE", "0.0")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", "0.12")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4", "0.11")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "3")
+    proposer_base = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+
+    # pos 0: 0.68, pos 1: 0.40 (s=0.272), pos 2: 0.48 (s=0.13056 >= 0.11), pos 3/4: 0.95.
+    p_row = [0.68, 0.40, 0.48, 0.95, 0.95]
+    counts_base = proposer_base._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"],
+        np.array([p_row] * 4, dtype=np.float64),
+        [3, 3, 3, 3],
+    )
+    assert counts_base == [2, 2, 2, 2]
+
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_SCALE", "0.55")
+    proposer_tuned = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    assert proposer_tuned.c4_scale == pytest.approx(0.55)
+    assert proposer_tuned.max_draft_b4 == 3
+    counts_tuned = proposer_tuned._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"],
+        np.array([p_row] * 4, dtype=np.float64),
+        [3, 3, 3, 3],
+    )
+    assert counts_tuned == [3, 3, 3, 3]
+
+
 
 

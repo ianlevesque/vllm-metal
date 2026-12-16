@@ -341,6 +341,7 @@ def _step_cost_factor(
     k_draft: int,
     c1_scale: float = _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE,
     c2_scale: float = 0.0,
+    c4_scale: float = 0.0,
 ) -> float:
     """Piecewise verification step cost model ported from ``spark_ds41``."""
     r = float(total_rows)
@@ -360,6 +361,8 @@ def _step_cost_factor(
         )
     if 2 <= num_reqs <= 3 and c2_scale > 0.0:
         eff_rc = row_cost * c2_scale
+    elif num_reqs >= 4 and c4_scale > 0.0:
+        eff_rc = row_cost * c4_scale
     else:
         req_scale = (
             1.0 + _SMALL_BATCH_L2_ROW_COST_BONUS / float(num_reqs)
@@ -581,6 +584,9 @@ class DSparkEmbeddedProposer:
         )
         self.c2_scale = float(
             os.environ.get("VLLM_METAL_ADAPTIVE_C2_SCALE", "0.0")
+        )
+        self.c4_scale = float(
+            os.environ.get("VLLM_METAL_ADAPTIVE_C4_SCALE", "0.0")
         )
         self.dead_rows_tau = float(
             os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", str(_DEFAULT_DEAD_ROWS_TAU))
@@ -925,6 +931,7 @@ class DSparkEmbeddedProposer:
             total_avail = min(total_avail, max_verify_b4 - b)
         c1_scale = getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
         c2_scale = float(getattr(self, "c2_scale", 0.0))
+        c4_scale = float(getattr(self, "c4_scale", 0.0))
         online_cost = getattr(self, "_online_cost", None)
         eff_row_cost = (
             online_cost.row_cost(b) if online_cost is not None else self.row_cost
@@ -937,6 +944,7 @@ class DSparkEmbeddedProposer:
             k_draft=self.num_draft_tokens,
             c1_scale=c1_scale,
             c2_scale=c2_scale,
+            c4_scale=c4_scale,
         )
         cum_gain = float(b)
         for m in range(1, total_avail + 1):
@@ -948,6 +956,7 @@ class DSparkEmbeddedProposer:
                 k_draft=self.num_draft_tokens,
                 c1_scale=c1_scale,
                 c2_scale=c2_scale,
+                c4_scale=c4_scale,
             )
             if util > best_util:
                 best_util = util
@@ -1098,26 +1107,32 @@ class DSparkEmbeddedProposer:
                 margins = None
 
             pending_views = tuple(self.mtp_views or ())
+            conf_f32 = (
+                conf_logits
+                if conf_logits.dtype == mx.float32
+                else conf_logits.astype(mx.float32)
+            )
             if margins is not None:
+                margins_f32 = (
+                    margins if margins.dtype == mx.float32 else margins.astype(mx.float32)
+                )
                 mx.eval(
                     draft_tokens,
-                    conf_logits,
-                    margins,
+                    conf_f32,
+                    margins_f32,
                     *pending_views,
-                    *self.storage.buffers,
                 )
-                margins_np = np.asarray(margins.astype(mx.float32), dtype=np.float64)
+                margins_np = np.asarray(margins_f32, dtype=np.float64)
             else:
                 mx.eval(
                     draft_tokens,
-                    conf_logits,
+                    conf_f32,
                     *pending_views,
-                    *self.storage.buffers,
                 )
                 margins_np = None
 
             toks_host = draft_tokens.tolist()  # type: ignore[assignment]
-            raw_conf_np = np.asarray(conf_logits.astype(mx.float32), dtype=np.float64)
+            raw_conf_np = np.asarray(conf_f32, dtype=np.float64)
             is_copy = [False] * len(req_ids)
             if self.adaptive_verification:
                 temps = [
