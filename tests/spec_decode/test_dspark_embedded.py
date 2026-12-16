@@ -974,3 +974,127 @@ def test_dspark_release_requests_clears_copy_and_bt_cache() -> None:
     assert proposer._last_proposed == {}
     assert proposer._idle_zero_steps == {}
     assert "r0" not in proposer._copy_drafter._hist_bytes
+
+
+def test_stochastic_block_verification_logsumexp_fast_path() -> None:
+    ctrl = SpeculativeDecodeController(allow_stochastic=True, use_block_verification=True)
+    # Two strong candidate tokens (0, 1) inside top_p=0.95; tokens 2, 3 filtered to -inf.
+    logits = mx.array(
+        [
+            [
+                [10.0, 9.5, -20.0, -20.0],
+                [10.0, 9.5, -20.0, -20.0],
+                [10.0, -20.0, -20.0, 9.5],
+            ]
+        ],
+        dtype=mx.float32,
+    )
+    seg = PagedDecodeSegment(
+        req_id="r0",
+        input_token_ids=(0, 1, 0),
+        start_row=0,
+        num_query_tokens=3,
+        draft_token_ids=(0, 0),
+        cache_start_pos=4,
+        block_ids=((0,),),
+    )
+    for _ in range(16):
+        state = _req_state(temperature=1.0, top_k=0, top_p=0.95, seed=None)
+        out = ctrl.verify_greedy(logits, [("r0", state)], (seg,))[0]
+        assert 1 <= len(out) <= 3
+        for tok in out[:-1]:
+            assert tok in (0, 1)
+        if len(out) == 3:
+            assert out[-1] in (0, 3)
+
+
+def test_dspark_fused_mtp_kv_proj_ingest_matches_unfused() -> None:
+    from mlx_lm.models.deepseek_v41.layers import fuse_quantized_projections
+
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=71)
+    for layer in model.mtp.layers:
+        layer.self_attn.kv_proj = layer.self_attn.kv_proj.to_quantized(
+            group_size=32, bits=8, mode="mxfp8"
+        )
+    fuse_quantized_projections(model)
+    assert getattr(model.mtp, "_kv_proj_fused", None) is not None
+
+    plan = DSV41Plan.from_config(args)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=3,
+        enable_adaptive_verification=False,
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=256, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    specs = plan.cache_layer_configs(16)
+    specs.update(proposer.kv_layer_configs(16))
+    cfg = _grouping_config(16, 256)
+    groups = get_kv_cache_groups(cfg, specs)
+    kv_cfg = get_kv_cache_config_from_groups(cfg, groups, num_blocks=64)
+    kv_cfg.kv_cache_layout = "LBNHC"
+    runtime = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
+    runtime.initialize_from_config(kv_cfg)
+    proposer.bind_dsv41_cache(runtime.storage, kv_cache_config=kv_cfg, max_model_len=256)
+
+    bt = _alloc_tables(runtime, 0, 16)
+    n_aux = len(args.dspark_target_layer_ids)
+    mx.random.seed(73)
+    aux = [
+        (mx.random.normal((6, args.hidden_size)) * 0.2).astype(mx.bfloat16)
+        for _ in range(n_aux)
+    ]
+    prefill = SimpleNamespace(
+        req_id="r0",
+        token_ids=[1, 2, 3, 4, 5, 6],
+        start_pos=0,
+        block_ids=bt,
+    )
+    ctx = ProposeContext(
+        target_hidden_states=None,
+        target_aux_hidden_states=aux,
+        decode_reqs=[],
+        decode_segments=(),
+        decode_token_ids=[],
+        prefill_reqs=[prefill],
+        prefill_token_ids=[7],
+        prefill_result_modes=["final"],
+        request_states={"r0": _req_state()},
+        cu_seqlens=[0, 6],
+        num_decode_segments=0,
+        num_speculative_tokens=3,
+    )
+
+    proposer._ingest_committed(ctx)
+    mx.eval(*proposer.mtp_views)
+    fused_views = [mx.array(v) for v in proposer.mtp_views]
+    mx.eval(*fused_views)
+
+    saved_fused = model.mtp._kv_proj_fused
+    model.mtp._kv_proj_fused = None
+    proposer._valid_ends.clear()
+    proposer._floors.clear()
+    runtime2 = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
+    runtime2.initialize_from_config(kv_cfg)
+    proposer.bind_dsv41_cache(runtime2.storage, kv_cache_config=kv_cfg, max_model_len=256)
+    try:
+        proposer._ingest_committed(ctx)
+        mx.eval(*proposer.mtp_views)
+        for v_fused, v_unfused in zip(fused_views, proposer.mtp_views, strict=True):
+            assert mx.array_equal(v_fused, v_unfused)
+    finally:
+        model.mtp._kv_proj_fused = saved_fused

@@ -435,29 +435,25 @@ class SpeculativeDecodeController:
             mx.array(row_topp, dtype=mx.float32),
             mx.array(row_minp, dtype=mx.float32),
         )
-        probs = mx.softmax(filtered, axis=-1)
-
         draft_idx_arr = mx.array(draft_row_offsets, dtype=mx.int32)
         draft_tok_arr = mx.array(draft_tok_flat, dtype=mx.int32)
-        probs_draft = probs[draft_idx_arr]
-        p_accept_mx = mx.take_along_axis(
-            probs_draft, draft_tok_arr[:, None], axis=-1
-        )[:, 0]
 
         if not has_seeded:
             n_draft_rows = len(draft_row_offsets)
-            res_probs = probs_draft
-            res_probs[mx.arange(n_draft_rows, dtype=mx.int32), draft_tok_arr] = 0.0
-            res_sum_mx = mx.sum(res_probs, axis=-1)
-            res_logits = mx.where(
-                res_probs > 0.0, mx.log(mx.maximum(res_probs, 1e-38)), -1e9
+            filtered_draft = filtered[draft_idx_arr]
+            lse = mx.logsumexp(filtered_draft, axis=-1)
+            draft_logit = mx.take_along_axis(
+                filtered_draft, draft_tok_arr[:, None], axis=-1
+            )[:, 0]
+            p_accept_mx = mx.where(
+                mx.isfinite(draft_logit), mx.exp(draft_logit - lse), 0.0
             )
+            res_sum_mx = mx.maximum(1.0 - p_accept_mx, 0.0)
+            res_logits = filtered_draft
+            res_logits[mx.arange(n_draft_rows, dtype=mx.int32), draft_tok_arr] = -1e9
             res_draws_mx = mx.random.categorical(res_logits)
 
-            bonus_probs = probs[mx.array(bonus_row_offsets, dtype=mx.int32)]
-            bonus_logits = mx.where(
-                bonus_probs > 0.0, mx.log(mx.maximum(bonus_probs, 1e-38)), -1e9
-            )
+            bonus_logits = filtered[mx.array(bonus_row_offsets, dtype=mx.int32)]
             bonus_draws_mx = mx.random.categorical(bonus_logits)
 
             mx.eval(p_accept_mx, res_sum_mx, res_draws_mx, bonus_draws_mx)
@@ -506,6 +502,11 @@ class SpeculativeDecodeController:
                 sampled_token_ids[idx] = output_ids
             return sampled_token_ids
 
+        probs = mx.softmax(filtered, axis=-1)
+        probs_draft = probs[draft_idx_arr]
+        p_accept_mx = mx.take_along_axis(
+            probs_draft, draft_tok_arr[:, None], axis=-1
+        )[:, 0]
         vocab_idx = mx.arange(vocab, dtype=mx.int32)
         mx.eval(probs, p_accept_mx)
         p_accept_host = p_accept_mx.tolist()

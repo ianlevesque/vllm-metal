@@ -418,7 +418,7 @@ class _PagedTextModel(nn.Module):
                     if (
                         int(streams.shape[1]) <= 80
                         and not ced_skip_all
-                        and layer.layer_idx == 2
+                        and layer.layer_idx in (2, 10, 21, 31)
                     ):
                         mx.async_eval(streams, pre_mix, h_ffn, ffn_post, ffn_comb)
                 else:
@@ -882,39 +882,54 @@ class _PagedAttention(nn.Module):
             entry_pos_parts = []
             entry_slot_parts = []
 
+            kept_rows_list: list[int] = []
+            kept_targets: list[
+                tuple[dict[int, tuple[mx.array, mx.array, int]], int, int]
+            ] = []
             for r_idx, (seg_idx, req_start, tok_lo, tok_hi) in enumerate(spans):
                 req_id = step_req_ids[r_idx]
                 key = (self.layer_id, req_id)
                 even_cache = runtime._even_proj_by_req.setdefault(key, {})
                 seg_len = tok_hi - tok_lo
                 req_end = req_start + seg_len
-                bt_np = np.asarray(full_group.block_tables[seg_idx], dtype=np.int32)
-
-                kv_r = kv_all[tok_lo:tok_hi]
-                gate_r = gate_all[tok_lo:tok_hi]
-
                 # Prune stale even entries well behind the active tip while
                 # preserving recent even positions for speculative rejection rollback.
                 prune_before = max(0, req_start - 8)
                 for stale_pos in [p for p in even_cache if p < prune_before]:
                     even_cache.pop(stale_pos, None)
-
                 keep_from = max(req_start, req_end - 8)
                 first_kept = keep_from + (keep_from % 2)
                 for abs_p in range(first_kept, req_end, 2):
-                    local_i = abs_p - req_start
-                    kv_row = kv_r[local_i]
-                    gate_row = gate_r[local_i]
-                    even_cache[abs_p] = (kv_row, gate_row)
-                    runtime._pending_eval_arrays.append(kv_row)
-                    runtime._pending_eval_arrays.append(gate_row)
+                    slot_i = len(kept_rows_list)
+                    kept_rows_list.append(tok_lo + (abs_p - req_start))
+                    kept_targets.append((even_cache, abs_p, slot_i))
+
+            if kept_rows_list:
+                kept_idx_mx = mx.array(kept_rows_list, dtype=mx.int32)
+                kept_kv = kv_all[kept_idx_mx]
+                kept_gate = gate_all[kept_idx_mx]
+                runtime._pending_eval_arrays.append(kept_kv)
+                runtime._pending_eval_arrays.append(kept_gate)
+                for even_cache, abs_p, slot_i in kept_targets:
+                    even_cache[abs_p] = (kept_kv, kept_gate, slot_i)
+
+            for r_idx, (seg_idx, req_start, tok_lo, tok_hi) in enumerate(spans):
+                req_id = step_req_ids[r_idx]
+                even_cache = runtime._even_proj_by_req[(self.layer_id, req_id)]
+                bt_np = np.asarray(full_group.block_tables[seg_idx], dtype=np.int32)
+
+                kv_r = kv_all[tok_lo:tok_hi]
+                gate_r = gate_all[tok_lo:tok_hi]
 
                 hit_end = hit_ends[r_idx] if r_idx < len(hit_ends) else 0
                 if req_start % 2 == 1:
                     prev_pair = even_cache.get(req_start - 1)
                     if prev_pair is not None:
-                        kv_seq = mx.concatenate([prev_pair[0][None, :], kv_r], axis=0)
-                        gate_seq = mx.concatenate([prev_pair[1][None, :], gate_r], axis=0)
+                        p_kv, p_gate, p_slot = prev_pair
+                        kv_seq = mx.concatenate([p_kv[p_slot][None, :], kv_r], axis=0)
+                        gate_seq = mx.concatenate(
+                            [p_gate[p_slot][None, :], gate_r], axis=0
+                        )
                         first_entry = (req_start - 1) // 2
                     elif req_start - 1 < hit_end and int(kv_r.shape[0]) > 1:
                         kv_seq = kv_r[1:]
@@ -1223,7 +1238,7 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
         self._step_engram_cu_seqlens: mx.array | None = None
         self._step_engram_history: mx.array | None = None
         self._even_proj_by_req: dict[
-            tuple[int, str], dict[int, tuple[mx.array, mx.array]]
+            tuple[int, str], dict[int, tuple[mx.array, mx.array, int]]
         ] = {}
         self._pending_eval_arrays: list[mx.array] = []
         self._staged_replay_meta: tuple[tuple[int, ...], tuple[int, ...]] | None = None

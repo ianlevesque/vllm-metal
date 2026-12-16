@@ -1101,11 +1101,40 @@ class DSparkEmbeddedProposer:
         pos_arr = mx.array(np.concatenate(pos_parts), dtype=mx.int32)
         ops = get_ops()
         assert self.mtp_views is not None
+        fused_kv = getattr(self.mtp, "_kv_proj_fused", None)
+        if fused_kv is not None:
+            kv_cat = mx.quantized_matmul(
+                main_x,
+                fused_kv.weight,
+                fused_kv.scales,
+                transpose=True,
+                group_size=fused_kv.group_size,
+                bits=fused_kv.bits,
+                mode=fused_kv.mode,
+            ).astype(self.dtype)
+            splits = getattr(
+                self.mtp,
+                "_kv_proj_splits",
+                tuple(
+                    int(layer.self_attn.kv_proj.weight.shape[0])
+                    for layer in self.mtp.layers
+                ),
+            )
+            kv_offset = 0
+            kv_per_layer: list[mx.array] = []
+            for width in splits:
+                kv_per_layer.append(kv_cat[:, kv_offset : kv_offset + width])
+                kv_offset += width
+        else:
+            kv_per_layer = [
+                layer.self_attn.kv_proj(main_x).astype(self.dtype)
+                for layer in self.mtp.layers
+            ]
         for m, layer in enumerate(self.mtp.layers):
             attn = layer.self_attn
             slots_arr = mx.array(np.concatenate(slot_parts_by_layer[m]), dtype=mx.int32)
             self.mtp_views[m] = ops.dsv41_kv_norm_rope_write_window(
-                attn.kv_proj(main_x).astype(self.dtype),
+                kv_per_layer[m],
                 attn.kv_norm.weight,
                 self.mtp_views[m],
                 slots_arr,
@@ -1454,6 +1483,7 @@ class DSparkEmbeddedProposer:
             base_local = target.lm_head._project_local(
                 hidden.reshape(-1, hidden.shape[-1])
             ).reshape(b, n_draft, local_v)
+            mx.async_eval(base_local)
             use_fused = can_fuse_markov and base_local.dtype in (
                 mx.bfloat16,
                 mx.float16,
@@ -1502,6 +1532,7 @@ class DSparkEmbeddedProposer:
                     .transpose(1, 2, 0, 3)
                     .reshape(b, n_draft, world * local_v)
                 )[:, :, :vocab_size]
+            mx.async_eval(base_logits)
             use_fused = (
                 can_fuse_markov
                 and base_logits.dtype in (mx.bfloat16, mx.float16, mx.float32)
