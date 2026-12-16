@@ -2737,7 +2737,7 @@ def test_wave29_moe_mv34_unroll_and_router_sk1() -> None:
     # 1. MoE MV=3 and MV=4 at TP=2 hidden dimensions (k_in=5120, n_mid=1152) and tail N=130.
     for num_exp, top_k, k_in, n_mid, n_out in (
         (6, 2, 5120, 1152, 5120),
-        (6, 2, 256, 130, 130),
+        (6, 2, 256, 128, 130),
     ):
         gp_w, gp_s = mx.quantize(
             (mx.random.normal((num_exp, n_mid, k_in)) * 0.02).astype(mx.bfloat16),
@@ -2790,6 +2790,42 @@ def test_wave29_moe_mv34_unroll_and_router_sk1() -> None:
                 atol=8e-2,
                 rtol=4e-2,
             )
+
+    # 1b. Standalone gate_up_swiglu MV=3,4 tail check for non-multiple-of-4 N=130.
+    gp_t, gp_ts = mx.quantize(
+        (mx.random.normal((4, 130, 256)) * 0.02).astype(mx.bfloat16),
+        group_size=32,
+        bits=4,
+        mode="mxfp4",
+    )
+    up_t, up_ts = mx.quantize(
+        (mx.random.normal((4, 130, 256)) * 0.02).astype(mx.bfloat16),
+        group_size=32,
+        bits=4,
+        mode="mxfp4",
+    )
+    gp_tf = mx.dequantize(gp_t, gp_ts, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
+    up_tf = mx.dequantize(up_t, up_ts, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
+    for mv in (3, 4):
+        x_t = (mx.random.normal((mv, 256)) * 0.15).astype(mx.bfloat16)
+        inds_t = mx.array([[0, 1] for _ in range(mv)], dtype=mx.uint32)
+        c_exp_t, c_pairs_t, _, ind_t = ops.dsv41_moe_group_routes_indirect(
+            inds_t, 4, (130 + 31) // 32, 2
+        )
+        inter_t = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+            x_t, gp_t, gp_ts, up_t, up_ts, c_exp_t, c_pairs_t, 2, 10.0, indirect_args=ind_t
+        )
+        xf_t = x_t.astype(mx.float32)
+        g_t = mx.clip(mx.einsum("tk,tenk->ten", xf_t, gp_tf[inds_t]), None, 10.0)
+        u_t = mx.clip(mx.einsum("tk,tenk->ten", xf_t, up_tf[inds_t]), -10.0, 10.0)
+        ref_t = (nn.silu(g_t) * u_t).reshape(mv * 2, 130)
+        mx.eval(inter_t, ref_t)
+        np.testing.assert_allclose(
+            np.asarray(inter_t.astype(mx.float32)),
+            np.asarray(ref_t),
+            atol=2e-2,
+            rtol=2e-2,
+        )
 
     # 2. Router split_k=1 fast top-k for both score_func=0 (sigmoid) and score_func=2 (sqrtsoftplus) across bm=4,8,16.
     h_dim = 5120
