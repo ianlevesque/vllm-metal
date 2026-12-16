@@ -2642,6 +2642,7 @@ def test_wave24_prepared_stoch_verify_matches_verify_greedy(
     runner._multimodal_adapter = None
     runner._vocab_size = 5
     runner._paged_request_seq_lens = {"r0": 4}
+    runner._request_states = {"r0": r0}  # type: ignore[assignment]
     runner._paged_attention_runtime = None
     runner._drafter = None
     runner._native_sampling_enabled = False
