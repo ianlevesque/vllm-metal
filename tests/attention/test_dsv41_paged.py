@@ -973,8 +973,8 @@ class TestDSV41FusedKernels:
 
         # Prefix-hit replay from replay_start=28 (hit [0..32)) reuses cached encoder
         # + full blocks without overwriting <32 and matches single_logits.
-        saved_enc_win = np.asarray(runtime.window_views[0][:2].copy())
-        saved_full = np.asarray(runtime.full_views[1][:2].copy())
+        saved_enc_win = np.array(runtime.window_views[0][:2], copy=True)
+        saved_full = np.array(runtime.full_views[1][:2], copy=True)
         prepare_grouped(
             [],
             [(bt, 8, 28)],
