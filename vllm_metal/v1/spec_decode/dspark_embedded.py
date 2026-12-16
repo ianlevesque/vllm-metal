@@ -310,7 +310,6 @@ class _CopyDrafter:
         return [pat[j % period] for j in range(limit)]
 
     def release_requests(self, req_ids: set[str]) -> None:
-        self._bt_decode_cache.clear()
         for req_id in req_ids:
             self._hist_bytes.pop(req_id, None)
             self._hist_len.pop(req_id, None)

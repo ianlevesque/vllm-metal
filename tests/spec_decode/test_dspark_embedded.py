@@ -27,6 +27,7 @@ from vllm_metal.metal import get_ops
 from vllm_metal.v1.spec_decode.dspark_embedded import (
     DSV41AuxCapture,
     DSparkEmbeddedProposer,
+    _CopyDrafter,
     _unpack_mxfp8_rows,
 )
 from vllm_metal.v1.spec_decode.proposer import ProposeContext
@@ -946,3 +947,30 @@ class TestDSparkEmbeddedProposer:
         assert outputs[2] == [55]
         assert outputs[hash("r0")] == [10, 99]
         assert outputs[hash("r1")] == [42]
+
+
+def test_dspark_release_requests_clears_copy_and_bt_cache() -> None:
+    copy = _CopyDrafter()
+    copy.sync_request("r0", [1, 2, 3, 4, 1, 2, 3, 4])
+    copy.observe("r0", 2, 2)
+    copy.release_requests({"r0"})
+    assert "r0" not in copy._hist_bytes
+    assert "r0" not in copy._hist_len
+    assert "r0" not in copy._stats
+
+    proposer = object.__new__(DSparkEmbeddedProposer)
+    proposer._bt_decode_cache = {0: (((1, 2),), mx.array([[1, 2]], dtype=mx.int32))}
+    proposer._valid_ends = {"r0": 10}
+    proposer._floors = {"r0": 1}
+    proposer._last_proposed = {"r0": (2, None, False)}
+    proposer._idle_zero_steps = {"r0": 1}
+    proposer._copy_drafter = _CopyDrafter()
+    proposer._copy_drafter.sync_request("r0", [5, 6, 7, 8])
+
+    proposer.release_requests({"r0"})
+    assert proposer._bt_decode_cache == {}
+    assert proposer._valid_ends == {}
+    assert proposer._floors == {}
+    assert proposer._last_proposed == {}
+    assert proposer._idle_zero_steps == {}
+    assert "r0" not in proposer._copy_drafter._hist_bytes
