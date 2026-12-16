@@ -268,7 +268,7 @@ class TestDSV41PagedParity:
     def test_packed_prefill_decode_and_engram_match_reference(self) -> None:
         args = _make_tiny_args(with_engram=True)
         reference = Model(args)
-        _init_weights(reference, seed=95)
+        _init_weights(reference, seed=2)
 
         paged = Model(args)
         _clone_weights(reference, paged)
