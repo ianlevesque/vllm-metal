@@ -1105,3 +1105,67 @@ def test_dspark_fused_mtp_kv_proj_ingest_matches_unfused() -> None:
             assert mx.array_equal(v_fused, v_unfused)
     finally:
         model.mtp._kv_proj_fused = saved_fused
+
+
+def test_markov_readout_replicated_vocab_under_tp_skips_all_gather(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
+
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=91)
+    assert isinstance(model.lm_head, PackedBF16LMHead)
+    model.lm_head.sharding_group = None
+    assert model.lm_head.local_vocab_size == args.vocab_size
+    assert int(model.mtp.markov_head.head.weight.shape[0]) == args.vocab_size
+
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=3,
+        enable_adaptive_verification=False,
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=256, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+
+    mx.random.seed(93)
+    head_hidden = (mx.random.normal((2, 3, args.hidden_size)) * 0.25).astype(
+        mx.bfloat16
+    )
+    hidden = (mx.random.normal((2, 3, args.hidden_size)) * 0.25).astype(mx.bfloat16)
+    anchor_ids = mx.array([5, 17], dtype=mx.int32)
+
+    model.mtp.sharding_group = None
+    ref_toks, ref_conf, ref_margins = proposer._markov_readout(
+        head_hidden, hidden, anchor_ids, n_draft=3
+    )
+    mx.eval(ref_toks, ref_conf, ref_margins)
+
+    model.mtp.sharding_group = SimpleNamespace(size=lambda: 2, rank=lambda: 1)
+    monkeypatch.setattr(
+        mx.distributed,
+        "all_gather",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected all_gather")),
+    )
+    got_toks, got_conf, got_margins = proposer._markov_readout(
+        head_hidden, hidden, anchor_ids, n_draft=3
+    )
+    mx.eval(got_toks, got_conf, got_margins)
+
+    assert mx.array_equal(got_toks, ref_toks)
+    assert mx.allclose(got_conf, ref_conf, atol=1e-5, rtol=1e-5)
+    assert got_margins is not None and ref_margins is not None
+    assert mx.allclose(got_margins, ref_margins, atol=1e-5, rtol=1e-5)
+

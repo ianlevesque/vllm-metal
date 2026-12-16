@@ -1460,6 +1460,8 @@ class DSparkEmbeddedProposer:
             group is not None
             and group.size() > 1
             and isinstance(target.lm_head, PackedBF16LMHead)
+            and target.lm_head.sharding_group is not None
+            and target.lm_head.local_vocab_size < vocab_size
             and mtp.markov_head.head.weight.shape[0] == target.lm_head.local_vocab_size
         )
         prev = anchor_ids
@@ -1483,7 +1485,6 @@ class DSparkEmbeddedProposer:
             base_local = target.lm_head._project_local(
                 hidden.reshape(-1, hidden.shape[-1])
             ).reshape(b, n_draft, local_v)
-            mx.async_eval(base_local)
             use_fused = can_fuse_markov and base_local.dtype in (
                 mx.bfloat16,
                 mx.float16,
@@ -1532,7 +1533,6 @@ class DSparkEmbeddedProposer:
                     .transpose(1, 2, 0, 3)
                     .reshape(b, n_draft, world * local_v)
                 )[:, :, :vocab_size]
-            mx.async_eval(base_logits)
             use_fused = (
                 can_fuse_markov
                 and base_logits.dtype in (mx.bfloat16, mx.float16, mx.float32)

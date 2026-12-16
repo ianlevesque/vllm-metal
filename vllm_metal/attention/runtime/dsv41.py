@@ -418,7 +418,7 @@ class _PagedTextModel(nn.Module):
                     if (
                         int(streams.shape[1]) <= 80
                         and not ced_skip_all
-                        and layer.layer_idx in (2, 10, 21, 31)
+                        and layer.layer_idx == 2
                     ):
                         mx.async_eval(streams, pre_mix, h_ffn, ffn_post, ffn_comb)
                 else:
