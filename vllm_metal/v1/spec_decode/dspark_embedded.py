@@ -718,6 +718,7 @@ class DSparkEmbeddedProposer:
             int, tuple[tuple[tuple[int, ...], ...], mx.array]
         ] = {}
         self._mtp_layer_specs: tuple[Any, ...] | None = None
+        self._defer_ingest_flush: bool = False
 
     def _build_mtp_layer_specs(self) -> tuple[Any, ...]:
         from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchLinear
@@ -1112,7 +1113,11 @@ class DSparkEmbeddedProposer:
         if ctx.finished_req_ids:
             self.release_requests(ctx.finished_req_ids)
 
-        self._ingest_committed(ctx)
+        self._defer_ingest_flush = True
+        try:
+            self._ingest_committed(ctx)
+        finally:
+            self._defer_ingest_flush = False
         self._observe_verified_step(ctx)
 
         eligible = self.controller.draft_eligible_requests(
@@ -1172,8 +1177,8 @@ class DSparkEmbeddedProposer:
 
         if not req_ids:
             pending_views = tuple(self.mtp_views or ())
-            if pending_views or self.storage.buffers:
-                mx.async_eval(*pending_views, *self.storage.buffers)
+            if pending_views:
+                mx.async_eval(*pending_views)
             return None
 
         any_stoch_req = any(
@@ -1216,8 +1221,8 @@ class DSparkEmbeddedProposer:
 
         if all_full_copy:
             pending_views = tuple(self.mtp_views or ())
-            if pending_views or self.storage.buffers:
-                mx.eval(*pending_views, *self.storage.buffers)
+            if pending_views:
+                mx.eval(*pending_views)
             probs_np = np.zeros((len(req_ids), n_draft), dtype=np.float64)
             toks_host: list[list[int]] = []
             feats_np: np.ndarray | None = None
@@ -1261,7 +1266,6 @@ class DSparkEmbeddedProposer:
                     conf_f32,
                     margins_f32,
                     *pending_views,
-                    *self.storage.buffers,
                 )
                 margins_np = np.asarray(margins_f32, dtype=np.float64)
             else:
@@ -1269,7 +1273,6 @@ class DSparkEmbeddedProposer:
                     draft_tokens,
                     conf_f32,
                     *pending_views,
-                    *self.storage.buffers,
                 )
                 margins_np = None
 
@@ -1534,7 +1537,7 @@ class DSparkEmbeddedProposer:
                 float(attn.rope.mscale),
             )
         self._valid_ends.update(updates)
-        if self.mtp_views:
+        if self.mtp_views and not getattr(self, "_defer_ingest_flush", False):
             mx.async_eval(*self.mtp_views)
 
     @staticmethod
@@ -1877,7 +1880,6 @@ class DSparkEmbeddedProposer:
         hidden = mx.fast.rms_norm(
             head_hidden, self.mtp.norm.weight, float(self.mtp.norm.eps)
         )
-        mx.async_eval(head_hidden, hidden)
         return self._markov_readout(head_hidden, hidden, anchor_mx, n_draft=n_draft)
 
     def _project_draft_lm_local(self, x_2d: mx.array) -> mx.array:

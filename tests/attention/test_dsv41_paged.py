@@ -2350,3 +2350,94 @@ def test_dsv41_stoch_verify_exact_mass_and_edge_cases() -> None:
     assert float(p_a[3].item()) == pytest.approx(0.0)
     assert float(r_s[3].item()) == pytest.approx(0.0)
     assert int(tok_a[3].item()) in (0, 400)
+
+
+def test_wave21_bank_free_gu_ktiled_dn_tg256_and_comp_r2_memo() -> None:
+    ops = get_ops()
+    mx.random.seed(2121)
+
+    # 1. Verify padded sh_x gate_up_tg256 + K-tiled sh_in down_tg256 across MV=1..4,
+    # K in {384, 5120}, and tail N % 64 != 0 against dequantized FP32 reference.
+    num_exp, top_k = 4, 2
+    for k_in, n_mid, n_out in ((5120, 128, 130), (384, 1152, 70)):
+        gp_w = mx.random.randint(0, 2**31 - 1, shape=(num_exp, n_mid, k_in // 8), dtype=mx.uint32)
+        gp_s = mx.random.randint(123, 129, shape=(num_exp, n_mid, k_in // 32), dtype=mx.uint8)
+        up_w = mx.random.randint(0, 2**31 - 1, shape=(num_exp, n_mid, k_in // 8), dtype=mx.uint32)
+        up_s = mx.random.randint(123, 129, shape=(num_exp, n_mid, k_in // 32), dtype=mx.uint8)
+        dn_w = mx.random.randint(0, 2**31 - 1, shape=(num_exp, n_out, n_mid // 8), dtype=mx.uint32)
+        dn_s = mx.random.randint(123, 129, shape=(num_exp, n_out, n_mid // 32), dtype=mx.uint8)
+        gp_f = mx.dequantize(gp_w, gp_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
+        up_f = mx.dequantize(up_w, up_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
+        dn_f = mx.dequantize(dn_w, dn_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
+
+        for mv in (1, 2, 3, 4):
+            t_tok = max(2, mv)
+            x = (mx.random.normal((t_tok, k_in)) * 0.25).astype(mx.bfloat16)
+            inds_rows = [[0, 1] for _ in range(mv)] + [[2, 3] for _ in range(t_tok - mv)]
+            inds = mx.array(inds_rows, dtype=mx.uint32)
+            scores = mx.full((t_tok, top_k), 0.5, dtype=mx.float32)
+            c_exp, c_pairs, p2o, ind_args = ops.dsv41_moe_group_routes_indirect(
+                inds, num_exp, (n_mid + 31) // 32, (n_out + 63) // 64
+            )
+            inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+                x, gp_w, gp_s, up_w, up_s, c_exp, c_pairs, top_k, 10.0, indirect_args=ind_args
+            )
+            exp_out = ops.dsv41_mxfp4_moe_down(
+                inter, dn_w, dn_s, c_exp, c_pairs, indirect_args=ind_args, kernel_threads=256
+            )
+            got = ops.dsv41_moe_combine(exp_out, scores, p2o)
+
+            xf = x.astype(mx.float32)
+            g_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, gp_f[inds]), None, 10.0)
+            u_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, up_f[inds]), -10.0, 10.0)
+            inter_ref = nn.silu(g_ref) * u_ref
+            eo_ref = mx.einsum("ten,eonk->teo", inter_ref, dn_f[inds])
+            ref = mx.sum(eo_ref * scores[:, :, None], axis=1)
+            mx.eval(got, ref)
+            np.testing.assert_allclose(
+                np.asarray(got.astype(mx.float32)),
+                np.asarray(ref),
+                atol=1.5e-1,
+                rtol=4e-2,
+            )
+
+    # 2. Verify ratio=2 per-forward entry_pos/entry_slots memo reuses identical tensors across kv_sources
+    # and stays isolated when decode starts at an odd position after even history population.
+    args = _make_tiny_args(with_engram=False)
+    args.compress_ratios = (0, 2, 2, 2, 1, 1)
+    args.kv_source_layer_ids = (1, 2, 4)
+    args.index_source_layer_ids = (1, 2, 4)
+    args.index_topk = 16
+    paged = Model(args)
+    _init_weights(paged, seed=2122)
+    runtime = _build_runtime(paged, block_size=16, max_len=64, num_blocks=64)
+    bt = _alloc_tables(runtime, 0, 16)
+    try:
+        l1 = paged.model._inner.layers[1].self_attn
+        l2 = paged.model._inner.layers[2].self_attn
+        x_pref = (mx.random.normal((1, 5, args.hidden_size)) * 0.1).astype(mx.bfloat16)
+        prepare_grouped([], [(bt, 5, 0)], runtime.kv_group_block_sizes())
+        runtime.populate_step_context(req_ids=["r0"], ctx=runtime.context)
+        shared_p: dict[str, object] = {}
+        l1._compress_and_write_full(x_pref[0], shared_p)
+        l2._compress_and_write_full(x_pref[0], shared_p)
+        r2_keys = [k for k in runtime._memo if isinstance(k, tuple) and k[0] == "comp_r2_pos_slots"]
+        assert len(r2_keys) == 1
+        assert len(runtime._pending_eval_arrays) == 4  # 2 tensors per layer (kv_all, gate_all)
+        mx.eval(*runtime._pending_eval_arrays, *runtime.full_views)
+        runtime.materialize_pending_state()
+        clear_context()
+
+        # Next decode step starting at odd pos=5 uses each layer's cached even position pos=4 cleanly.
+        x_dec = (mx.random.normal((1, 2, args.hidden_size)) * 0.1).astype(mx.bfloat16)
+        prepare_grouped([(bt, 5, 2)], [], runtime.kv_group_block_sizes())
+        runtime.populate_step_context(req_ids=["r0"], ctx=runtime.context)
+        shared_d: dict[str, object] = {}
+        l1._compress_and_write_full(x_dec[0], shared_d)
+        l2._compress_and_write_full(x_dec[0], shared_d)
+        mx.eval(*runtime._pending_eval_arrays, *runtime.full_views)
+        runtime.materialize_pending_state()
+    finally:
+        clear_context()
+        runtime.release_kv_memory()
+

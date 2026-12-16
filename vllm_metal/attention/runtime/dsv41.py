@@ -1216,18 +1216,27 @@ class _PagedAttention(nn.Module):
                 kv_all = comp.kv_proj(h_f32)
                 gate_all = comp.gate_proj(h_f32)
 
+            def _build_r2_spans() -> tuple[tuple[np.ndarray, int], ...]:
+                return tuple(
+                    (
+                        np.asarray(full_group.block_tables[seg_idx], dtype=np.int32),
+                        hit_ends[r_idx] if r_idx < len(hit_ends) else 0,
+                    )
+                    for r_idx, (seg_idx, _, _, _) in enumerate(spans)
+                )
+
+            r2_spans = runtime._per_forward(("comp_r2_spans", full_group_idx), _build_r2_spans)
             pair_kvs: list[mx.array] = []
             pair_gates: list[mx.array] = []
-            entry_pos_parts = []
-            entry_slot_parts = []
+            pair_specs: list[tuple[int, int, int]] = []
+            stored_even = False
 
-            for r_idx, (seg_idx, req_start, tok_lo, tok_hi) in enumerate(spans):
+            for r_idx, (_, req_start, tok_lo, tok_hi) in enumerate(spans):
                 req_id = step_req_ids[r_idx]
                 key = (self.layer_id, req_id)
                 even_cache = runtime._even_proj_by_req.setdefault(key, {})
                 seg_len = tok_hi - tok_lo
                 req_end = req_start + seg_len
-                bt_np = np.asarray(full_group.block_tables[seg_idx], dtype=np.int32)
 
                 kv_r = kv_all[tok_lo:tok_hi]
                 gate_r = gate_all[tok_lo:tok_hi]
@@ -1241,13 +1250,10 @@ class _PagedAttention(nn.Module):
                 first_kept = keep_from + (keep_from % 2)
                 for abs_p in range(first_kept, req_end, 2):
                     local_i = abs_p - req_start
-                    kv_row = kv_r[local_i]
-                    gate_row = gate_r[local_i]
-                    even_cache[abs_p] = (kv_row, gate_row)
-                    runtime._pending_eval_arrays.append(kv_row)
-                    runtime._pending_eval_arrays.append(gate_row)
+                    even_cache[abs_p] = (kv_r[local_i], gate_r[local_i])
+                    stored_even = True
 
-                hit_end = hit_ends[r_idx] if r_idx < len(hit_ends) else 0
+                _, hit_end = r2_spans[r_idx]
                 if req_start % 2 == 1:
                     prev_pair = even_cache.get(req_start - 1)
                     if prev_pair is not None:
@@ -1279,15 +1285,11 @@ class _PagedAttention(nn.Module):
                     pair_gates.append(
                         gate_seq[:usable].reshape(num_pairs, 2, COMPRESS_HEAD_DIM)
                     )
-                    e_np = np.arange(first_entry, first_entry + num_pairs, dtype=np.int32)
-                    slots_np = (
-                        bt_np[e_np // entries_per_block] * entries_per_block
-                        + (e_np % entries_per_block)
-                    )
-                    if hit_end > 0:
-                        slots_np = np.where((2 * e_np + 1) < hit_end, -1, slots_np)
-                    entry_pos_parts.append(e_np)
-                    entry_slot_parts.append(slots_np)
+                    pair_specs.append((r_idx, first_entry, num_pairs))
+
+            if stored_even:
+                runtime._pending_eval_arrays.append(kv_all)
+                runtime._pending_eval_arrays.append(gate_all)
 
             if pair_kvs:
                 pkv = pair_kvs[0] if len(pair_kvs) == 1 else mx.concatenate(pair_kvs, axis=0)
@@ -1298,8 +1300,30 @@ class _PagedAttention(nn.Module):
                 )
                 pooled = mx.sum(pkv * mx.softmax(pgate, axis=1), axis=1).astype(x_2d.dtype)
                 latent = comp.kv_norm(pooled)
-                entry_pos = mx.array(np.concatenate(entry_pos_parts), dtype=mx.int32)
-                entry_slots = mx.array(np.concatenate(entry_slot_parts), dtype=mx.int32)
+
+                def _build_r2_pos_slots() -> tuple[mx.array, mx.array]:
+                    entry_pos_parts: list[np.ndarray] = []
+                    entry_slot_parts: list[np.ndarray] = []
+                    for r_idx, first_entry, num_pairs in pair_specs:
+                        bt_np, hit_end = r2_spans[r_idx]
+                        e_np = np.arange(first_entry, first_entry + num_pairs, dtype=np.int32)
+                        slots_np = (
+                            bt_np[e_np // entries_per_block] * entries_per_block
+                            + (e_np % entries_per_block)
+                        )
+                        if hit_end > 0:
+                            slots_np = np.where((2 * e_np + 1) < hit_end, -1, slots_np)
+                        entry_pos_parts.append(e_np)
+                        entry_slot_parts.append(slots_np)
+                    return (
+                        mx.array(np.concatenate(entry_pos_parts), dtype=mx.int32),
+                        mx.array(np.concatenate(entry_slot_parts), dtype=mx.int32),
+                    )
+
+                entry_pos, entry_slots = runtime._per_forward(
+                    ("comp_r2_pos_slots", full_group_idx, tuple(pair_specs)),
+                    _build_r2_pos_slots,
+                )
             else:
                 latent = None
                 entry_pos = None

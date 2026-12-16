@@ -2255,7 +2255,98 @@ def test_wave20_tile_cost_share_and_greedy_effective_dead_rows_tau(
     assert 4 + sum(counts_stoch) <= 13
 
 
+def test_wave21_deferred_ingest_flush_single_eval_in_propose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.kv_cache_interface import get_kv_cache_config_from_groups, get_kv_cache_groups
 
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=2123)
+    plan = DSV41Plan.from_config(args)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=3,
+        enable_adaptive_verification=False,
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=256, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    specs = plan.cache_layer_configs(16)
+    specs.update(proposer.kv_layer_configs(16))
+    cfg = _grouping_config(16, 256)
+    groups = get_kv_cache_groups(cfg, specs)
+    kv_cfg = get_kv_cache_config_from_groups(cfg, groups, num_blocks=64)
+    kv_cfg.kv_cache_layout = "LBNHC"
+    runtime = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
+    runtime.initialize_from_config(kv_cfg)
+    runtime.patch_model(model)
+    proposer.bind_dsv41_cache(runtime.storage, kv_cache_config=kv_cfg, max_model_len=256)
+    try:
+        bt = _alloc_tables(runtime, 0, 16)
+        st = _req_state(token_ids=[5, 6, 7], block_ids=tuple(tuple(g) for g in bt))
+        aux = tuple(
+            mx.ones((3, args.hidden_size), dtype=mx.bfloat16) * 0.05
+            for _ in args.dspark_target_layer_ids
+        )
+        prefill = SimpleNamespace(req_id="r0", token_ids=[5, 6, 7], start_pos=0)
+        ctx = ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=aux,
+            decode_reqs=[],
+            decode_segments=(),
+            decode_token_ids=(),
+            prefill_reqs=[prefill],  # type: ignore[list-item]
+            prefill_token_ids=[8],
+            prefill_result_modes=["final"],
+            request_states={"r0": st},  # type: ignore[dict-item]
+            cu_seqlens=[0, 3],
+            num_decode_segments=0,
+            num_speculative_tokens=3,
+            finished_req_ids=set(),
+        )
+        monkeypatch.setattr(
+            proposer.controller,
+            "draft_eligible_requests",
+            lambda *a, **k: [("r0", st)],
+        )
+        async_calls: list[int] = []
+        sync_calls: list[int] = []
+        orig_async_eval = mx.async_eval
+        orig_eval = mx.eval
 
+        def _spy_async_eval(*arrs: mx.array):
+            async_calls.append(len(arrs))
+            return orig_async_eval(*arrs)
+
+        def _spy_eval(*arrs: mx.array):
+            sync_calls.append(len(arrs))
+            return orig_eval(*arrs)
+
+        monkeypatch.setattr(mx, "async_eval", _spy_async_eval)
+        monkeypatch.setattr(mx, "eval", _spy_eval)
+        monkeypatch.setenv("VLLM_METAL_DSPARK_TAU", "0.0")
+        out = proposer.propose(ctx)
+        assert out is not None
+        assert len(out.draft_token_ids[0]) == 3
+        # Neither _ingest_committed nor _run_draft emits an intermediate mx.async_eval,
+        # and the single mx.eval evaluates only draft outputs + mtp_views (not all target storage buffers).
+        assert async_calls == []
+        assert len(sync_calls) == 1
+        assert sync_calls[0] < len(runtime.storage.buffers)
+        assert proposer._defer_ingest_flush is False
+    finally:
+        runtime.release_kv_memory()
 
 
