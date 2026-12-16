@@ -110,6 +110,13 @@ _WARM_MARGIN_CONFIDENCE_INTERCEPTS: tuple[float, ...] = (
     -2.25,
     -2.23,
 )
+_GREEDY_MARGIN_CONFIDENCE_LOGIT_BONUS: tuple[float, ...] = (
+    0.32,
+    0.42,
+    0.58,
+    0.58,
+    0.52,
+)
 _DEFAULT_ADAPTIVE_ROW_COST = 0.038
 _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE = 1.8
 _SMALL_BATCH_L2_ROW_COST_BONUS = 0.76
@@ -181,8 +188,30 @@ class _OnlineAcceptanceEstimator:
             raw = raw + _CONFIDENCE_MARGIN_GAIN * np.log1p(m)
         return np.clip(raw, -_MAX_LOG_ODDS, _MAX_LOG_ODDS)
 
-    def predict(self, features: np.ndarray) -> np.ndarray:
-        z = self.intercept[None, : features.shape[1]] + (self.slope * features)
+    def predict(
+        self,
+        features: np.ndarray,
+        *,
+        greedy_mask: Sequence[bool] | np.ndarray | None = None,
+        greedy_bonus_scale: float = 0.0,
+    ) -> np.ndarray:
+        n_cols = int(features.shape[1])
+        z = self.intercept[None, :n_cols] + (self.slope * features)
+        if greedy_mask is not None and greedy_bonus_scale > 0.0 and n_cols > 0:
+            bonus = (
+                np.array(
+                    [
+                        _GREEDY_MARGIN_CONFIDENCE_LOGIT_BONUS[
+                            min(t, len(_GREEDY_MARGIN_CONFIDENCE_LOGIT_BONUS) - 1)
+                        ]
+                        for t in range(n_cols)
+                    ],
+                    dtype=np.float64,
+                )
+                * float(greedy_bonus_scale)
+            )
+            mask = np.asarray(greedy_mask, dtype=bool).reshape(-1, 1)
+            z = z + np.where(mask, bonus[None, :], 0.0)
         z = np.clip(z, -_MAX_LOG_ODDS, _MAX_LOG_ODDS)
         return 1.0 / (1.0 + np.exp(-z))
 
@@ -588,11 +617,23 @@ class DSparkEmbeddedProposer:
         self.c4_scale = float(
             os.environ.get("VLLM_METAL_ADAPTIVE_C4_SCALE", "0.0")
         )
+        self.c2_stoch_scale = float(
+            os.environ.get("VLLM_METAL_ADAPTIVE_C2_STOCH_SCALE", "0.0")
+        )
+        self.c4_stoch_scale = float(
+            os.environ.get("VLLM_METAL_ADAPTIVE_C4_STOCH_SCALE", "0.0")
+        )
         self.dead_rows_tau = float(
             os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", str(_DEFAULT_DEAD_ROWS_TAU))
         )
         self.dead_rows_tau_b4 = float(
             os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4", "-1.0")
+        )
+        self.dead_rows_tau_b4_stoch = float(
+            os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4_STOCH", "0.20")
+        )
+        self.greedy_bonus_scale = float(
+            os.environ.get("VLLM_METAL_DSPARK_GREEDY_BONUS_SCALE", "1.0")
         )
         self.max_draft_b2 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B2", "0"))
         self.max_draft_b4 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0"))
@@ -918,7 +959,9 @@ class DSparkEmbeddedProposer:
         else:
             dead_tau = float(getattr(self, "dead_rows_tau", _DEFAULT_DEAD_ROWS_TAU))
         if stochastic and b >= 4:
-            dead_tau = max(dead_tau, 0.20)
+            dead_tau = max(
+                dead_tau, float(getattr(self, "dead_rows_tau_b4_stoch", 0.20))
+            )
         candidates: list[tuple[float, int]] = []
         for idx, (limit, p_row) in enumerate(zip(limits, probs, strict=True)):
             s = 1.0
@@ -934,8 +977,16 @@ class DSparkEmbeddedProposer:
         if b >= 4 and max_verify_b4 > b:
             total_avail = min(total_avail, max_verify_b4 - b)
         c1_scale = getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
-        c2_scale = 0.0 if (stochastic and b >= 2) else float(getattr(self, "c2_scale", 0.0))
-        c4_scale = 0.0 if (stochastic and b >= 2) else float(getattr(self, "c4_scale", 0.0))
+        c2_scale = (
+            float(getattr(self, "c2_stoch_scale", 0.0))
+            if (stochastic and b >= 2)
+            else float(getattr(self, "c2_scale", 0.0))
+        )
+        c4_scale = (
+            float(getattr(self, "c4_stoch_scale", 0.0))
+            if (stochastic and b >= 2)
+            else float(getattr(self, "c4_scale", 0.0))
+        )
         online_cost = getattr(self, "_online_cost", None)
         eff_row_cost = (
             online_cost.row_cost(b) if online_cost is not None else self.row_cost
@@ -1154,7 +1205,17 @@ class DSparkEmbeddedProposer:
                 feats_np = self._estimator.build_features(
                     raw_conf_np, margins_np, temperatures=temps
                 )
-                probs_np = self._estimator.predict(feats_np)
+                greedy_mask = [t < GREEDY_TEMPERATURE_EPS for t in temps]
+                bonus_scale = (
+                    0.0
+                    if getattr(self, "online_irls", False)
+                    else float(getattr(self, "greedy_bonus_scale", 1.0))
+                )
+                probs_np = self._estimator.predict(
+                    feats_np,
+                    greedy_mask=greedy_mask,
+                    greedy_bonus_scale=bonus_scale,
+                )
                 # Override per request if suffix copy beats DSpark expected yield.
                 for idx, (c_toks, c_rate, limit) in enumerate(
                     zip(copy_proposals, copy_rates, limits, strict=True)

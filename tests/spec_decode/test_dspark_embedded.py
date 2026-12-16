@@ -1860,6 +1860,85 @@ def test_wave15_top2_bias_stochastic_guard_and_lockstep_verify(
     assert 1 <= len(out_r0[0]) <= 6
 
 
+def test_wave16_greedy_logit_bonus_and_stochastic_scale_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_metal.v1.spec_decode.dspark_embedded import (
+        DSparkEmbeddedProposer,
+        _OnlineAcceptanceEstimator,
+    )
+    from vllm_metal.v1.spec_decode.runtime import SpeculativeDecodeController
+
+    # 1. Default predict(feats) stays invariant; greedy_mask only lifts greedy rows when bonus > 0.
+    est = _OnlineAcceptanceEstimator(num_steps=5)
+    feats = np.full((2, 5), 0.5, dtype=np.float64)
+    p_base = est.predict(feats)
+    p_zero = est.predict(feats, greedy_mask=[True, False], greedy_bonus_scale=0.0)
+    p_greedy = est.predict(feats, greedy_mask=[True, False], greedy_bonus_scale=1.0)
+    np.testing.assert_allclose(p_zero, p_base, atol=1e-12)
+    np.testing.assert_allclose(p_greedy[1], p_base[1], atol=1e-12)
+    assert np.all(p_greedy[0] > p_base[0])
+
+    # 2. Stochastic cost-scale and B>=4 dead-tau overrides lift stochastic counts over defaults.
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=1601)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_ROW_COST", "0.034")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C1_SCALE", "1.32")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C2_SCALE", "1.26")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_SCALE", "0.36")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", "0.12")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4", "0.09")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0")
+
+    p_row = [0.70, 0.25, 0.90, 0.90, 0.90]
+    proposer_default = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    assert proposer_default.c2_stoch_scale == pytest.approx(0.0)
+    assert proposer_default.c4_stoch_scale == pytest.approx(0.0)
+    assert proposer_default.dead_rows_tau_b4_stoch == pytest.approx(0.20)
+    counts_default_b4 = proposer_default._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"],
+        np.array([p_row] * 4, dtype=np.float64),
+        [5, 5, 5, 5],
+        stochastic=True,
+    )
+    assert counts_default_b4 == [1, 1, 1, 1]
+
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C2_STOCH_SCALE", "0.85")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_STOCH_SCALE", "0.72")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4_STOCH", "0.16")
+    proposer_tuned = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    assert proposer_tuned.c2_stoch_scale == pytest.approx(0.85)
+    assert proposer_tuned.c4_stoch_scale == pytest.approx(0.72)
+    assert proposer_tuned.dead_rows_tau_b4_stoch == pytest.approx(0.16)
+    counts_tuned_b4 = proposer_tuned._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"],
+        np.array([p_row] * 4, dtype=np.float64),
+        [5, 5, 5, 5],
+        stochastic=True,
+    )
+    assert counts_tuned_b4 == [2, 2, 2, 2]
+
+
+
 
 
 
