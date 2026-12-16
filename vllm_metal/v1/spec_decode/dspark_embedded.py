@@ -643,6 +643,9 @@ class DSparkEmbeddedProposer:
         self.dead_rows_tau_b4 = float(
             os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4", "-1.0")
         )
+        self.dead_rows_tau_b2_stoch = float(
+            os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B2_STOCH", "-1.0")
+        )
         self.dead_rows_tau_b4_stoch = float(
             os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4_STOCH", "0.20")
         )
@@ -656,12 +659,18 @@ class DSparkEmbeddedProposer:
             os.environ.get("VLLM_METAL_ADAPTIVE_C1_STOCH_SCALE", "0.0")
         )
         self.max_draft_b2 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B2", "0"))
+        self.max_draft_b2_stoch = int(
+            os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B2_STOCH", "0")
+        )
         self.max_draft_b4 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0"))
         self.max_draft_b4_stoch = int(
             os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4_STOCH", "0")
         )
         self.max_verify_rows_b2 = int(
             os.environ.get("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B2", "0")
+        )
+        self.max_verify_rows_b2_stoch = int(
+            os.environ.get("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B2_STOCH", "0")
         )
         self.max_verify_rows_b4 = int(
             os.environ.get("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4", "0")
@@ -991,7 +1000,8 @@ class DSparkEmbeddedProposer:
         if b == 0:
             return []
         dead_tau_b4 = float(getattr(self, "dead_rows_tau_b4", -1.0))
-        if b >= 4 and dead_tau_b4 >= 0.0:
+        explicit_b4_tau = b >= 4 and dead_tau_b4 >= 0.0
+        if explicit_b4_tau:
             dead_tau = dead_tau_b4
         else:
             dead_tau = float(getattr(self, "dead_rows_tau", _DEFAULT_DEAD_ROWS_TAU))
@@ -1033,7 +1043,13 @@ class DSparkEmbeddedProposer:
             dead_tau = max(
                 dead_tau, float(getattr(self, "dead_rows_tau_b4_stoch", 0.20))
             )
-        elif not stochastic and dead_tau > 0.0 and eff_rc > 0.0:
+        elif stochastic and 2 <= b <= 3:
+            dead_tau_b2_stoch = float(
+                getattr(self, "dead_rows_tau_b2_stoch", -1.0)
+            )
+            if dead_tau_b2_stoch >= 0.0:
+                dead_tau = max(dead_tau, dead_tau_b2_stoch)
+        elif not stochastic and not explicit_b4_tau and dead_tau > 0.0 and eff_rc > 0.0:
             dead_tau = min(dead_tau, (2.0 * eff_rc) / (1.0 + 3.0 * eff_rc))
 
         candidates: list[tuple[float, int]] = []
@@ -1053,11 +1069,16 @@ class DSparkEmbeddedProposer:
             if (stochastic and max_verify_b4_stoch > 0)
             else int(getattr(self, "max_verify_rows_b4", 0))
         )
-        max_verify_b2 = int(getattr(self, "max_verify_rows_b2", 0))
+        max_verify_b2_stoch = int(getattr(self, "max_verify_rows_b2_stoch", 0))
+        eff_max_verify_b2 = (
+            max_verify_b2_stoch
+            if (stochastic and max_verify_b2_stoch > 0)
+            else int(getattr(self, "max_verify_rows_b2", 0))
+        )
         if b >= 4 and eff_max_verify_b4 > b:
             total_avail = min(total_avail, eff_max_verify_b4 - b)
-        elif 2 <= b <= 3 and max_verify_b2 > b:
-            total_avail = min(total_avail, max_verify_b2 - b)
+        elif 2 <= b <= 3 and eff_max_verify_b2 > b:
+            total_avail = min(total_avail, eff_max_verify_b2 - b)
         tile_cost_share = float(
             getattr(self, "tile_cost_share", _CALIBRATED_TILE_COST_SHARE)
         )
@@ -1187,10 +1208,16 @@ class DSparkEmbeddedProposer:
             if (any_stoch_req and max_b4_stoch > 0)
             else self.max_draft_b4
         )
+        max_b2_stoch = int(getattr(self, "max_draft_b2_stoch", 0))
+        eff_max_b2 = (
+            max_b2_stoch
+            if (any_stoch_req and max_b2_stoch > 0)
+            else self.max_draft_b2
+        )
         if eff_max_b4 > 0 and len(req_ids) >= 4:
             limits = [min(lim, eff_max_b4) for lim in limits]
-        elif self.max_draft_b2 > 0 and len(req_ids) >= 2:
-            limits = [min(lim, self.max_draft_b2) for lim in limits]
+        elif eff_max_b2 > 0 and len(req_ids) >= 2:
+            limits = [min(lim, eff_max_b2) for lim in limits]
 
         n_draft = max(limits)
 

@@ -2255,6 +2255,195 @@ def test_wave20_tile_cost_share_and_greedy_effective_dead_rows_tau(
     assert 4 + sum(counts_stoch) <= 13
 
 
+def test_wave23_explicit_b4_dead_tau_unclamped_and_b2_stoch_controls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_metal.v1.spec_decode.proposer import ProposeContext
+    from vllm_metal.v1.spec_decode.runtime import (
+        PagedDecodeSegment,
+        SpeculativeDecodeController,
+    )
+
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=2301)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_ROW_COST", "0.034")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_TILE_COST_SHARE", "0.0")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C2_SCALE", "1.32")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_SCALE", "0.54")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C2_STOCH_SCALE", "1.18")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_STOCH_SCALE", "1.05")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", "0.12")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4", "0.11")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B2_STOCH", "0.24")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4_STOCH", "0.22")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B2", "10")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B2_STOCH", "8")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4", "0")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4_STOCH", "0")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_MAX_DRAFT_B2", "0")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_MAX_DRAFT_B2_STOCH", "2")
+
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    assert proposer.dead_rows_tau_b2_stoch == pytest.approx(0.24)
+    assert proposer.max_draft_b2_stoch == 2
+    assert proposer.max_verify_rows_b2_stoch == 8
+
+    # At B=4 greedy with eff_rc = 0.034 * 0.54 = 0.01836, the generic cost clamp
+    # is ~0.0348. Explicit DEAD_ROWS_TAU_B4=0.11 must NOT be clamped below 0.11:
+    # s = [0.45, 0.1575, 0.102375, 0.0921375, 0.08292375] drops < 0.11 at step 3
+    # while staying profitable under rate optimization (0.102375 / 0.01836 > 5.27).
+    p_row_b4 = [0.45, 0.35, 0.65, 0.90, 0.90]
+    counts_b4_explicit = proposer._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"],
+        np.array([p_row_b4] * 4, dtype=np.float64),
+        [5, 5, 5, 5],
+        stochastic=False,
+    )
+    assert counts_b4_explicit == [2, 2, 2, 2]
+
+    proposer.dead_rows_tau_b4 = -1.0
+    counts_b4_clamped = proposer._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"],
+        np.array([p_row_b4] * 4, dtype=np.float64),
+        [5, 5, 5, 5],
+        stochastic=False,
+    )
+    assert all(c >= 3 for c in counts_b4_clamped)
+
+    # At B=2, DEAD_ROWS_TAU_B2_STOCH=0.24 truncates s=[0.70, 0.35, 0.1575, ...] at 2,
+    # while MAX_VERIFY_ROWS_B2_STOCH=8 limits high-acceptance B=2 stochastic to <= 6 draft rows.
+    p_row_b2 = [0.70, 0.50, 0.45, 0.90, 0.90]
+    counts_b2_stoch = proposer._allocate_adaptive_counts(
+        ["r0", "r1"],
+        np.array([p_row_b2] * 2, dtype=np.float64),
+        [5, 5],
+        stochastic=True,
+    )
+    assert counts_b2_stoch == [2, 2]
+
+    p_row_hi = [0.95, 0.95, 0.95, 0.95, 0.95]
+    counts_b2_hi_greedy = proposer._allocate_adaptive_counts(
+        ["r0", "r1"],
+        np.array([p_row_hi] * 2, dtype=np.float64),
+        [5, 5],
+        stochastic=False,
+    )
+    counts_b2_hi_stoch = proposer._allocate_adaptive_counts(
+        ["r0", "r1"],
+        np.array([p_row_hi] * 2, dtype=np.float64),
+        [5, 5],
+        stochastic=True,
+    )
+    assert 2 + sum(counts_b2_hi_greedy) == 10
+    assert 2 + sum(counts_b2_hi_stoch) == 8
+
+    # Verify MAX_DRAFT_B2_STOCH caps stochastic B=2 in propose() without capping greedy B=2.
+    proposer.storage = SimpleNamespace(buffers=())
+    proposer.mtp_views = ()
+    proposer._group_by_layer = (0,) * len(proposer.mtp.layers)
+    proposer._block_size = 16
+    seen_n_draft: list[int] = []
+
+    def fake_run_draft(
+        anchors,
+        end_positions,
+        block_ids_list,
+        *,
+        n_draft: int,
+        replay_starts=None,
+    ):
+        del end_positions, block_ids_list, replay_starts
+        seen_n_draft.append(int(n_draft))
+        b = len(anchors)
+        return (
+            mx.ones((b, n_draft), dtype=mx.int32),
+            mx.full((b, n_draft), 4.0, dtype=mx.float32),
+            mx.full((b, n_draft), 4.0, dtype=mx.float32),
+        )
+
+    monkeypatch.setattr(proposer, "_run_draft", fake_run_draft)
+    monkeypatch.setattr(proposer, "_ingest_committed", lambda _ctx: None)
+    monkeypatch.setattr(proposer, "_observe_verified_step", lambda _ctx: None)
+    for rid in ("r0", "r1"):
+        proposer._valid_ends[rid] = 5
+
+    def make_b2_ctx(temp: float) -> ProposeContext:
+        decode_reqs = []
+        decode_segments = []
+        req_states = {}
+        for idx, rid in enumerate(("r0", "r1")):
+            state = SimpleNamespace(
+                token_ids=[1, 2, 3, 4, 5, 6],
+                generated_tokens=1,
+                block_ids=((idx,),),
+                decoder_floor=0,
+                sampling_params=SamplingParams(
+                    temperature=temp,
+                    top_p=0.95,
+                    max_tokens=128,
+                ),
+            )
+            decode_reqs.append((rid, state))
+            req_states[rid] = state
+            decode_segments.append(
+                PagedDecodeSegment(
+                    req_id=rid,
+                    input_token_ids=(6,),
+                    start_row=idx,
+                    num_query_tokens=1,
+                    draft_token_ids=(),
+                    cache_start_pos=5,
+                    block_ids=((idx,),),
+                )
+            )
+        return ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=(),
+            decode_reqs=decode_reqs,
+            decode_segments=decode_segments,
+            decode_token_ids=[[6], [6]],
+            prefill_reqs=[],
+            prefill_token_ids=[],
+            prefill_result_modes=[],
+            request_states=req_states,
+            cu_seqlens=[0, 1, 2],
+            num_decode_segments=2,
+            num_speculative_tokens=5,
+            finished_req_ids=set(),
+        )
+
+    out_b2_greedy = proposer.propose(make_b2_ctx(0.0))
+    out_b2_stoch = proposer.propose(make_b2_ctx(1.0))
+    assert len(seen_n_draft) == 2
+    assert seen_n_draft[0] >= 4
+    assert seen_n_draft[1] == 2
+    assert out_b2_greedy is not None and all(
+        len(toks) >= 4 for toks in out_b2_greedy.draft_token_ids
+    )
+    assert out_b2_stoch is not None and all(
+        1 <= len(toks) <= 2 for toks in out_b2_stoch.draft_token_ids
+    )
+
+
 def test_wave21_deferred_ingest_flush_single_eval_in_propose(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
