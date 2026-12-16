@@ -187,7 +187,7 @@ class MetalWorker(WorkerBase):
                 self.pp.is_last,
             )
 
-        tp_size = self.parallel_config.tensor_parallel_size
+        tp_size = getattr(self.parallel_config, "tensor_parallel_size", 1)
         if tp_size > 1:
             from vllm_metal.distributed.tensor_parallel import init_tp_group
 
