@@ -1066,7 +1066,7 @@ def test_dspark_fused_mtp_kv_proj_ingest_matches_unfused() -> None:
     )
     ctx = ProposeContext(
         target_hidden_states=None,
-        target_aux_hidden_states=aux,
+        target_aux_hidden_states=tuple(aux),
         decode_reqs=[],
         decode_segments=(),
         decode_token_ids=[],
@@ -1077,6 +1077,7 @@ def test_dspark_fused_mtp_kv_proj_ingest_matches_unfused() -> None:
         cu_seqlens=[0, 6],
         num_decode_segments=0,
         num_speculative_tokens=3,
+        finished_req_ids=set(),
     )
 
     proposer._ingest_committed(ctx)
