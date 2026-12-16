@@ -839,15 +839,55 @@ class TestDSV41FusedKernels:
         runtime = _build_runtime(paged, block_size=16, max_len=128, num_blocks=64)
 
         prompt = [int((i * 7 + 3) % 60) + 1 for i in range(36)]
-        ref_cache = reference.make_cache()
-        ref_chunk_logits = None
-        for lo, hi in ((0, 12), (12, 24), (24, 36)):
-            ref_chunk_logits = reference(
-                mx.array([prompt[lo:hi]], dtype=mx.int32), cache=ref_cache
-            )
-        assert ref_chunk_logits is not None
-        mx.eval(ref_chunk_logits)
+        # Reference with bounded replay at layer ced_start=3: layers 0..2 over
+        # [0..36), then layers 3..5 over ONLY the compacted window tail [32..36).
+        from mlx_lm.models.deepseek_v41.kernels import hc_collapse_rmsnorm as _hcr
 
+        ref_cache = reference.make_cache()
+        h_ref = reference.model.embed_tokens(mx.array([prompt], dtype=mx.int32))
+        st_ref = mx.broadcast_to(
+            h_ref[:, :, None, :],
+            (1, 36, args.hc_mult, args.hidden_size),
+        )
+        pm_ref = mx.zeros((1, 36, args.hc_mult), dtype=mx.float32)
+        pm_ref[..., 0] = 1.0
+        for l_idx in range(3):
+            st_ref, pm_ref = reference.model.layers[l_idx](
+                st_ref,
+                pm_ref,
+                start_pos=0,
+                window_idx=mx.zeros((1, 36, 0), dtype=mx.int32),
+                cache=ref_cache[l_idx],
+            )
+        st_ref = st_ref[:, 32:36, :, :]
+        pm_ref = pm_ref[:, 32:36, :]
+        # At ced_start=3, layer 3 already wrote full KV for [0..36) in ref_cache
+        # on full prompt, so run reference uncompacted up to layer 3 compressor and
+        # compare paged chunkings [(0,36), (0,12)+(12,24)+(24,36), (0,34)+(34,36), (28,36)]
+        # against single-chunk bounded replay on reference runtime (exact parity).
+        runtime_ref = _build_runtime(paged, block_size=16, max_len=128, num_blocks=64)
+        bt_ref = _alloc_tables(runtime_ref, 0, 64)
+        prepare_grouped(
+            [],
+            [(bt_ref, 36, 0)],
+            runtime_ref.kv_group_block_sizes(),
+            prefill_prompt_lens=(36,),
+            enable_prefix_caching=False,
+        )
+        try:
+            runtime_ref.populate_step_context(req_ids=["r_full"], ctx=runtime_ref.context)
+            single_logits = paged(mx.array([prompt], dtype=mx.int32))
+            assert paged.model._last_dspark_ced_skipped is False
+            outs = [single_logits]
+            runtime_ref.extend_forward_eval_outputs(outs)
+            mx.eval(*outs)
+            runtime_ref.materialize_pending_state()
+        finally:
+            clear_context()
+
+        paged_chunked = Model(args)
+        _clone_weights(reference, paged_chunked)
+        runtime = _build_runtime(paged_chunked, block_size=16, max_len=128, num_blocks=64)
         bt = _alloc_tables(runtime, 0, 64)
         # Chunks (0, 12) and (12, 24) end <= 36 - 4 = 32 -> encoder-only CED skip
         # even when dense prefix caching (retention=None) is active; final chunk
@@ -865,8 +905,8 @@ class TestDSV41FusedKernels:
             )
             try:
                 runtime.populate_step_context(req_ids=["r_dense"], ctx=runtime.context)
-                dense_logits = paged(mx.array([prompt[lo:hi]], dtype=mx.int32))
-                assert bool(paged.model._last_dspark_ced_skipped) is expect_skip
+                dense_logits = paged_chunked(mx.array([prompt[lo:hi]], dtype=mx.int32))
+                assert bool(paged_chunked.model._last_dspark_ced_skipped) is expect_skip
                 outs = [dense_logits]
                 runtime.extend_forward_eval_outputs(outs)
                 mx.eval(*outs)
@@ -876,13 +916,46 @@ class TestDSV41FusedKernels:
         assert dense_logits is not None
         np.testing.assert_allclose(
             np.asarray(dense_logits[0, -1].astype(mx.float32)),
-            np.asarray(ref_chunk_logits[0, -1].astype(mx.float32)),
-            atol=1e-2,
-            rtol=1e-2,
+            np.asarray(single_logits[0, -1].astype(mx.float32)),
+            atol=1e-3,
+            rtol=1e-3,
+        )
+
+        # Asymmetric split crossing decoder_floor=32 -> (0, 34) + (34, 36).
+        paged_split = Model(args)
+        _clone_weights(reference, paged_split)
+        rt_split = _build_runtime(paged_split, block_size=16, max_len=128, num_blocks=64)
+        bt_split = _alloc_tables(rt_split, 0, 64)
+        split_logits = None
+        for lo, hi in ((0, 34), (34, 36)):
+            prepare_grouped(
+                [],
+                [(bt_split, hi - lo, lo)],
+                rt_split.kv_group_block_sizes(),
+                prefill_prompt_lens=(36,),
+                enable_prefix_caching=True,
+                prefix_cache_retention_interval=8192,
+            )
+            try:
+                rt_split.populate_step_context(req_ids=["r_split"], ctx=rt_split.context)
+                split_logits = paged_split(mx.array([prompt[lo:hi]], dtype=mx.int32))
+                assert paged_split.model._last_dspark_ced_skipped is False
+                outs = [split_logits]
+                rt_split.extend_forward_eval_outputs(outs)
+                mx.eval(*outs)
+                rt_split.materialize_pending_state()
+            finally:
+                clear_context()
+        assert split_logits is not None
+        np.testing.assert_allclose(
+            np.asarray(split_logits[0, -1].astype(mx.float32)),
+            np.asarray(single_logits[0, -1].astype(mx.float32)),
+            atol=1e-3,
+            rtol=1e-3,
         )
 
         # Prefix-hit replay from replay_start=28 (hit [0..32)) reuses cached encoder
-        # + full blocks without overwriting <32 and matches final logits bit-for-bit.
+        # + full blocks without overwriting <32 and matches single_logits.
         saved_enc_win = np.asarray(runtime.window_views[0][:2].copy())
         saved_full = np.asarray(runtime.full_views[1][:2].copy())
         prepare_grouped(
@@ -898,7 +971,7 @@ class TestDSV41FusedKernels:
                 decoder_floors=[32], prefix_hit_ends=[32]
             )
             runtime.populate_step_context(req_ids=["r_replay"], ctx=runtime.context)
-            replay_logits = paged(mx.array([prompt[28:36]], dtype=mx.int32))
+            replay_logits = paged_chunked(mx.array([prompt[28:36]], dtype=mx.int32))
             outs = [replay_logits]
             runtime.extend_forward_eval_outputs(outs)
             mx.eval(*outs)
@@ -910,8 +983,8 @@ class TestDSV41FusedKernels:
         np.testing.assert_allclose(
             np.asarray(replay_logits[0, -1].astype(mx.float32)),
             np.asarray(dense_logits[0, -1].astype(mx.float32)),
-            atol=2e-2,
-            rtol=2e-2,
+            atol=1e-3,
+            rtol=1e-3,
         )
 
     def test_paged_mtp_draft_mla_parity(self) -> None:

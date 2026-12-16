@@ -577,7 +577,7 @@ class TestDSparkEmbeddedProposer:
         monkeypatch.setattr(
             proposer.controller,
             "draft_eligible_requests",
-            lambda *a, **k: [("r0", a[4]["r0"])],
+            lambda *a, **k: [("r0", a[5]["r0"])],
         )
 
         # (1) Unique suffix (no 4-gram repeat) calls _run_draft and adapts draft length < 4.
