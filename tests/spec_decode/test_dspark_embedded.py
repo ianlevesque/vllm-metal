@@ -2578,3 +2578,101 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
         runtime.release_kv_memory()
 
 
+
+
+def test_wave24_prepared_stoch_verify_matches_verify_greedy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_metal.v1.model_runner import MetalModelRunner, _PagedForwardState
+    from vllm_metal.v1.spec_decode.runtime import SpeculativeDecodeController
+
+    logits = mx.array(
+        [[
+            [1.4, 0.9, 0.3, -0.5, 0.1],
+            [0.2, 1.6, 0.7, -0.2, 0.4],
+            [-0.1, 0.5, 1.8, 0.9, 0.0],
+            [0.6, 0.8, 0.2, 1.5, -0.3],
+            [0.4, 0.7, 0.1, -0.4, 1.7],
+            [1.1, 0.6, -0.2, 0.3, 0.8],
+        ]],
+        dtype=mx.bfloat16,
+    )
+    stoch_state = _req_state(temperature=1.0, top_p=0.95)
+    greedy_state = _req_state(temperature=0.0)
+    reqs = [("r0", stoch_state), ("r1", greedy_state)]
+    segs_contig = (
+        PagedDecodeSegment("r0", (0, 1, 2), start_row=0, num_query_tokens=3, draft_token_ids=(1, 2), cache_start_pos=4, block_ids=((0,),)),
+        PagedDecodeSegment("r1", (1, 3), start_row=3, num_query_tokens=2, draft_token_ids=(3,), cache_start_pos=6, block_ids=((1,),)),
+    )
+    segs_noncontig = (
+        PagedDecodeSegment("r0", (0, 1, 2), start_row=1, num_query_tokens=3, draft_token_ids=(1, 2), cache_start_pos=4, block_ids=((0,),)),
+        PagedDecodeSegment("r1", (1, 3), start_row=4, num_query_tokens=2, draft_token_ids=(3,), cache_start_pos=6, block_ids=((1,),)),
+    )
+
+    for use_block in (False, True):
+        ctrl = SpeculativeDecodeController(allow_stochastic=True, use_block_verification=use_block)
+        for segs in (segs_contig, segs_noncontig):
+            prepared = ctrl.prepare_stoch_verify(logits[:, :5, :], reqs[:1], (segs[0],), step_seed=12345)
+            assert prepared is not None
+            got_single = ctrl.finish_stoch_verify(prepared)
+            exp_single = ctrl.verify_greedy(logits[:, :5, :], reqs[:1], (segs[0],), step_seed=12345)
+            assert got_single == exp_single
+
+            prep_mixed = ctrl.prepare_stoch_verify(logits, reqs, segs, step_seed=12345)
+            assert prep_mixed is not None
+            got_mixed = ctrl.finish_stoch_verify(prep_mixed)
+            exp_mixed = ctrl.verify_greedy(logits, reqs, segs, step_seed=12345)
+            assert got_mixed == exp_mixed
+
+    # Verify MetalModelRunner._sample_paged_batch consumes prepared_stoch_verify without logits when elided.
+    ctrl = SpeculativeDecodeController(allow_stochastic=True, use_block_verification=True)
+    prepared = ctrl.prepare_stoch_verify(
+        logits[:, :3, :],
+        [("r0", _req_state(temperature=1.0, top_p=0.95))],
+        (PagedDecodeSegment("r0", (0, 1, 2), start_row=0, num_query_tokens=3, draft_token_ids=(1, 2), cache_start_pos=4, block_ids=((0,),)),),
+        step_seed=777,
+    )
+    assert prepared is not None
+    expected_toks = ctrl.finish_stoch_verify(prepared)
+
+    r0 = _req_state(temperature=1.0, top_p=0.95)
+    runner = MetalModelRunner.__new__(MetalModelRunner)
+    runner.tp = SimpleNamespace(size=2, rank=1)  # type: ignore[assignment]
+    runner._is_vlm = False
+    runner._multimodal_adapter = None
+    runner._vocab_size = 5
+    runner._paged_request_seq_lens = {"r0": 4}
+    runner._paged_attention_runtime = None
+    runner._drafter = None
+    runner._native_sampling_enabled = False
+    runner._draft_token_ids = None
+    runner._structured_output_applier = None  # type: ignore[assignment]
+    runner._spec_decode_controller = ctrl
+    runner._lockstep_verify_step = 1
+    monkeypatch.setattr(runner, "_broadcast_sampled_tokens", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("unexpected broadcast")))
+
+    outputs: dict[str, list[int]] = {}
+    batch = SimpleNamespace(
+        paged_prefill_entries=[],
+        paged_decode_reqs=[("r0", r0)],
+        add_output=lambda req_id, toks, _lp=None: outputs.__setitem__(req_id, toks),
+    )
+    runner._execute_model_state = _PagedForwardState(
+        batch=batch,  # type: ignore[arg-type]
+        prefill_reqs=[],
+        decode_reqs=[("r0", r0)],  # type: ignore[list-item]
+        scheduler_output=SimpleNamespace(has_structured_output_requests=False, num_spec_tokens_to_schedule=0, finished_req_ids=set()),  # type: ignore[arg-type]
+        logits=None,
+        target_hidden_states=None,
+        cu_seqlens=[0, 3],
+        logits_cu_seqlens=[0, 3],
+        decode_segments=prepared.decode_segments,
+        num_decode_tokens=3,
+        mm_prefill_deltas={},
+        prepared_stoch_verify=prepared,
+        lockstep_tp_spec_verify=True,
+        lockstep_step_seed=777,
+    )
+    runner._sample_paged_batch(None)
+    assert outputs["r0"] == expected_toks[0]
+    assert runner._lockstep_verify_step == 1

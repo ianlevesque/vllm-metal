@@ -63,6 +63,14 @@ inline float dsv41_decode_ue8m0(uint8_t scale_bits) {
   return as_type<float>(s_out);
 }
 
+// Exact IEEE float32 mantissa-bump UE8M0 ceiling matching switchless.
+inline int dsv41_ue8m0_from_scaled_amax(float scaled_amax) {
+  const uint32_t bits = as_type<uint32_t>(scaled_amax);
+  const uint32_t ceiled =
+      ((bits & 0x7FFFFFu) != 0u) ? (bits + 0x00800000u) : bits;
+  return clamp(int((ceiled >> 23) & 0xFFu), 1, 254);
+}
+
 // Encode float32 to OCP E4M3fn (max 448.0f, round-to-nearest-even, no NaN).
 inline uint8_t dsv41_encode_fp8_e4m3(float x) {
   uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
@@ -139,8 +147,7 @@ template <typename T>
   const uint dim = sg * 32u + lane;
   const float val = float(kv[int64_t(tok) * 512 + dim]);
   const float amax = max(simd_max(fabs(val)), 1e-4f);
-  const int exp = int(ceil(log2(amax / 448.0f)));
-  const int sb = clamp(exp + 127, 1, 254);
+  const int sb = dsv41_ue8m0_from_scaled_amax(amax / 448.0f);
   const float inv_scale = as_type<float>(uint32_t(254 - sb) << 23);
   dst[dim] = dsv41_encode_fp8_e4m3(val * inv_scale);
   if (lane == 0u) {
@@ -189,11 +196,10 @@ template <typename T>
     mval = max(mval, simd_shuffle_xor(mval, 2u));
     mval = max(mval, simd_shuffle_xor(mval, 1u));
     const float amax = max(mval, 6.0f * 0.001953125f);  // 6.0 * 2^-9
-    const uint8_t sb = dsv41_encode_fp8_e4m3(amax / 6.0f);
+    const uint8_t sb = dsv41_encode_fp8_e4m3(min(amax / 6.0f, 448.0f));
     const float scale = dsv41_decode_fp8_ue8m0(sb, 127u);
-    const float inv_s = 1.0f / scale;
-    const uint8_t q0 = dsv41_encode_fp4_nibble(clamp(x0 * inv_s, -6.0f, 6.0f));
-    const uint8_t q1 = dsv41_encode_fp4_nibble(clamp(x1 * inv_s, -6.0f, 6.0f));
+    const uint8_t q0 = dsv41_encode_fp4_nibble(clamp(x0 / scale, -6.0f, 6.0f));
+    const uint8_t q1 = dsv41_encode_fp4_nibble(clamp(x1 / scale, -6.0f, 6.0f));
     dst[tid] = q0 | (q1 << 4);
     if ((tid & 7u) == 0u) {
       dst[256u + (tid >> 3)] = sb;
@@ -212,8 +218,7 @@ template <typename T>
     mval = max(mval, simd_shuffle_xor(mval, 1u));
     const float floor_v = 6.0f * as_type<float>(0x00800000u);  // 6.0 * 2^-126
     const float amax = max(mval, floor_v);
-    const int exp = int(ceil(log2(amax / 6.0f)));
-    const int sb = clamp(exp + 127, 1, 254);
+    const int sb = dsv41_ue8m0_from_scaled_amax(amax / 6.0f);
     const float inv_s = as_type<float>(uint32_t(254 - sb) << 23);
     const uint8_t q0 = dsv41_encode_fp4_nibble(clamp(k0 * inv_s, -6.0f, 6.0f));
     const uint8_t q1 = dsv41_encode_fp4_nibble(clamp(k1 * inv_s, -6.0f, 6.0f));
@@ -285,8 +290,7 @@ template <typename T>
     const int g32 = blk & 3;
     const float v = float(qt[h * 128 + g32 * 32 + int(lane)]);
     const float amax = max(simd_max(fabs(v)), q_floor);
-    const int exp = int(ceil(log2(amax / 6.0f)));
-    const int sb = clamp(exp + 127, 1, 254);
+    const int sb = dsv41_ue8m0_from_scaled_amax(amax / 6.0f);
     const float inv_s = as_type<float>(uint32_t(254 - sb) << 23);
     const float scale = as_type<float>(uint32_t(sb) << 23);
     sh_q[h][g32 * 32 + int(lane)] =
@@ -1004,8 +1008,7 @@ template <typename T>
   const int64_t s = int64_t(slot) % block_size;
   device uint8_t *dst = window_cache + b * block_stride + s * slot_stride;
   const float amax = max(simd_max(fabs(val)), 1e-4f);
-  const int exp = int(ceil(log2(amax / 448.0f)));
-  const int sb = clamp(exp + 127, 1, 254);
+  const int sb = dsv41_ue8m0_from_scaled_amax(amax / 448.0f);
   const float inv_scale = as_type<float>(uint32_t(254 - sb) << 23);
   dst[dim] = dsv41_encode_fp8_e4m3(val * inv_scale);
   if (lane == 0u) {
@@ -1086,8 +1089,8 @@ template <typename T>
   }
 
   const float amax = max(simd_max(fabs(val)), 1e-4f);
-  const float exp_f = ceil(log2(amax / 448.0f));
-  const float scale = exp2(exp_f);
+  const int sb = dsv41_ue8m0_from_scaled_amax(amax / 448.0f);
+  const float scale = as_type<float>(uint32_t(sb) << 23);
   const uint8_t fp8 =
       dsv41_encode_fp8_e4m3(clamp(val / scale, -448.0f, 448.0f));
   out[int64_t(tok) * 512 + dim] =
@@ -2091,8 +2094,7 @@ template <typename T>
     const int g32 = blk & 3;
     const float v = float(qt[h * 128 + g32 * 32 + int(lane)]);
     const float amax = max(simd_max(fabs(v)), q_floor);
-    const int exp = int(ceil(log2(amax / 6.0f)));
-    const int sb = clamp(exp + 127, 1, 254);
+    const int sb = dsv41_ue8m0_from_scaled_amax(amax / 6.0f);
     const float inv_s = as_type<float>(uint32_t(254 - sb) << 23);
     const float scale = as_type<float>(uint32_t(sb) << 23);
     sh_q[h][g32 * 32 + int(lane)] =
@@ -2197,8 +2199,7 @@ template <typename T>
     const int g32 = blk & 3;
     const float v = float(qt[h * 128 + g32 * 32 + int(lane)]);
     const float amax = max(simd_max(fabs(v)), q_floor);
-    const int exp = int(ceil(log2(amax / 6.0f)));
-    const int sb = clamp(exp + 127, 1, 254);
+    const int sb = dsv41_ue8m0_from_scaled_amax(amax / 6.0f);
     const float inv_s = as_type<float>(uint32_t(254 - sb) << 23);
     const float scale = as_type<float>(uint32_t(sb) << 23);
     const float qv = dsv41_quant_fp4_unit(clamp(v * inv_s, -6.0f, 6.0f)) * scale;

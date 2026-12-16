@@ -891,7 +891,7 @@ class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
     const int n = static_cast<int>(down_w.shape(1));
     const bool use_tg256 =
         (kernel_threads_ == 256) ||
-        (kernel_threads_ == 0 && p >= 12 && k <= 1152 && (k % 128) == 0);
+        (kernel_threads_ == 0 && p >= 12 && k <= 1152 && (k % 32) == 0);
 
     auto s = stream();
     auto& d = metal::device(s.device);
@@ -2487,9 +2487,9 @@ array dsv41_mxfp4_moe_down_fn(
   }
   const int p = static_cast<int>(chunk_expert.shape(0));
   const int k = static_cast<int>(inter.shape(1));
-  if (kernel_threads == 256 && (k > 1152 || (k % 128) != 0)) {
+  if (kernel_threads == 256 && (k > 1152 || (k % 32) != 0)) {
     throw std::invalid_argument(
-        "dsv41_mxfp4_moe_down: kernel_threads=256 requires K <= 1152 and K % 128 == 0");
+        "dsv41_mxfp4_moe_down: kernel_threads=256 requires K <= 1152 and K % 32 == 0");
   }
   const int num_experts = static_cast<int>(down_w.shape(0));
   const int n = static_cast<int>(down_w.shape(1));

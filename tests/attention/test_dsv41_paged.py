@@ -2500,3 +2500,210 @@ def test_wave22_router_fast_sqrtsoftplus_sk8_and_bm8() -> None:
                         np.asarray(weights[row]), exp_w, atol=1e-4, rtol=1e-4
                     )
 
+
+
+def _ref_e4m3_encode_scalar(x: float) -> int:
+    sign = 0x80 if x < 0.0 else 0x00
+    ay = min(abs(x), 448.0)
+    if ay < 0.015625:
+        return sign | int(round(ay * 512.0))
+    bits = int(np.float32(ay).view(np.uint32))
+    fexp = ((bits >> 23) & 0xFF) - 127 + 7
+    mant = bits & 0x7FFFFF
+    lsb = (mant >> 20) & 1
+    mant3 = (mant + 0x7FFFF + lsb) >> 20
+    if mant3 >= 8:
+        mant3 = 0
+        fexp += 1
+    if fexp > 15 or (fexp == 15 and mant3 > 6):
+        fexp = 15
+        mant3 = 6
+    return sign | ((fexp << 3) | mant3)
+
+
+def _ref_e4m3_decode_scalar(bits: int) -> float:
+    exp = (bits >> 3) & 0xF
+    man = bits & 0x7
+    if exp == 0:
+        val = float(np.ldexp(man / 8.0, -6))
+    else:
+        val = float(np.ldexp(1.0 + man / 8.0, exp - 7))
+    return -val if (bits & 0x80) else val
+
+
+def _ref_fp4_nibble_scalar(v: float) -> int:
+    sign = 0x8 if v < 0.0 else 0x0
+    mag = abs(v)
+    idx = 0
+    if mag > 0.25:
+        idx += 1
+    if mag >= 0.75:
+        idx += 1
+    if mag > 1.25:
+        idx += 1
+    if mag >= 1.75:
+        idx += 1
+    if mag > 2.5:
+        idx += 1
+    if mag >= 3.5:
+        idx += 1
+    if mag > 5.0:
+        idx += 1
+    return sign | idx
+
+
+def _ref_ue8m0_from_scaled(val_f32: np.ndarray) -> np.ndarray:
+    bits = val_f32.astype(np.float32).view(np.uint32)
+    ceiled = np.where((bits & 0x7FFFFF) != 0, bits + 0x00800000, bits)
+    return np.clip(((ceiled >> 23) & 0xFF).astype(np.int32), 1, 254).astype(np.uint8)
+
+
+def test_wave24_switchless_kv_bit_parity_and_tp2_moe_down_k576() -> None:
+    from vllm_metal.attention.runtime.dsv41 import _sort_valid_indices_asc
+
+    ops = get_ops()
+
+    # 1. compress_kv exact IEEE division x / scale on E2M1 ties-to-even midpoints + 448.0 clamp.
+    ck_np = np.zeros((2, 512), dtype=np.float32)
+    # Group 0: amax = 18.0 -> scale = 3.0 exact; midpoints 0.75, 3.75, 7.5, 15.0 hit 0.25, 1.25, 2.5, 5.0.
+    ck_np[0, :9] = [18.0, 0.75, 3.75, 7.5, 15.0, -0.75, -3.75, -7.5, -15.0]
+    # Group 1: amax = 3072.0 (> 6 * 448) clamps scale byte to E4M3(448.0) = 0x7E.
+    ck_np[0, 16:20] = [3072.0, -3072.0, 1344.0, -448.0]
+    rng = np.random.default_rng(2401)
+    ck_np[1, :] = (rng.standard_normal(512) * 3.5).astype(np.float32)
+    ck_bf16 = mx.array(ck_np).astype(mx.bfloat16)
+    ik_bf16 = (mx.array(rng.standard_normal((2, 128))) * 1.25).astype(mx.bfloat16)
+    full_cache = mx.zeros((1, 4, 356), dtype=mx.uint8)
+    full_cache = ops.dsv41_write_full_cache(
+        ck_bf16, ik_bf16, full_cache, mx.array([0, 1], dtype=mx.int32)
+    )
+    mx.eval(full_cache)
+    fc_np = np.asarray(full_cache)
+    ck_f32 = np.asarray(ck_bf16.astype(mx.float32))
+    ik_f32 = np.asarray(ik_bf16.astype(mx.float32))
+    for tok in range(2):
+        slot_bytes = fc_np[0, tok]
+        for grp in range(32):
+            vals = ck_f32[tok, grp * 16 : (grp + 1) * 16]
+            amax = max(float(np.max(np.abs(vals))), 6.0 * 0.001953125)
+            sb_ref = _ref_e4m3_encode_scalar(min(amax / 6.0, 448.0))
+            assert int(slot_bytes[256 + grp]) == sb_ref
+            scale_ref = _ref_e4m3_decode_scalar(sb_ref)
+            for pair_idx in range(8):
+                q0 = _ref_fp4_nibble_scalar(float(np.clip(vals[2 * pair_idx] / scale_ref, -6.0, 6.0)))
+                q1 = _ref_fp4_nibble_scalar(float(np.clip(vals[2 * pair_idx + 1] / scale_ref, -6.0, 6.0)))
+                assert int(slot_bytes[grp * 8 + pair_idx]) == (q0 | (q1 << 4))
+        ik_amax = np.max(np.abs(ik_f32[tok].reshape(4, 32)), axis=-1)
+        ik_sb_ref = _ref_ue8m0_from_scaled(np.maximum(ik_amax, 6.0 * np.float32(2.0**-126)) / np.float32(6.0))
+        assert np.array_equal(slot_bytes[352:356], ik_sb_ref)
+
+    # 2. Window KV + fake_fp8 exact IEEE mantissa-bump UE8M0 ceiling parity.
+    kv_np = (rng.standard_normal((3, 512)) * 12.0).astype(np.float32)
+    kv_np[0, 0] = 56.0  # 56.0 / 448.0 = 0.125 exact power-of-2
+    kv_np[1, 0] = 448.0
+    kv_bf16 = mx.array(kv_np).astype(mx.bfloat16)
+    kv_f32 = np.asarray(kv_bf16.astype(mx.float32))
+    win_cache = mx.zeros((1, 4, 528), dtype=mx.uint8)
+    win_cache = ops.dsv41_write_window_cache(kv_bf16, win_cache, mx.array([0, 1, 2], dtype=mx.int32))
+    mx.eval(win_cache)
+    wc_np = np.asarray(win_cache)
+    win_amax = np.max(np.abs(kv_f32.reshape(3, 16, 32)), axis=-1)
+    win_sb_ref = _ref_ue8m0_from_scaled(np.maximum(win_amax, np.float32(1e-4)) / np.float32(448.0))
+    assert np.array_equal(wc_np[0, :3, 512:528], win_sb_ref)
+
+    # fake_fp8 + kv_norm_rope_write_window exact UE8M0 + long-context RoPE parity.
+    rope = YarnRoPE(64, traditional=True, base=10000.0, scaling_factor=16.0, mscale=1.0)
+    rms_w = mx.ones((512,), dtype=mx.bfloat16)
+    slots_3 = mx.array([0, 1, 2], dtype=mx.int32)
+    pos_3 = mx.array([0, 16384, 140000], dtype=mx.int32)
+    fake_kv = ops.dsv41_kv_norm_rope_fake_fp8(
+        kv_bf16, rms_w, pos_3, rope._freqs, 1e-6, 1.0, float(rope.mscale)
+    )
+    win_norm = mx.zeros((1, 4, 528), dtype=mx.uint8)
+    win_norm = ops.dsv41_kv_norm_rope_write_window(
+        kv_bf16, rms_w, win_norm, slots_3, pos_3, rope._freqs, 1e-6, 1.0, float(rope.mscale)
+    )
+    normed = mx.fast.rms_norm(kv_bf16, rms_w, 1e-6)
+    tail_kv = rope(
+        normed[..., -64:].astype(mx.float32)[:, None, None, :],
+        offset=pos_3,
+        scale=1.0,
+        inverse=False,
+    )[:, 0, 0, :].astype(mx.bfloat16)
+    kv_roped = mx.concatenate([normed[..., :-64], tail_kv], axis=-1)
+    win_norm_ref = mx.zeros((1, 4, 528), dtype=mx.uint8)
+    win_norm_ref = ops.dsv41_write_window_cache(kv_roped, win_norm_ref, slots_3)
+    mx.eval(fake_kv, win_norm, win_norm_ref)
+    assert np.array_equal(np.asarray(win_norm), np.asarray(win_norm_ref))
+
+    pos_lc = mx.array([0, 16384, 140000, 980000], dtype=mx.int32)
+    q_lc = mx.array(rng.standard_normal((4, 2, 64)), dtype=mx.float32)
+    got_rope = ops.dsv41_paged_rope(
+        q_lc, pos_lc, rope._freqs, scale=1.0, mscale=float(rope.mscale), inverse=False
+    )
+    mx.eval(got_rope)
+    freqs_f32 = np.asarray(rope._freqs.astype(mx.float32), dtype=np.float32)
+    theta_f32 = np.array([0, 16384, 140000, 980000], dtype=np.float32)[:, None] / freqs_f32[None, :]
+    cos_f64 = (np.cos(theta_f32.astype(np.float64)) * float(rope.mscale)).astype(np.float32)[:, None, :]
+    sin_f64 = (np.sin(theta_f32.astype(np.float64)) * float(rope.mscale)).astype(np.float32)[:, None, :]
+    qf = np.asarray(q_lc, dtype=np.float32)
+    ref_rope = np.empty_like(qf)
+    ref_rope[..., 0::2] = qf[..., 0::2] * cos_f64 - qf[..., 1::2] * sin_f64
+    ref_rope[..., 1::2] = qf[..., 0::2] * sin_f64 + qf[..., 1::2] * cos_f64
+    assert float(np.max(np.abs(np.asarray(got_rope) - ref_rope))) < 1e-5
+    # Check non-zero padded slot readback on dsv41_quant_fp4_q matches exact UE8M0 scale.
+    q_idx = mx.array(rng.standard_normal((3, 32, 128))).astype(mx.bfloat16)
+    q_fp4 = ops.dsv41_quant_fp4_q(q_idx)
+    mx.eval(q_fp4)
+    q_f32 = np.asarray(q_idx.astype(mx.float32)).reshape(3, 32, 4, 32)
+    q_amax = np.max(np.abs(q_f32), axis=-1)
+    q_sb = _ref_ue8m0_from_scaled(np.maximum(q_amax, np.float32(6.0 * (2.0**-126))) / np.float32(6.0))
+    q_scale = np.ldexp(np.ones_like(q_sb, dtype=np.float32), q_sb.astype(np.int32) - 127)[..., None]
+    q_scaled = np.clip(q_f32 / q_scale, -6.0, 6.0)
+    q_deq = np.vectorize(_ref_fp4_nibble_scalar)(q_scaled)
+    # Reconstruct reference float magnitude/sign and compare exact bfloat16 output!
+    lut = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32)
+    q_val_ref = np.where((q_deq & 0x8) != 0, -lut[q_deq & 0x7], lut[q_deq & 0x7]) * q_scale
+    q_bf16_ref = mx.array(q_val_ref.reshape(3, 32, 128)).astype(mx.bfloat16)
+    mx.eval(q_bf16_ref)
+    # q_fp4 has shape (32, T_pad, 128), valid rows along axis 1 are :3
+    got_q = np.asarray(mx.transpose(q_fp4[:, :3, :], (1, 0, 2)).astype(mx.float32))
+    assert np.array_equal(got_q, np.asarray(q_bf16_ref.astype(mx.float32)))
+
+    # 3. _sort_valid_indices_asc keeps ascending valid IDs and -1 tail sentinels.
+    unsorted = mx.array([[10, 2, -1, 5, -1], [0, -1, 7, 3, 1]], dtype=mx.int32)
+    sorted_asc = _sort_valid_indices_asc(unsorted)
+    mx.eval(sorted_asc)
+    assert sorted_asc.tolist() == [[2, 5, 10, -1, -1], [0, 1, 3, 7, -1]]
+
+    # 4. TP=2 dsv41_mxfp4_moe_down with inter_dim=576 (576 % 128 == 64) supports tg256 cleanly.
+    mx.random.seed(2402)
+    num_exp, top_k, n_mid, n_out = 8, 4, 576, 128
+    dn_w, dn_s = mx.quantize(
+        (mx.random.normal((num_exp, n_out, n_mid)) * 0.05).astype(mx.bfloat16),
+        group_size=32,
+        bits=4,
+        mode="mxfp4",
+    )
+    for t_tok in (4, 8, 12, 16):
+        inter = (mx.random.normal((t_tok * top_k, n_mid)) * 0.2).astype(mx.bfloat16)
+        inds = mx.array(
+            [[(i + j) % num_exp for j in range(top_k)] for i in range(t_tok)],
+            dtype=mx.uint32,
+        )
+        c_exp, c_pairs, _, ind_args = ops.dsv41_moe_group_routes_indirect(
+            inds, num_exp, (n_mid + 31) // 32, (n_out + 63) // 64
+        )
+        out_256 = ops.dsv41_mxfp4_moe_down(
+            inter, dn_w, dn_s, c_exp, c_pairs, indirect_args=ind_args, kernel_threads=256
+        )
+        out_64 = ops.dsv41_mxfp4_moe_down(
+            inter, dn_w, dn_s, c_exp, c_pairs, kernel_threads=64
+        )
+        mx.eval(out_256, out_64)
+        np.testing.assert_allclose(
+            np.asarray(out_256.astype(mx.float32)),
+            np.asarray(out_64.astype(mx.float32)),
+            atol=1e-2,
+            rtol=1e-2,
+        )

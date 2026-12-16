@@ -58,6 +58,53 @@ class PagedDecodeSegment:
     cache_start_pos: int
     block_ids: tuple[tuple[int, ...], ...]
 
+
+@dataclass(frozen=True, slots=True)
+class PreparedStochVerify:
+    """Lazy stochastic speculative-verification arrays ready for async eval."""
+
+    decode_segments: tuple[PagedDecodeSegment, ...]
+    stoch_indices: tuple[int, ...]
+    greedy_indices: tuple[int, ...]
+    greedy_token_arrays: tuple[mx.array, ...]
+    draft_row_offsets: tuple[int, ...]
+    bonus_row_offsets: tuple[int, ...]
+    seg_row_spans: tuple[tuple[int, int, int], ...]
+    p_accept_all: mx.array
+    res_sum_all: mx.array
+    draws_all: mx.array
+    unif_draws_mx: mx.array | None
+    use_block_verification: bool
+
+    @property
+    def eval_arrays(self) -> tuple[mx.array, ...]:
+        """Return MLX arrays that must complete before ``finish_stoch_verify``."""
+        arrs: list[mx.array] = [
+            *self.greedy_token_arrays,
+            self.p_accept_all,
+            self.res_sum_all,
+            self.draws_all,
+        ]
+        if self.unif_draws_mx is not None:
+            arrs.append(self.unif_draws_mx)
+        return tuple(arrs)
+
+
+def _resolve_greedy_segment_tokens(
+    segment: PagedDecodeSegment, row_tokens: Sequence[int]
+) -> list[int]:
+    """Accept matching draft tokens and append the first mismatch or bonus token."""
+    output_ids: list[int] = []
+    for draft_index, draft_token_id in enumerate(segment.draft_token_ids):
+        target_token_id = int(row_tokens[draft_index])
+        if target_token_id == draft_token_id:
+            output_ids.append(draft_token_id)
+            continue
+        output_ids.append(target_token_id)
+        return output_ids
+    output_ids.append(int(row_tokens[len(segment.draft_token_ids)]))
+    return output_ids
+
     def __post_init__(self) -> None:
         if self.start_row < 0:
             raise ValueError("start_row must be non-negative")
@@ -307,20 +354,13 @@ class SpeculativeDecodeController:
             return False
         return True
 
-    def verify_greedy(
+    def _validate_verify_inputs(
         self,
-        logits: mx.array,
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         decode_segments: Sequence[PagedDecodeSegment],
-        *,
-        step_seed: int | None = None,
-    ) -> list[list[int]]:
-        """Verify scheduled draft tokens with greedy target logits."""
+    ) -> None:
         if len(decode_reqs) != len(decode_segments):
             raise ValueError("decode_reqs and decode_segments must have equal length")
-
-        if not decode_segments:
-            return []
 
         for (req_id, _), segment in zip(decode_reqs, decode_segments, strict=True):
             if req_id != segment.req_id:
@@ -331,78 +371,20 @@ class SpeculativeDecodeController:
 
         self._validate_greedy_sampling(decode_reqs)
 
-        all_greedy = all(
-            req_state.sampling_params.temperature < GREEDY_TEMPERATURE_EPS
-            for _, req_state in decode_reqs
-        )
-        if all_greedy:
-            num_decode_rows = max(
-                segment.start_row + segment.num_query_tokens
-                for segment in decode_segments
-            )
-            target_tokens = mx.argmax(logits[0, :num_decode_rows, :], axis=-1)
-            mx.eval(target_tokens)
-            flat_target_tokens: list[int] = target_tokens.tolist()  # type: ignore[assignment]
-
-            sampled_token_ids: list[list[int]] = []
-            for segment in decode_segments:
-                row_tokens = flat_target_tokens[
-                    segment.start_row : segment.start_row + segment.num_query_tokens
-                ]
-                output_ids: list[int] = []
-                rejected = False
-
-                for draft_index, draft_token_id in enumerate(segment.draft_token_ids):
-                    target_token_id = int(row_tokens[draft_index])
-                    if target_token_id == draft_token_id:
-                        output_ids.append(draft_token_id)
-                        continue
-
-                    output_ids.append(target_token_id)
-                    rejected = True
-                    break
-
-                if not rejected:
-                    output_ids.append(int(row_tokens[len(segment.draft_token_ids)]))
-                sampled_token_ids.append(output_ids)
-
-            return sampled_token_ids
-
-        # Exact speculative rejection verification for deterministic drafts under
-        # stochastic sampling (temperature > 0, top_k, top_p).
-        sampled_token_ids: list[list[int]] = [[] for _ in decode_segments]
-        stoch_indices: list[int] = []
-        for idx, (req_item, segment) in enumerate(
-            zip(decode_reqs, decode_segments, strict=True)
-        ):
-            _, req_state = req_item
-            sp = req_state.sampling_params
-            if sp.temperature < GREEDY_TEMPERATURE_EPS:
-                seg_logits = logits[
-                    0, segment.start_row : segment.start_row + segment.num_query_tokens, :
-                ]
-                row_tokens_mx = mx.argmax(seg_logits, axis=-1)
-                mx.eval(row_tokens_mx)
-                row_tokens = row_tokens_mx.tolist()
-                output_ids: list[int] = []
-                rejected = False
-                for draft_index, draft_token_id in enumerate(segment.draft_token_ids):
-                    t_tok = int(row_tokens[draft_index])
-                    if t_tok == draft_token_id:
-                        output_ids.append(draft_token_id)
-                        continue
-                    output_ids.append(t_tok)
-                    rejected = True
-                    break
-                if not rejected:
-                    output_ids.append(int(row_tokens[len(segment.draft_token_ids)]))
-                sampled_token_ids[idx] = output_ids
-            else:
-                stoch_indices.append(idx)
-
-        if not stoch_indices:
-            return sampled_token_ids
-
+    def _build_filtered_stoch_inputs(
+        self,
+        logits: mx.array,
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_segments: Sequence[PagedDecodeSegment],
+        stoch_indices: Sequence[int],
+    ) -> tuple[
+        mx.array,
+        list[int],
+        list[int],
+        list[int],
+        list[int],
+        list[tuple[int, int, int]],
+    ]:
         vocab = int(logits.shape[-1])
         logits_2d = logits[0]
         row_slices: list[mx.array] = []
@@ -415,7 +397,6 @@ class SpeculativeDecodeController:
         draft_tok_flat: list[int] = []
         bonus_row_offsets: list[int] = []
         seg_row_spans: list[tuple[int, int, int]] = []
-        has_seeded = False
         cur_row = 0
         first_start = decode_segments[stoch_indices[0]].start_row
         expected_next_row = first_start
@@ -425,8 +406,6 @@ class SpeculativeDecodeController:
             _, req_state = decode_reqs[idx]
             segment = decode_segments[idx]
             sp = req_state.sampling_params
-            if getattr(req_state, "generator", None) is not None:
-                has_seeded = True
             k_draft = len(segment.draft_token_ids)
             n_rows = segment.num_query_tokens
             if segment.start_row != expected_next_row:
@@ -470,89 +449,258 @@ class SpeculativeDecodeController:
             mx.array(row_topp, dtype=mx.float32),
             mx.array(row_minp, dtype=mx.float32),
         )
+        return (
+            filtered,
+            row_draft_toks,
+            draft_row_offsets,
+            draft_tok_flat,
+            bonus_row_offsets,
+            seg_row_spans,
+        )
 
-        if not has_seeded:
-            seed_u32 = (
-                (int(step_seed) & 0xFFFFFFFF)
-                if step_seed is not None
-                else random.getrandbits(32)
-            )
-            unif_key = (
-                mx.random.key((seed_u32 ^ 0x9E3779B9) & 0xFFFFFFFF)
-                if step_seed is not None
-                else None
-            )
-            n_draft_rows = len(draft_row_offsets)
-            p_accept_all, res_sum_all, draws_all = get_ops().dsv41_stoch_verify(
-                filtered,
-                mx.array(row_draft_toks, dtype=mx.int32),
-                seed_u32,
-            )
-            if n_draft_rows > 0 and unif_key is not None:
-                unif_draws_mx = mx.random.uniform(
-                    shape=(n_draft_rows,), dtype=mx.float32, key=unif_key
-                )
-                mx.eval(p_accept_all, res_sum_all, draws_all, unif_draws_mx)
-                unif_draws_host: list[float] | None = unif_draws_mx.tolist()  # type: ignore[assignment]
+    def _prepare_stoch_verify_validated(
+        self,
+        logits: mx.array,
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        step_seed: int | None = None,
+    ) -> PreparedStochVerify | None:
+        logits_2d = logits[0]
+        greedy_indices: list[int] = []
+        greedy_token_arrays: list[mx.array] = []
+        stoch_indices: list[int] = []
+        for idx, ((_, req_state), segment) in enumerate(
+            zip(decode_reqs, decode_segments, strict=True)
+        ):
+            sp = req_state.sampling_params
+            if sp.temperature < GREEDY_TEMPERATURE_EPS:
+                seg_logits = logits_2d[
+                    segment.start_row : segment.start_row + segment.num_query_tokens
+                ]
+                greedy_indices.append(idx)
+                greedy_token_arrays.append(mx.argmax(seg_logits, axis=-1))
             else:
-                mx.eval(p_accept_all, res_sum_all, draws_all)
-                unif_draws_host = None
-            p_all_host: list[float] = p_accept_all.tolist()  # type: ignore[assignment]
-            r_all_host: list[float] = res_sum_all.tolist()  # type: ignore[assignment]
-            d_all_host: list[int] = draws_all.tolist()  # type: ignore[assignment]
-            p_accept_host = [p_all_host[r] for r in draft_row_offsets]
-            res_sum_host = [r_all_host[r] for r in draft_row_offsets]
-            res_draws_host = [d_all_host[r] for r in draft_row_offsets]
-            bonus_draws_host = [d_all_host[r] for r in bonus_row_offsets]
+                if getattr(req_state, "generator", None) is not None:
+                    return None
+                stoch_indices.append(idx)
 
-            for s_pos, (idx, _, d_base) in enumerate(seg_row_spans):
-                segment = decode_segments[idx]
-                k_draft = len(segment.draft_token_ids)
-                if self.use_block_verification:
-                    p_slice = [float(p_accept_host[d_base + j]) for j in range(k_draft)]
-                    draws = (
-                        [float(unif_draws_host[d_base + j]) for j in range(k_draft)]
-                        if unif_draws_host is not None
-                        else [_rand_uniform(None) for _ in range(k_draft)]
-                    )
-                    accepted_len = _block_accept_length(p_slice, draws)
-                    output_ids = list(segment.draft_token_ids[:accepted_len])
-                    if accepted_len == k_draft:
-                        output_ids.append(int(bonus_draws_host[s_pos]))
-                    else:
-                        p_rej = p_slice[accepted_len]
-                        if (
-                            1.0 - p_rej <= 1e-12
-                            or float(res_sum_host[d_base + accepted_len]) <= 1e-12
-                        ):
-                            output_ids.append(segment.draft_token_ids[accepted_len])
-                        else:
-                            output_ids.append(int(res_draws_host[d_base + accepted_len]))
-                    sampled_token_ids[idx] = output_ids
-                    continue
+        if not stoch_indices:
+            return None
 
-                output_ids = []
-                rejected = False
-                for j, draft_token_id in enumerate(segment.draft_token_ids):
-                    p_accept = float(p_accept_host[d_base + j])
-                    u_draw = (
-                        float(unif_draws_host[d_base + j])
-                        if unif_draws_host is not None
-                        else _rand_uniform(None)
-                    )
-                    if u_draw < p_accept:
-                        output_ids.append(draft_token_id)
-                        continue
-                    if 1.0 - p_accept <= 1e-12 or float(res_sum_host[d_base + j]) <= 1e-12:
-                        output_ids.append(draft_token_id)
-                    else:
-                        output_ids.append(int(res_draws_host[d_base + j]))
-                    rejected = True
-                    break
-                if not rejected:
+        (
+            filtered,
+            row_draft_toks,
+            draft_row_offsets,
+            _,
+            bonus_row_offsets,
+            seg_row_spans,
+        ) = self._build_filtered_stoch_inputs(
+            logits, decode_reqs, decode_segments, stoch_indices
+        )
+        seed_u32 = (
+            (int(step_seed) & 0xFFFFFFFF)
+            if step_seed is not None
+            else random.getrandbits(32)
+        )
+        unif_key = (
+            mx.random.key((seed_u32 ^ 0x9E3779B9) & 0xFFFFFFFF)
+            if step_seed is not None
+            else None
+        )
+        p_accept_all, res_sum_all, draws_all = get_ops().dsv41_stoch_verify(
+            filtered,
+            mx.array(row_draft_toks, dtype=mx.int32),
+            seed_u32,
+        )
+        n_draft_rows = len(draft_row_offsets)
+        unif_draws_mx = (
+            mx.random.uniform(shape=(n_draft_rows,), dtype=mx.float32, key=unif_key)
+            if n_draft_rows > 0 and unif_key is not None
+            else None
+        )
+        return PreparedStochVerify(
+            decode_segments=tuple(decode_segments),
+            stoch_indices=tuple(stoch_indices),
+            greedy_indices=tuple(greedy_indices),
+            greedy_token_arrays=tuple(greedy_token_arrays),
+            draft_row_offsets=tuple(draft_row_offsets),
+            bonus_row_offsets=tuple(bonus_row_offsets),
+            seg_row_spans=tuple(seg_row_spans),
+            p_accept_all=p_accept_all,
+            res_sum_all=res_sum_all,
+            draws_all=draws_all,
+            unif_draws_mx=unif_draws_mx,
+            use_block_verification=self.use_block_verification,
+        )
+
+    def prepare_stoch_verify(
+        self,
+        logits: mx.array,
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        step_seed: int | None = None,
+    ) -> PreparedStochVerify | None:
+        """Build lazy stochastic verification ops to overlap with forward async eval."""
+        if not decode_segments:
+            return None
+        self._validate_verify_inputs(decode_reqs, decode_segments)
+        return self._prepare_stoch_verify_validated(
+            logits, decode_reqs, decode_segments, step_seed=step_seed
+        )
+
+    def finish_stoch_verify(self, prepared: PreparedStochVerify) -> list[list[int]]:
+        """Evaluate prepared stochastic verification arrays and resolve output IDs."""
+        mx.eval(*prepared.eval_arrays)
+        sampled_token_ids: list[list[int]] = [[] for _ in prepared.decode_segments]
+        for idx, row_tokens_mx in zip(
+            prepared.greedy_indices, prepared.greedy_token_arrays, strict=True
+        ):
+            row_tokens: list[int] = row_tokens_mx.tolist()  # type: ignore[assignment]
+            sampled_token_ids[idx] = _resolve_greedy_segment_tokens(
+                prepared.decode_segments[idx], row_tokens
+            )
+
+        unif_draws_host: list[float] | None = (
+            prepared.unif_draws_mx.tolist()  # type: ignore[assignment]
+            if prepared.unif_draws_mx is not None
+            else None
+        )
+        p_all_host: list[float] = prepared.p_accept_all.tolist()  # type: ignore[assignment]
+        r_all_host: list[float] = prepared.res_sum_all.tolist()  # type: ignore[assignment]
+        d_all_host: list[int] = prepared.draws_all.tolist()  # type: ignore[assignment]
+        p_accept_host = [p_all_host[r] for r in prepared.draft_row_offsets]
+        res_sum_host = [r_all_host[r] for r in prepared.draft_row_offsets]
+        res_draws_host = [d_all_host[r] for r in prepared.draft_row_offsets]
+        bonus_draws_host = [d_all_host[r] for r in prepared.bonus_row_offsets]
+
+        for s_pos, (idx, _, d_base) in enumerate(prepared.seg_row_spans):
+            segment = prepared.decode_segments[idx]
+            k_draft = len(segment.draft_token_ids)
+            if prepared.use_block_verification:
+                p_slice = [float(p_accept_host[d_base + j]) for j in range(k_draft)]
+                draws = (
+                    [float(unif_draws_host[d_base + j]) for j in range(k_draft)]
+                    if unif_draws_host is not None
+                    else [_rand_uniform(None) for _ in range(k_draft)]
+                )
+                accepted_len = _block_accept_length(p_slice, draws)
+                output_ids = list(segment.draft_token_ids[:accepted_len])
+                if accepted_len == k_draft:
                     output_ids.append(int(bonus_draws_host[s_pos]))
+                else:
+                    p_rej = p_slice[accepted_len]
+                    if (
+                        1.0 - p_rej <= 1e-12
+                        or float(res_sum_host[d_base + accepted_len]) <= 1e-12
+                    ):
+                        output_ids.append(segment.draft_token_ids[accepted_len])
+                    else:
+                        output_ids.append(int(res_draws_host[d_base + accepted_len]))
                 sampled_token_ids[idx] = output_ids
+                continue
+
+            output_ids = []
+            rejected = False
+            for j, draft_token_id in enumerate(segment.draft_token_ids):
+                p_accept = float(p_accept_host[d_base + j])
+                u_draw = (
+                    float(unif_draws_host[d_base + j])
+                    if unif_draws_host is not None
+                    else _rand_uniform(None)
+                )
+                if u_draw < p_accept:
+                    output_ids.append(draft_token_id)
+                    continue
+                if 1.0 - p_accept <= 1e-12 or float(res_sum_host[d_base + j]) <= 1e-12:
+                    output_ids.append(draft_token_id)
+                else:
+                    output_ids.append(int(res_draws_host[d_base + j]))
+                rejected = True
+                break
+            if not rejected:
+                output_ids.append(int(bonus_draws_host[s_pos]))
+            sampled_token_ids[idx] = output_ids
+        return sampled_token_ids
+
+    def verify_greedy(
+        self,
+        logits: mx.array,
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        step_seed: int | None = None,
+    ) -> list[list[int]]:
+        """Verify scheduled draft tokens with greedy target logits."""
+        if not decode_segments:
+            return []
+
+        self._validate_verify_inputs(decode_reqs, decode_segments)
+
+        all_greedy = all(
+            req_state.sampling_params.temperature < GREEDY_TEMPERATURE_EPS
+            for _, req_state in decode_reqs
+        )
+        if all_greedy:
+            num_decode_rows = max(
+                segment.start_row + segment.num_query_tokens
+                for segment in decode_segments
+            )
+            target_tokens = mx.argmax(logits[0, :num_decode_rows, :], axis=-1)
+            mx.eval(target_tokens)
+            flat_target_tokens: list[int] = target_tokens.tolist()  # type: ignore[assignment]
+            return [
+                _resolve_greedy_segment_tokens(
+                    segment,
+                    flat_target_tokens[
+                        segment.start_row : segment.start_row + segment.num_query_tokens
+                    ],
+                )
+                for segment in decode_segments
+            ]
+
+        prepared = self._prepare_stoch_verify_validated(
+            logits, decode_reqs, decode_segments, step_seed=step_seed
+        )
+        if prepared is not None:
+            return self.finish_stoch_verify(prepared)
+
+        # Seeded per-request generator fallback under stochastic sampling.
+        vocab = int(logits.shape[-1])
+        logits_2d = logits[0]
+        sampled_token_ids: list[list[int]] = [[] for _ in decode_segments]
+        stoch_indices: list[int] = []
+        for idx, ((_, req_state), segment) in enumerate(
+            zip(decode_reqs, decode_segments, strict=True)
+        ):
+            sp = req_state.sampling_params
+            if sp.temperature < GREEDY_TEMPERATURE_EPS:
+                seg_logits = logits_2d[
+                    segment.start_row : segment.start_row + segment.num_query_tokens
+                ]
+                row_tokens_mx = mx.argmax(seg_logits, axis=-1)
+                mx.eval(row_tokens_mx)
+                row_tokens: list[int] = row_tokens_mx.tolist()  # type: ignore[assignment]
+                sampled_token_ids[idx] = _resolve_greedy_segment_tokens(
+                    segment, row_tokens
+                )
+            else:
+                stoch_indices.append(idx)
+
+        if not stoch_indices:
             return sampled_token_ids
+
+        (
+            filtered,
+            _,
+            draft_row_offsets,
+            draft_tok_flat,
+            _,
+            seg_row_spans,
+        ) = self._build_filtered_stoch_inputs(
+            logits, decode_reqs, decode_segments, stoch_indices
+        )
 
         probs = mx.softmax(filtered, axis=-1)
         if draft_row_offsets:

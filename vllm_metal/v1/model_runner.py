@@ -124,6 +124,7 @@ from vllm_metal.v1.sampling_batch import (
 )
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
+    PreparedStochVerify,
     SpeculativeDecodeController,
 )
 from vllm_metal.v1.spec_decode.draft_model_proposer import (
@@ -372,6 +373,9 @@ class _PagedForwardState(NamedTuple):
     # so unsupported models cannot advance seeded RNG on a discarded token).
     intermediate_only: bool = False
     greedy_token_ids: mx.array | None = None
+    prepared_stoch_verify: PreparedStochVerify | None = None
+    lockstep_tp_spec_verify: bool = False
+    lockstep_step_seed: int | None = None
 
 
 class MetalModelRunner:
@@ -1003,6 +1007,62 @@ class MetalModelRunner:
             ):
                 return False
         return True
+
+    @staticmethod
+    def _needs_rank1_sampling(
+        decode_reqs: list[tuple[str, RequestState]],
+        prefill_reqs: list[PrefillRequest],
+    ) -> bool:
+        return any(
+            getattr(state.sampling_params, "logprobs", None) is not None
+            or getattr(state.sampling_params, "num_logprobs", None) is not None
+            for _, state in decode_reqs
+        ) or any(
+            pr.prompt_len is not None
+            and pr.sampling_params is not None
+            and (
+                getattr(pr.sampling_params, "logprobs", None) is not None
+                or getattr(pr.sampling_params, "num_logprobs", None) is not None
+            )
+            for pr in prefill_reqs
+        )
+
+    def _can_lockstep_tp_spec_verify(
+        self,
+        scheduler_output: SchedulerOutput,
+        decode_reqs: list[tuple[str, RequestState]],
+        prefill_reqs: list[PrefillRequest],
+        decode_segments: tuple[PagedDecodeSegment, ...],
+        *,
+        greedy_token_ids: mx.array | None,
+        needs_rank1_sampling: bool,
+        grammar_output: GrammarOutput | None = None,
+    ) -> bool:
+        has_scheduled_drafts = any(
+            segment.draft_token_ids for segment in decode_segments
+        )
+        return (
+            self.tp is not None
+            and self.tp.size > 1
+            and greedy_token_ids is None
+            and has_scheduled_drafts
+            and not prefill_reqs
+            and grammar_output is None
+            and not scheduler_output.has_structured_output_requests
+            and not needs_rank1_sampling
+            and bool(decode_reqs)
+            and all(
+                self._spec_decode_controller.can_verify_request(req[0], req[1])
+                and getattr(req[1], "generator", None) is None
+                for req in decode_reqs
+            )
+        )
+
+    def _next_lockstep_step_seed(self) -> int:
+        step_idx = int(getattr(self, "_lockstep_verify_step", 0))
+        self._lockstep_verify_step = step_idx + 1
+        base_seed = int(getattr(getattr(self, "model_config", None), "seed", 0) or 0)
+        return (base_seed * 1000003 + step_idx) & 0xFFFFFFFF
 
     def _paged_logits_layout(
         self,
@@ -1938,6 +1998,9 @@ class MetalModelRunner:
             clear_context()
 
         # Submit to GPU — returns immediately, GPU runs in background.
+        prepared_stoch_verify: PreparedStochVerify | None = None
+        lockstep_tp_spec_verify = False
+        lockstep_step_seed: int | None = None
         if has_pooling_work:
             assert pooling_hidden_states is not None
             self._submit_paged_forward_outputs(pooling_hidden_states)
@@ -1959,13 +2022,71 @@ class MetalModelRunner:
             assert logits is not None
             if logits.shape[-1] > self._vocab_size:
                 logits = logits[..., : self._vocab_size]
+            logits_to_store: mx.array | None = logits
+            forward_outputs = [logits]
+            spec_controller = getattr(self, "_spec_decode_controller", None)
+            has_scheduled_drafts = any(
+                segment.draft_token_ids for segment in decode_segments
+            )
+            if (
+                spec_controller is not None
+                and has_scheduled_drafts
+                and bool(decode_reqs)
+                and not prefill_reqs
+                and not scheduler_output.has_structured_output_requests
+                and not needs_prompt_logprob_rows
+                and not self._needs_rank1_sampling(decode_reqs, prefill_reqs)
+            ):
+                lockstep_tp_spec_verify = self._can_lockstep_tp_spec_verify(
+                    scheduler_output,
+                    decode_reqs,
+                    prefill_reqs,
+                    decode_segments,
+                    greedy_token_ids=None,
+                    needs_rank1_sampling=False,
+                )
+                is_verify_worker = (
+                    self.tp is None
+                    or self.tp.size <= 1
+                    or self.tp.rank == 0
+                    or lockstep_tp_spec_verify
+                )
+                if lockstep_tp_spec_verify:
+                    lockstep_step_seed = self._next_lockstep_step_seed()
+                if is_verify_worker:
+                    spec_items = [
+                        (i, req, segment)
+                        for i, (req, segment) in enumerate(
+                            zip(decode_reqs, decode_segments, strict=True)
+                        )
+                        if segment.draft_token_ids
+                        or spec_controller.can_verify_request(req[0], req[1])
+                    ]
+                    if spec_items and all(
+                        spec_controller.can_verify_request(req[0], req[1])
+                        for _, req, _ in spec_items
+                    ):
+                        prepared_stoch_verify = spec_controller.prepare_stoch_verify(
+                            logits,
+                            [req for _, req, _ in spec_items],
+                            [segment for _, _, segment in spec_items],
+                            step_seed=lockstep_step_seed,
+                        )
+                    if prepared_stoch_verify is not None:
+                        if target_hidden_states is None and len(spec_items) == len(
+                            decode_reqs
+                        ):
+                            forward_outputs = list(prepared_stoch_verify.eval_arrays)
+                            logits_to_store = None
+                        else:
+                            forward_outputs.extend(prepared_stoch_verify.eval_arrays)
             # Runtime-owned forward side effects may not be forced by
             # evaluating logits alone, so submit the complete output set.
-            forward_outputs = [logits]
             forward_outputs.extend(target_aux_hidden_states)
             if target_hidden_states is not None:
                 forward_outputs.append(target_hidden_states)
             self._submit_paged_forward_outputs(*forward_outputs)
+            logits = logits_to_store
 
         # `cu_seqlens` keeps describing the packed hidden states, which the
         # pooler and the Gemma4 MTP proposer index; `logits_layout.cu_seqlens`
@@ -1986,6 +2107,9 @@ class MetalModelRunner:
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
             greedy_token_ids=greedy_token_ids,
+            prepared_stoch_verify=prepared_stoch_verify,
+            lockstep_tp_spec_verify=lockstep_tp_spec_verify,
+            lockstep_step_seed=lockstep_step_seed,
         )
 
     def _evaluate_pipeline_gate(
@@ -2174,6 +2298,7 @@ class MetalModelRunner:
         # sampler's own eval pulls the forward through, so a separate wait here
         # is a redundant per-step sync.
         greedy_token_ids = paged_state.greedy_token_ids
+        prepared_stoch_verify = paged_state.prepared_stoch_verify
         if target_hidden_states is not None and logits is not None:
             mx.eval(logits, target_hidden_states)
 
@@ -2183,7 +2308,10 @@ class MetalModelRunner:
                 raise RuntimeError(
                     "Vocab-parallel greedy path cannot be combined with grammar_output"
                 )
-            assert logits is not None
+            if logits is None:
+                raise RuntimeError(
+                    "Pre-submitted stochastic verify path cannot be combined with grammar_output"
+                )
             logits = self._structured_output_applier.apply_paged(
                 scheduler_output,
                 grammar_output,
@@ -2206,41 +2334,28 @@ class MetalModelRunner:
             and not scheduler_output.has_structured_output_requests
             else None
         )
-        needs_rank1_sampling = any(
-            getattr(state.sampling_params, "logprobs", None) is not None
-            or getattr(state.sampling_params, "num_logprobs", None) is not None
-            for _, state in decode_reqs
-        ) or any(
-            pr.prompt_len is not None
-            and pr.sampling_params is not None
-            and (
-                getattr(pr.sampling_params, "logprobs", None) is not None
-                or getattr(pr.sampling_params, "num_logprobs", None) is not None
+        needs_rank1_sampling = self._needs_rank1_sampling(decode_reqs, prefill_reqs)
+        if paged_state.lockstep_tp_spec_verify:
+            lockstep_tp_spec_verify = (
+                grammar_output is None
+                and not scheduler_output.has_structured_output_requests
             )
-            for pr in prefill_reqs
-        )
-        lockstep_step_seed: int | None = None
-        lockstep_tp_spec_verify = (
-            self.tp is not None
-            and self.tp.size > 1
-            and greedy_token_ids is None
-            and has_scheduled_drafts
-            and not prefill_reqs
-            and grammar_output is None
-            and not scheduler_output.has_structured_output_requests
-            and not needs_rank1_sampling
-            and bool(decode_reqs)
-            and all(
-                self._spec_decode_controller.can_verify_request(req[0], req[1])
-                and getattr(req[1], "generator", None) is None
-                for req in decode_reqs
+            lockstep_step_seed = (
+                paged_state.lockstep_step_seed if lockstep_tp_spec_verify else None
             )
-        )
-        if lockstep_tp_spec_verify:
-            step_idx = int(getattr(self, "_lockstep_verify_step", 0))
-            self._lockstep_verify_step = step_idx + 1
-            base_seed = int(getattr(getattr(self, "model_config", None), "seed", 0) or 0)
-            lockstep_step_seed = (base_seed * 1000003 + step_idx) & 0xFFFFFFFF
+        else:
+            lockstep_tp_spec_verify = self._can_lockstep_tp_spec_verify(
+                scheduler_output,
+                decode_reqs,
+                prefill_reqs,
+                decode_segments,
+                greedy_token_ids=greedy_token_ids,
+                needs_rank1_sampling=needs_rank1_sampling,
+                grammar_output=grammar_output,
+            )
+            lockstep_step_seed = (
+                self._next_lockstep_step_seed() if lockstep_tp_spec_verify else None
+            )
 
         skip_rank1_sampling = (
             not lockstep_tp_spec_verify
@@ -2287,7 +2402,7 @@ class MetalModelRunner:
             prefill_result = _SamplingResult(prefill_token_ids, None)
             decode_logprobs = None
         elif skip_rank1_sampling:
-            if target_hidden_states is None:
+            if target_hidden_states is None and logits is not None:
                 mx.eval(logits)
             decode_logprobs = None
             prefill_result = _SamplingResult([0] * len(prefill_reqs), None)
@@ -2302,17 +2417,25 @@ class MetalModelRunner:
                     or self._spec_decode_controller.can_verify_request(req[0], req[1])
                 ]
                 if spec_items:
-                    verify_kwargs = (
-                        {"step_seed": lockstep_step_seed}
-                        if lockstep_step_seed is not None
-                        else {}
-                    )
-                    spec_token_ids = self._spec_decode_controller.verify_greedy(
-                        logits,
-                        [req for _, req, _ in spec_items],
-                        [segment for _, _, segment in spec_items],
-                        **verify_kwargs,
-                    )
+                    if prepared_stoch_verify is not None and grammar_output is None:
+                        spec_token_ids = (
+                            self._spec_decode_controller.finish_stoch_verify(
+                                prepared_stoch_verify
+                            )
+                        )
+                    else:
+                        assert logits is not None
+                        verify_kwargs = (
+                            {"step_seed": lockstep_step_seed}
+                            if lockstep_step_seed is not None
+                            else {}
+                        )
+                        spec_token_ids = self._spec_decode_controller.verify_greedy(
+                            logits,
+                            [req for _, req, _ in spec_items],
+                            [segment for _, _, segment in spec_items],
+                            **verify_kwargs,
+                        )
                     for (decode_index, _, _), sampled_ids in zip(
                         spec_items,
                         spec_token_ids,
@@ -2382,14 +2505,19 @@ class MetalModelRunner:
                 )
                 decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
                 decode_logprobs = decode_result.logprobs
-            prefill_result = sample_prefill_tokens(
-                logits,
-                prefill_reqs,
-                logits_cu_seqlens,
-                num_decode_segments,
-                self._sampler,
-                vocab_size=vocab_size,
-                next_native_rng_key=next_native_rng_key,
+            assert logits is not None or not prefill_reqs
+            prefill_result = (
+                sample_prefill_tokens(
+                    logits,  # type: ignore[arg-type]
+                    prefill_reqs,
+                    logits_cu_seqlens,
+                    num_decode_segments,
+                    self._sampler,
+                    vocab_size=vocab_size,
+                    next_native_rng_key=next_native_rng_key,
+                )
+                if prefill_reqs
+                else _SamplingResult([])
             )
 
         # ---- broadcast canonical rank-0 tokens across TP ranks ----

@@ -40,6 +40,14 @@ _MOE_CUSTOM_MAX_ROUTES = 512
 _MOE_CUSTOM_MAX_EXPERTS = 512
 
 
+def _sort_valid_indices_asc(indices: mx.array) -> mx.array:
+    """Sort valid non-negative indices ascending while packing -1 sentinels at tail."""
+    indices_i32 = indices.astype(mx.int32)
+    sentinel = mx.array(0x7FFFFFFF, dtype=mx.int32)
+    sorted_vals = mx.sort(mx.where(indices_i32 >= 0, indices_i32, sentinel), axis=-1)
+    return mx.where(sorted_vals == sentinel, mx.array(-1, dtype=mx.int32), sorted_vals)
+
+
 @functools.cache
 def _dsv41_mlx_modules() -> tuple[Any, Any, Any]:
     from mlx_lm.layers import moe as moe_layers
@@ -683,7 +691,7 @@ class _PagedMoE(nn.Module):
                     limit = float(getattr(switch_mlp.activation, "limit", 0.0))
                     gu_tiles_256 = (inter_dim + 31) // 32
                     gu_tiles_64 = (inter_dim + 7) // 8
-                    dn_256_ok = inter_dim <= 1152 and (inter_dim % 128) == 0
+                    dn_256_ok = inter_dim <= 1152 and (inter_dim % 32) == 0
                     dn_tiles_256 = (in_dim + 63) // 64
                     dn_tiles_64 = (in_dim + 7) // 8
 
@@ -1501,10 +1509,11 @@ class _PagedAttention(nn.Module):
                     max_entries,
                 )
                 if k == total_cand:
-                    topk_parts.append(sub_entries)
+                    topk_parts.append(_sort_valid_indices_asc(sub_entries))
                 else:
                     chosen = mx.argpartition(-sub_scores, k - 1, axis=-1)[:, :k]
-                    topk_parts.append(mx.take_along_axis(sub_entries, chosen, axis=-1))
+                    picked = mx.take_along_axis(sub_entries, chosen, axis=-1)
+                    topk_parts.append(_sort_valid_indices_asc(picked))
             shared["topk_idx"] = (
                 topk_parts[0] if len(topk_parts) == 1 else mx.concatenate(topk_parts, axis=0)
             )
@@ -1556,9 +1565,12 @@ class _PagedAttention(nn.Module):
                 chosen_sub = mx.broadcast_to(
                     mx.arange(max_entries, dtype=mx.int32)[None, :], (slice_t, max_entries)
                 )
+                topk_parts.append(mx.where(chosen_sub < lens_sub, chosen_sub, -1))
             else:
                 chosen_sub = mx.argpartition(-s_sub, k - 1, axis=-1)[:, :k].astype(mx.int32)
-            topk_parts.append(mx.where(chosen_sub < lens_sub, chosen_sub, -1))
+                topk_parts.append(
+                    _sort_valid_indices_asc(mx.where(chosen_sub < lens_sub, chosen_sub, -1))
+                )
 
             if select_candidates:
                 pad = (-max_entries) % block
@@ -1581,14 +1593,24 @@ class _PagedAttention(nn.Module):
                         mx.arange(num_cand_blocks, dtype=mx.int32)[None, :],
                         (slice_t, num_cand_blocks),
                     )
+                    reachable = (
+                        mx.take_along_axis(block_scores, chosen_blocks, axis=-1) > -mx.inf
+                    )
+                    cand_blk_parts.append(
+                        mx.where(reachable, chosen_blocks.astype(mx.int32), -1)
+                    )
                 else:
                     chosen_blocks = mx.argpartition(-block_scores, k_blocks - 1, axis=-1)[
                         :, :k_blocks
                     ]
-                reachable = mx.take_along_axis(block_scores, chosen_blocks, axis=-1) > -mx.inf
-                cand_blk_parts.append(
-                    mx.where(reachable, chosen_blocks.astype(mx.int32), -1)
-                )
+                    reachable = (
+                        mx.take_along_axis(block_scores, chosen_blocks, axis=-1) > -mx.inf
+                    )
+                    cand_blk_parts.append(
+                        _sort_valid_indices_asc(
+                            mx.where(reachable, chosen_blocks.astype(mx.int32), -1)
+                        )
+                    )
 
         shared["topk_idx"] = (
             topk_parts[0] if len(topk_parts) == 1 else mx.concatenate(topk_parts, axis=0)
