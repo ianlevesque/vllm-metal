@@ -787,8 +787,8 @@ class DSparkEmbeddedProposer:
         if ctx.finished_req_ids:
             self.release_requests(ctx.finished_req_ids)
 
-        self._observe_verified_step(ctx)
         self._ingest_committed(ctx)
+        self._observe_verified_step(ctx)
 
         eligible = self.controller.draft_eligible_requests(
             ctx.decode_reqs,
@@ -1102,7 +1102,7 @@ class DSparkEmbeddedProposer:
         ops = get_ops()
         assert self.mtp_views is not None
         fused_kv = getattr(self.mtp, "_kv_proj_fused", None)
-        if fused_kv is not None:
+        if fused_kv is not None and int(main_x.shape[0]) == 1:
             kv_cat = mx.quantized_matmul(
                 main_x,
                 fused_kv.weight,

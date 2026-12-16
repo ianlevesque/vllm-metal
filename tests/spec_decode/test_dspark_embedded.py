@@ -1052,59 +1052,70 @@ def test_dspark_fused_mtp_kv_proj_ingest_matches_unfused() -> None:
     runtime.storage._raw.zero_()
     proposer.bind_dsv41_cache(runtime.storage, kv_cache_config=kv_cfg, max_model_len=256)
 
-    bt = _alloc_tables(runtime, 0, 16)
-    n_aux = len(args.dspark_target_layer_ids)
-    mx.random.seed(73)
-    aux = [
-        (mx.random.normal((6, args.hidden_size)) * 0.2).astype(mx.bfloat16)
-        for _ in range(n_aux)
-    ]
-    prefill = SimpleNamespace(
-        req_id="r0",
-        token_ids=[1, 2, 3, 4, 5, 6],
-        start_pos=0,
-        block_ids=bt,
-    )
-    ctx = ProposeContext(
-        target_hidden_states=None,
-        target_aux_hidden_states=tuple(aux),
-        decode_reqs=[],
-        decode_segments=(),
-        decode_token_ids=[],
-        prefill_reqs=[prefill],
-        prefill_token_ids=[7],
-        prefill_result_modes=["final"],
-        request_states={"r0": _req_state()},
-        cu_seqlens=[0, 6],
-        num_decode_segments=0,
-        num_speculative_tokens=3,
-        finished_req_ids=set(),
-    )
+    for n_rows in (1, 6):
+        bt = _alloc_tables(runtime, 0, 16)
+        n_aux = len(args.dspark_target_layer_ids)
+        mx.random.seed(73 + n_rows)
+        aux = [
+            (mx.random.normal((n_rows, args.hidden_size)) * 0.2).astype(mx.bfloat16)
+            for _ in range(n_aux)
+        ]
+        prefill = SimpleNamespace(
+            req_id=f"r_{n_rows}",
+            token_ids=list(range(1, n_rows + 1)),
+            start_pos=0,
+            block_ids=bt,
+        )
+        ctx = ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=tuple(aux),
+            decode_reqs=[],
+            decode_segments=(),
+            decode_token_ids=[],
+            prefill_reqs=[prefill],
+            prefill_token_ids=[7],
+            prefill_result_modes=["final"],
+            request_states={f"r_{n_rows}": _req_state()},
+            cu_seqlens=[0, n_rows],
+            num_decode_segments=0,
+            num_speculative_tokens=3,
+            finished_req_ids=set(),
+        )
 
-    proposer._ingest_committed(ctx)
-    mx.eval(*proposer.mtp_views)
-    fused_views = [mx.array(v) for v in proposer.mtp_views]
-    mx.eval(*fused_views)
-
-    saved_fused = model.mtp._kv_proj_fused
-    model.mtp._kv_proj_fused = None
-    proposer._valid_ends.clear()
-    proposer._floors.clear()
-    runtime2 = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
-    runtime2.initialize_from_config(kv_cfg)
-    runtime2.storage._raw.zero_()
-    proposer.bind_dsv41_cache(runtime2.storage, kv_cache_config=kv_cfg, max_model_len=256)
-    try:
+        proposer._valid_ends.clear()
+        proposer._floors.clear()
+        runtime.storage._raw.zero_()
+        proposer.bind_dsv41_cache(
+            runtime.storage, kv_cache_config=kv_cfg, max_model_len=256
+        )
         proposer._ingest_committed(ctx)
         mx.eval(*proposer.mtp_views)
-        for m, (v_fused, v_unfused) in enumerate(
-            zip(fused_views, proposer.mtp_views, strict=True)
-        ):
-            blk = bt[proposer._group_by_layer[m]][0]
-            assert int(mx.sum(mx.abs(v_fused[blk, :6].astype(mx.int32))).item()) > 0
-            assert mx.array_equal(v_fused, v_unfused)
-    finally:
-        model.mtp._kv_proj_fused = saved_fused
+        fused_views = [mx.array(v) for v in proposer.mtp_views]
+        mx.eval(*fused_views)
+
+        saved_fused = model.mtp._kv_proj_fused
+        model.mtp._kv_proj_fused = None
+        proposer._valid_ends.clear()
+        proposer._floors.clear()
+        runtime2 = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
+        runtime2.initialize_from_config(kv_cfg)
+        runtime2.storage._raw.zero_()
+        proposer.bind_dsv41_cache(
+            runtime2.storage, kv_cache_config=kv_cfg, max_model_len=256
+        )
+        try:
+            proposer._ingest_committed(ctx)
+            mx.eval(*proposer.mtp_views)
+            for m, (v_fused, v_unfused) in enumerate(
+                zip(fused_views, proposer.mtp_views, strict=True)
+            ):
+                blk = bt[proposer._group_by_layer[m]][0]
+                assert (
+                    int(mx.sum(mx.abs(v_fused[blk, :n_rows].astype(mx.int32))).item()) > 0
+                )
+                assert mx.array_equal(v_fused, v_unfused)
+        finally:
+            model.mtp._kv_proj_fused = saved_fused
 
 
 def test_markov_readout_replicated_vocab_under_tp_skips_all_gather(
