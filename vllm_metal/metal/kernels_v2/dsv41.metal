@@ -2743,32 +2743,42 @@ template <typename T, typename W_T>
     constant float &norm_eps [[buffer(14)]],
     constant int &iters [[buffer(15)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
   const uint tg_x = tg_pos.x;
   const uint t = tg_pos.y;
   if (tg_x == 0u) {
-    if (tid >= 32u) {
-      return;
+    threadgroup float sh_r[24];
+    threadgroup float sh_inv_rms;
+    if (sg == 0u) {
+      float sq_s = 0.0f;
+      for (int sp = int(lane); sp < splits; sp += 32) {
+        sq_s += sq_streams_part[size_t(t) * size_t(splits) + size_t(sp)];
+      }
+      sq_s = simd_sum(sq_s);
+      if (lane == 0u) {
+        sh_inv_rms = metal::precise::rsqrt(sq_s / float(4 * H) + norm_eps);
+      }
     }
-    const uint lane = tid;
-    float sq_s = 0.0f;
-    for (int sp = int(lane); sp < splits; sp += 32) {
-      sq_s += sq_streams_part[size_t(t) * size_t(splits) + size_t(sp)];
-    }
-    sq_s = simd_sum(sq_s);
-    const float inv_rms_s = metal::precise::rsqrt(sq_s / float(4 * H) + norm_eps);
-
-    float my_r = 0.0f;
-    for (uint r = 0u; r < 24u; ++r) {
+#pragma clang loop unroll(full)
+    for (uint k = 0u; k < 3u; ++k) {
+      const uint r = sg * 3u + k;
       float acc = 0.0f;
       for (int sp = int(lane); sp < splits; sp += 32) {
         acc += raw_part[(size_t(t) * 24u + r) * size_t(splits) + size_t(sp)];
       }
-      const float r_sum = simd_sum(acc) * inv_rms_s;
-      if (lane == r) {
-        my_r = r_sum;
+      const float row_sum = simd_sum(acc);
+      if (lane == 0u) {
+        sh_r[r] = row_sum;
       }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0u) {
+      return;
+    }
+
+    const float my_r = (lane < 24u) ? (sh_r[lane] * sh_inv_rms) : 0.0f;
 
     if (lane < 4u) {
       const float vp = my_r * scale[0] + base[lane];
@@ -2817,10 +2827,29 @@ template <typename T, typename W_T>
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint col = (tg_x - 1u) * 256u + tid;
-    if (col < uint(H)) {
-      const T normed = T(float(collapsed_tmp[size_t(t) * size_t(H) + col]) * tg_inv_c);
-      h_normed[size_t(t) * size_t(H) + col] = T(float(normed) * float(ln_weight[col]));
+    const uint col_base = (tg_x - 1u) * 2048u + tid * 8u;
+    if (col_base + 7u < uint(H)) {
+      const Vec8<T> cv = *reinterpret_cast<const device Vec8<T> *>(
+          collapsed_tmp + size_t(t) * size_t(H) + col_base);
+      const Vec8<W_T> wv = *reinterpret_cast<const device Vec8<W_T> *>(
+          ln_weight + col_base);
+      Vec8<T> outv;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) {
+        const T n0 = T(float(cv.x[i]) * tg_inv_c);
+        const T n1 = T(float(cv.y[i]) * tg_inv_c);
+        outv.x[i] = T(float(n0) * float(wv.x[i]));
+        outv.y[i] = T(float(n1) * float(wv.y[i]));
+      }
+      *reinterpret_cast<device Vec8<T> *>(
+          h_normed + size_t(t) * size_t(H) + col_base) = outv;
+    } else if (col_base < uint(H)) {
+      const uint lim = min(8u, uint(H) - col_base);
+      for (uint i = 0u; i < lim; ++i) {
+        const uint col = col_base + i;
+        const T normed = T(float(collapsed_tmp[size_t(t) * size_t(H) + col]) * tg_inv_c);
+        h_normed[size_t(t) * size_t(H) + col] = T(float(normed) * float(ln_weight[col]));
+      }
     }
   }
 }
@@ -2832,7 +2861,7 @@ template <typename T, typename W_T>
       const device t_type *, const device float *, const device float *,         \
       const device float *, const device float *, const device float *,          \
       const device w_type *, constant int &, constant int &, constant float &,   \
-      constant float &, constant int &, uint3, uint);
+      constant float &, constant int &, uint3, uint, uint, uint);
 
 instantiate_dsv41_hc_finalize_part2(bfloat16_t, bfloat16_t);
 instantiate_dsv41_hc_finalize_part2(bfloat16_t, float);
@@ -2897,7 +2926,7 @@ template [[host_name("dsv41_hc_expand_half")]]
 // ---------------------------------------------------------------------------
 
 template <typename X_T, typename W_T>
-[[kernel, max_total_threads_per_threadgroup(256)]] void dsv41_router_gemm(
+[[kernel, max_total_threads_per_threadgroup(64)]] void dsv41_router_gemm(
     device float *out_logits [[buffer(0)]],
     const device X_T *x [[buffer(1)]],
     const device W_T *weight [[buffer(2)]],
@@ -2905,53 +2934,49 @@ template <typename X_T, typename W_T>
     constant int &E [[buffer(4)]],
     constant int &H [[buffer(5)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const int exp_row = int(tg_pos.x) * 8 + int(sg);
+  const int exp_row = int(tg_pos.x) * 2 + int(sg);
   const int t_base = int(tg_pos.y) * 4;
   const int valid_m = min(4, T_toks - t_base);
-  if (valid_m <= 0 || int(tg_pos.x) * 8 >= E) {
+  if (valid_m <= 0 || exp_row >= E) {
     return;
   }
 
-  threadgroup float sh_x[4][256];
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  const int safe_row = (exp_row < E) ? exp_row : 0;
+  const device W_T *w_row = weight + int64_t(exp_row) * H;
 
-  for (int k = 0; k < H; k += 256) {
-    const int rem = min(256, H - k);
-    if (int(tid) < rem) {
-      for (int m = 0; m < valid_m; ++m) {
-        sh_x[m][tid] = float(x[int64_t(t_base + m) * H + k + int(tid)]);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (exp_row < E && int(lane) * 8 < rem) {
-      const Vec8<W_T> wv = *reinterpret_cast<const device Vec8<W_T> *>(
-          weight + int64_t(safe_row) * H + k + int(lane) * 8);
-      const float w8[8] = {
-          float(wv.x[0]), float(wv.x[1]), float(wv.x[2]), float(wv.x[3]),
-          float(wv.y[0]), float(wv.y[1]), float(wv.y[2]), float(wv.y[3])};
-      for (int m = 0; m < valid_m; ++m) {
-        float d = 0.0f;
+  for (int k = int(lane) * 8; k + 7 < H; k += 256) {
+    const Vec8<W_T> wv = *reinterpret_cast<const device Vec8<W_T> *>(w_row + k);
+    const float w8[8] = {
+        float(wv.x[0]), float(wv.x[1]), float(wv.x[2]), float(wv.x[3]),
+        float(wv.y[0]), float(wv.y[1]), float(wv.y[2]), float(wv.y[3])};
+    for (int m = 0; m < valid_m; ++m) {
+      const Vec8<X_T> xv = *reinterpret_cast<const device Vec8<X_T> *>(
+          x + int64_t(t_base + m) * H + k);
+      float d = 0.0f;
 #pragma clang loop unroll(full)
-        for (int i = 0; i < 8; ++i) {
-          d = fma(w8[i], sh_x[m][int(lane) * 8 + i], d);
-        }
-        acc[m] += d;
+      for (int i = 0; i < 4; ++i) {
+        d = fma(w8[i], float(xv.x[i]), d);
+        d = fma(w8[4 + i], float(xv.y[i]), d);
+      }
+      acc[m] += d;
+    }
+  }
+  if ((H & 7) != 0) {
+    const int k_tail = (H & ~7) + int(lane);
+    if (k_tail < H) {
+      const float wv = float(w_row[k_tail]);
+      for (int m = 0; m < valid_m; ++m) {
+        acc[m] = fma(wv, float(x[int64_t(t_base + m) * H + k_tail]), acc[m]);
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  if (exp_row < E) {
-    for (int m = 0; m < valid_m; ++m) {
-      const float tot = simd_sum(acc[m]);
-      if (lane == 0u) {
-        out_logits[int64_t(t_base + m) * E + exp_row] = tot;
-      }
+  for (int m = 0; m < valid_m; ++m) {
+    const float tot = simd_sum(acc[m]);
+    if (lane == 0u) {
+      out_logits[int64_t(t_base + m) * E + exp_row] = tot;
     }
   }
 }
@@ -2960,7 +2985,7 @@ template <typename X_T, typename W_T>
   template [[host_name("dsv41_router_gemm_" #x_type "_" #w_type)]]               \
   [[kernel]] void dsv41_router_gemm<x_type, w_type>(                             \
       device float *, const device x_type *, const device w_type *,              \
-      constant int &, constant int &, constant int &, uint3, uint, uint, uint);
+      constant int &, constant int &, constant int &, uint3, uint, uint);
 
 instantiate_dsv41_router_gemm(bfloat16_t, bfloat16_t);
 instantiate_dsv41_router_gemm(bfloat16_t, half);

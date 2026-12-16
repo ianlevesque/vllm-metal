@@ -1834,3 +1834,150 @@ class TestDSV41FusedKernels:
         finally:
             runtime.release_kv_memory()
             runtime_full.release_kv_memory()
+
+
+def test_wave9_kernel_and_contiguous_parity() -> None:
+    from mlx_lm.models.deepseek_v41.kernels import hc_collapse_rmsnorm
+    from mlx_lm.models.deepseek_v41.layers import HyperConnection, Router
+
+    ops = get_ops()
+    mx.random.seed(909)
+
+    # 1. dsv41_router_gate_topk parity across T=1,4,7,13,19 and even/odd E (384 and 15).
+    for e_dim in (384, 15):
+        tiny_r = _make_tiny_args(with_engram=False, with_vision=False)
+        tiny_r.hidden_size = 128
+        tiny_r.n_routed_experts = e_dim
+        tiny_r.num_experts_per_tok = 6
+        tiny_r.scoring_func = "sigmoid"
+        tiny_r.gate_temp = 1.0
+        tiny_r.norm_topk_prob = True
+        tiny_r.routed_scaling_factor = 1.0
+        router = Router(tiny_r)
+        router.weight = (mx.random.normal((e_dim, 128)) * 0.2).astype(mx.float32)
+        router.e_score_correction_bias = (
+            mx.random.normal((e_dim,)) * 0.05
+        ).astype(mx.float32)
+        for t_tok in (1, 4, 7, 13, 19):
+            x = (mx.random.normal((t_tok, 128)) * 0.5).astype(mx.bfloat16)
+            ref_inds, ref_w = router(x)
+            got_inds, got_w = ops.dsv41_router_gate_topk(
+                x,
+                router.weight,
+                router.e_score_correction_bias,
+                top_k=6,
+                score_func=0,
+                gate_temp=1.0,
+                norm_topk_prob=True,
+                route_scale=1.0,
+            )
+            mx.eval(ref_inds, ref_w, got_inds, got_w)
+            ri, rw = np.asarray(ref_inds), np.asarray(ref_w)
+            gi, gw = np.asarray(got_inds), np.asarray(got_w)
+            for row in range(t_tok):
+                ref_pairs = dict(zip(ri[row].tolist(), rw[row].tolist(), strict=True))
+                got_pairs = dict(zip(gi[row].tolist(), gw[row].tolist(), strict=True))
+                assert set(ref_pairs) == set(got_pairs)
+                for k in ref_pairs:
+                    np.testing.assert_allclose(got_pairs[k], ref_pairs[k], atol=1e-5, rtol=1e-5)
+
+        # Verify contiguous_if_needed handles unscheduled non-Slice AND unscheduled strided Slice views.
+        x_wide = (mx.random.normal((5, 256)) * 0.5).astype(mx.bfloat16)
+        mx.eval(x_wide)
+        x_non_slice = x_wide[:, :128] + mx.bfloat16(0.05)  # unscheduled Add
+        x_strided_slice = x_wide[:, ::2]  # unscheduled stepped Slice
+        for inp in (x_non_slice, x_strided_slice):
+            r_i, r_w = router(inp)
+            g_i, g_w = ops.dsv41_router_gate_topk(
+                inp,
+                router.weight,
+                router.e_score_correction_bias,
+                top_k=6,
+                score_func=0,
+                gate_temp=1.0,
+                norm_topk_prob=True,
+                route_scale=1.0,
+            )
+            mx.eval(r_i, r_w, g_i, g_w)
+            assert np.array_equal(np.asarray(g_i), np.asarray(r_i))
+            np.testing.assert_allclose(np.asarray(g_w), np.asarray(r_w), atol=1e-5, rtol=1e-5)
+
+    # 2. dsv41_hc_fused parity across T=1,4,7,17 and H=256,5120 (including stepped Slice unscheduled input).
+    for h_dim in (256, 5120):
+        tiny_h = _make_tiny_args(with_engram=False)
+        tiny_h.hidden_size = h_dim
+        tiny_h.hc_mult = 4
+        hc = HyperConnection(tiny_h)
+        hc.fn = (mx.random.normal(hc.fn.shape) * 0.05).astype(mx.float32)
+        hc.base = (mx.random.normal(hc.base.shape) * 0.1).astype(mx.float32)
+        hc.scale = mx.array([0.8, 1.1, 0.9], dtype=mx.float32)
+        ln_w = (mx.random.normal((h_dim,)) * 0.15 + 1.0).astype(mx.bfloat16)
+
+        t_cases = (1, 4, 7, 17) if h_dim == 256 else (1, 4, 7)
+        for t_tok in t_cases:
+            streams = (mx.random.normal((1, t_tok, 4, h_dim)) * 0.4).astype(mx.bfloat16)
+            pre_in = mx.random.uniform(0.1, 1.0, shape=(1, t_tok, 4)).astype(mx.float32)
+            # Keep streams unscheduled for the first case to exercise non-Slice fast path.
+            streams_in = streams + mx.bfloat16(0.01) if t_tok == 1 else streams
+            pre_ref, post_ref, comb_ref = hc(streams_in)
+            h_ref = hc_collapse_rmsnorm(streams_in, pre_in, ln_w, eps=1e-6)
+            s_out, h_out, pre_out, post_out, comb_out = ops.dsv41_hc_fused(
+                streams_in,
+                pre_in,
+                hc.fn,
+                hc.scale,
+                hc.base,
+                ln_w,
+                hc_eps=float(hc.hc_eps),
+                norm_eps=float(hc.norm_eps),
+                iters=int(hc.iters),
+                capture_aux=False,
+            )
+            mx.eval(
+                s_out, h_out, pre_out, post_out, comb_out,
+                h_ref, pre_ref, post_ref, comb_ref,
+            )
+            np.testing.assert_allclose(np.asarray(pre_out), np.asarray(pre_ref), atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(np.asarray(post_out), np.asarray(post_ref), atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(np.asarray(comb_out), np.asarray(comb_ref), atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(
+                np.asarray(h_out.astype(mx.float32)),
+                np.asarray(h_ref.astype(mx.float32)),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
+    # Also test unscheduled strided Slice into dsv41_hc_fused (H=256 sliced from 512).
+    streams_base = (mx.random.normal((1, 4, 4, 512)) * 0.4).astype(mx.bfloat16)
+    mx.eval(streams_base)
+    streams_step = streams_base[:, :, :, ::2]  # unscheduled strided Slice
+    pre_step = mx.random.uniform(0.1, 1.0, shape=(1, 4, 4)).astype(mx.float32)
+    tiny_s = _make_tiny_args(with_engram=False)
+    tiny_s.hidden_size = 256
+    tiny_s.hc_mult = 4
+    hc_s = HyperConnection(tiny_s)
+    ln_s = mx.ones((256,), dtype=mx.bfloat16)
+    pre_rs, post_rs, comb_rs = hc_s(streams_step)
+    h_rs = hc_collapse_rmsnorm(streams_step, pre_step, ln_s, eps=1e-6)
+    out_s = ops.dsv41_hc_fused(
+        streams_step,
+        pre_step,
+        hc_s.fn,
+        hc_s.scale,
+        hc_s.base,
+        ln_s,
+        hc_eps=float(hc_s.hc_eps),
+        norm_eps=float(hc_s.norm_eps),
+        iters=int(hc_s.iters),
+        capture_aux=False,
+    )
+    mx.eval(*out_s, pre_rs, post_rs, comb_rs, h_rs)
+    np.testing.assert_allclose(np.asarray(out_s[2]), np.asarray(pre_rs), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_s[3]), np.asarray(post_rs), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_s[4]), np.asarray(comb_rs), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(out_s[1].astype(mx.float32)),
+        np.asarray(h_rs.astype(mx.float32)),
+        atol=2e-2,
+        rtol=2e-2,
+    )

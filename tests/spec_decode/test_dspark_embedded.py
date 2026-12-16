@@ -798,7 +798,8 @@ class TestDSparkEmbeddedProposer:
         )
         assert counts[0] <= 1
 
-        # IRLS observes greedy proposals (temperature=0.0), skips stochastic (temperature=0.8).
+        # IRLS observes both stochastic (temperature=0.8) and greedy (temperature=0.0)
+        # proposals since TP ranks share rank-0 verified decode_token_ids.
         proposer._last_proposed["r_stoch"] = (
             np.ones((4,), dtype=np.float64),
             2,
@@ -824,7 +825,7 @@ class TestDSparkEmbeddedProposer:
                 finished_req_ids=set(),
             )
         )
-        assert float(np.sum(proposer._estimator._n)) == n_before
+        assert float(np.sum(proposer._estimator._n)) == n_before + 2.0
 
         proposer._last_proposed["r_greedy"] = (
             np.ones((4,), dtype=np.float64),
@@ -850,7 +851,7 @@ class TestDSparkEmbeddedProposer:
                 finished_req_ids=set(),
             )
         )
-        assert float(np.sum(proposer._estimator._n)) == n_before + 2.0
+        assert float(np.sum(proposer._estimator._n)) == n_before + 4.0
 
     def test_vocab_parallel_greedy_fast_path_and_sampling(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1305,4 +1306,45 @@ def test_wave8_shared_slope_irls_stability_and_b4_verify_cap(
     assert len(counts) == 4
     assert 4 + sum(counts) <= 16
     assert counts[0] >= 4
+
+
+def test_wave9_temperature_scaled_features_and_tp2_stochastic_irls_lockstep() -> None:
+    from vllm_metal.v1.spec_decode.dspark_embedded import _OnlineAcceptanceEstimator
+
+    raw = np.zeros((4, 3), dtype=np.float64)
+    margins = np.full((4, 3), 2.0, dtype=np.float64)
+    feats = _OnlineAcceptanceEstimator.build_features(
+        raw, margins, temperatures=[0.0, 0.5, 1.0, 1.5]
+    )
+    expected_m = np.array([2.0, 4.0, 2.0, 2.0 / 1.5], dtype=np.float64)
+    expected = 2.0 * np.log1p(expected_m)[:, None]
+    np.testing.assert_allclose(feats, np.broadcast_to(expected, (4, 3)), atol=1e-12)
+
+    # Simulate two TP ranks observing identical canonical rank-0 stochastic rollouts (temp=1.0).
+    rank0 = _OnlineAcceptanceEstimator(num_steps=5)
+    rank1 = _OnlineAcceptanceEstimator(num_steps=5)
+    rng = np.random.default_rng(20261209)
+    true_probs = np.array([0.82, 0.68, 0.50, 0.30, 0.12], dtype=np.float64)
+    for _step in range(300):
+        raw_step = rng.normal(loc=0.5, scale=1.2, size=(1, 5))
+        marg_step = rng.uniform(0.0, 3.0, size=(1, 5))
+        f0 = rank0.build_features(raw_step, marg_step, temperatures=[1.0])[0]
+        f1 = rank1.build_features(raw_step, marg_step, temperatures=[1.0])[0]
+        drafted = 5
+        accepted = 0
+        for t in range(drafted):
+            if rng.random() < true_probs[t]:
+                accepted += 1
+            else:
+                break
+        rank0.observe(f0, accepted, drafted)
+        rank1.observe(f1, accepted, drafted)
+        rank0.maybe_refit()
+        rank1.maybe_refit()
+
+    assert rank0.slope == pytest.approx(rank1.slope, abs=1e-12)
+    np.testing.assert_allclose(rank0.intercept, rank1.intercept, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(rank0._n, rank1._n, atol=1e-12, rtol=1e-12)
+    assert rank0.intercept[4] < rank0.intercept[0]
+
 

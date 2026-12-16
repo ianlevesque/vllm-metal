@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // MLX Metal primitives for DeepSeek-V4.1 quantized hybrid paged KV & sparse MLA.
 #include "ops_internal.h"
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -24,11 +25,16 @@ static std::string dsv41_kernel_suffix(Dtype dt, bool allow_float32 = false) {
 }
 
 static inline array contiguous_if_needed(const array& a) {
-  // Only trust row_contiguous once evaluated; unscheduled lazy Slice ops can
-  // still report row_contiguous=true before Slice::eval_gpu sets strides.
-  return (a.status() != array::Status::unscheduled && a.flags().row_contiguous)
-      ? a
-      : contiguous(a);
+  if (!a.flags().row_contiguous) {
+    return contiguous(a);
+  }
+  // Unscheduled lazy Slice ops can report row_contiguous=true before
+  // Slice::eval_gpu updates strides for stepped slices.
+  if (a.status() == array::Status::unscheduled && a.has_primitive() &&
+      std::strncmp(a.primitive().name(), "Slice", 5) == 0) {
+    return contiguous(a);
+  }
+  return a;
 }
 
 static void check_cache_row_contiguous(const array& cache, const char* name) {
@@ -1338,7 +1344,7 @@ class DSV41HcFusedPrimitive : public Primitive {
     enc.set_bytes(norm_eps_, 14);
     enc.set_bytes(iters_, 15);
     enc.dispatch_threadgroups(
-        MTL::Size::Make(1 + (h_dim + 255) / 256, t_toks, 1),
+        MTL::Size::Make(1 + (h_dim + 2047) / 2048, t_toks, 1),
         MTL::Size::Make(256, 1, 1));
   }
 
@@ -1482,8 +1488,8 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
     enc.set_bytes(e_dim, 4);
     enc.set_bytes(h_dim, 5);
     enc.dispatch_threadgroups(
-        MTL::Size::Make((e_dim + 7) / 8, (t_toks + 3) / 4, 1),
-        MTL::Size::Make(256, 1, 1));
+        MTL::Size::Make((e_dim + 1) / 2, (t_toks + 3) / 4, 1),
+        MTL::Size::Make(64, 1, 1));
 
     const int norm_topk_i = norm_topk_prob_ ? 1 : 0;
     const int use_vl_i = use_vl_ ? 1 : 0;

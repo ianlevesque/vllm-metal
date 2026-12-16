@@ -164,15 +164,18 @@ class _OnlineAcceptanceEstimator:
 
     @staticmethod
     def build_features(
-        raw_logits: np.ndarray, margins: np.ndarray | None
+        raw_logits: np.ndarray,
+        margins: np.ndarray | None,
+        temperatures: np.ndarray | Sequence[float] | None = None,
     ) -> np.ndarray:
         raw = np.nan_to_num(raw_logits.astype(np.float64, copy=False), nan=0.0)
         if margins is not None:
-            m = np.clip(
-                np.nan_to_num(margins.astype(np.float64, copy=False), nan=0.0),
-                0.0,
-                _MARGIN_CAP,
-            )
+            m = np.nan_to_num(margins.astype(np.float64, copy=False), nan=0.0)
+            if temperatures is not None:
+                temps = np.asarray(temperatures, dtype=np.float64).reshape(-1, 1)
+                scale = np.where(temps > 0.0, 1.0 / np.maximum(temps, 0.1), 1.0)
+                m = m * scale
+            m = np.clip(m, 0.0, _MARGIN_CAP)
             raw = raw + _CONFIDENCE_MARGIN_GAIN * np.log1p(m)
         return np.clip(raw, -_MAX_LOG_ODDS, _MAX_LOG_ODDS)
 
@@ -860,13 +863,8 @@ class DSparkEmbeddedProposer:
             if was_copy:
                 self._copy_drafter.observe(req_id, accepted, drafted_len)
             elif feats_row is not None:
-                req_state = ctx.request_states.get(req_id)
-                if (
-                    req_state is None
-                    or float(getattr(req_state.sampling_params, "temperature", 0.0)) == 0.0
-                ):
-                    self._estimator.observe(feats_row, accepted, drafted_len)
-                    observed_dspark = True
+                self._estimator.observe(feats_row, accepted, drafted_len)
+                observed_dspark = True
         if observed_dspark:
             self._estimator.maybe_refit()
 
@@ -1005,8 +1003,9 @@ class DSparkEmbeddedProposer:
             limits.append(limit)
 
         if not req_ids:
-            if self.storage.buffers:
-                mx.async_eval(*self.storage.buffers)
+            pending_views = tuple(self.mtp_views or ())
+            if pending_views or self.storage.buffers:
+                mx.async_eval(*pending_views, *self.storage.buffers)
             return None
 
         if self.max_draft_b4 > 0 and len(req_ids) >= 4:
@@ -1038,8 +1037,9 @@ class DSparkEmbeddedProposer:
         )
 
         if all_full_copy:
-            if self.storage.buffers:
-                mx.eval(*self.storage.buffers)
+            pending_views = tuple(self.mtp_views or ())
+            if pending_views or self.storage.buffers:
+                mx.eval(*pending_views, *self.storage.buffers)
             probs_np = np.zeros((len(req_ids), n_draft), dtype=np.float64)
             toks_host: list[list[int]] = []
             feats_np: np.ndarray | None = None
@@ -1064,18 +1064,36 @@ class DSparkEmbeddedProposer:
                 draft_tokens, conf_logits = draft_out
                 margins = None
 
+            pending_views = tuple(self.mtp_views or ())
             if margins is not None:
-                mx.eval(draft_tokens, conf_logits, margins, *self.storage.buffers)
+                mx.eval(
+                    draft_tokens,
+                    conf_logits,
+                    margins,
+                    *pending_views,
+                    *self.storage.buffers,
+                )
                 margins_np = np.asarray(margins.astype(mx.float32), dtype=np.float64)
             else:
-                mx.eval(draft_tokens, conf_logits, *self.storage.buffers)
+                mx.eval(
+                    draft_tokens,
+                    conf_logits,
+                    *pending_views,
+                    *self.storage.buffers,
+                )
                 margins_np = None
 
             toks_host = draft_tokens.tolist()  # type: ignore[assignment]
             raw_conf_np = np.asarray(conf_logits.astype(mx.float32), dtype=np.float64)
             is_copy = [False] * len(req_ids)
             if self.adaptive_verification:
-                feats_np = self._estimator.build_features(raw_conf_np, margins_np)
+                temps = [
+                    float(getattr(s.sampling_params, "temperature", 0.0) or 0.0)
+                    for s in states
+                ]
+                feats_np = self._estimator.build_features(
+                    raw_conf_np, margins_np, temperatures=temps
+                )
                 probs_np = self._estimator.predict(feats_np)
                 # Override per request if suffix copy beats DSpark expected yield.
                 for idx, (c_toks, c_rate, limit) in enumerate(
@@ -1306,8 +1324,6 @@ class DSparkEmbeddedProposer:
                 float(attn.rope.mscale),
             )
         self._valid_ends.update(updates)
-        if self.mtp_views:
-            mx.async_eval(*self.mtp_views)
 
     @staticmethod
     def _contiguous_pairs(slices: list[slice]) -> list[tuple[int, int]]:
@@ -1625,8 +1641,6 @@ class DSparkEmbeddedProposer:
                 h_mlp = mlp(h_mlp_in, input_ids=None)
                 pending_prev = (h_mlp, ffn_post, ffn_comb)
                 pre_mix = ffn_pre
-                if m == 0:
-                    mx.async_eval(streams, pre_mix, h_mlp, ffn_post, ffn_comb)
             else:
                 streams = _expand(h, streams, attn_post, attn_comb)
 
@@ -1642,8 +1656,6 @@ class DSparkEmbeddedProposer:
                 )
                 streams = _expand(h, streams, ffn_post, ffn_comb)
                 pre_mix = ffn_pre
-                if m == 0:
-                    mx.async_eval(streams, pre_mix)
 
         if pending_prev is not None:
             px, pp, pc = pending_prev
