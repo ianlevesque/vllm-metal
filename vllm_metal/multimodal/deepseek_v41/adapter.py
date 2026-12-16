@@ -97,7 +97,12 @@ class DeepseekV41MultimodalAdapter:
 
         types = self._as_int_list(self._feature_value(data, "types"))
         n_patches = vit_h * vit_w
-        patches = patches_raw.reshape(n_patches, -1).astype(mx.bfloat16)
+        if patches_raw.dtype == mx.uint8:
+            patches = ((patches_raw.astype(mx.float32) / 255.0 - 0.5) / 0.5).reshape(
+                n_patches, -1
+            ).astype(mx.bfloat16)
+        else:
+            patches = patches_raw.reshape(n_patches, -1).astype(mx.bfloat16)
         aligned = self._model.encode_image(patches, (vit_h, vit_w))
         return self._model.build_image_span(aligned, types)
 
@@ -153,7 +158,14 @@ class DeepseekV41MultimodalAdapter:
         patch_size = int(getattr(vision, "patch_size", 14))
         ratio = int(getattr(aligner, "ratio", 3))
         vision_cfg = getattr(self._model.args, "vision_config", None) or {}
-        max_tokens = int(vision_cfg.get("max_image_tokens", 1024))
+        raw_max_tokens = (
+            vision_cfg.get("max_image_tokens")
+            if isinstance(vision_cfg, dict)
+            else getattr(vision_cfg, "max_image_tokens", None)
+        )
+        max_tokens = int(
+            raw_max_tokens or getattr(self._model.args, "vision_max_n_token", 0) or 1024
+        )
         side = max(1, int(math.sqrt(max(max_tokens - 2, 1))))
         while side * (side + 1) + 2 > max_tokens and side > 1:
             side -= 1

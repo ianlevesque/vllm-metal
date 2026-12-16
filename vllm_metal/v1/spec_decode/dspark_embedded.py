@@ -200,6 +200,41 @@ class DSparkEmbeddedProposer:
         for req_id in req_ids:
             self._valid_ends.pop(req_id, None)
 
+    def profile_warmup(self, runner: MetalModelRunner, tokens: mx.array) -> None:
+        """Warm up DSpark aux fusion, ingest projections, and drafting pipelines."""
+        seq_len = max(1, int(tokens.shape[-1]))
+        hidden = int(self.mtp.args.hidden_size)
+        aux = [
+            mx.zeros((1, seq_len, hidden), dtype=self.dtype)
+            for _ in self.mtp.args.dspark_target_layer_ids
+        ]
+        main_x = self.mtp.combine_hidden_states(aux)[0]
+        pos_arr = mx.arange(seq_len, dtype=mx.int32)
+        kv_projs: list[mx.array] = []
+        for layer in self.mtp.layers:
+            attn = layer.self_attn
+            kv = attn.kv_norm(attn.kv_proj(main_x))[:, None, :]
+            kv_roped = _apply_paged_rope(
+                kv,
+                attn.rope,
+                rope_dim=attn.rope_dim,
+                pos=pos_arr,
+                single_offset=None,
+            )[:, 0, :]
+            kv_projs.append(kv_roped.astype(self.dtype))
+
+        b = max(1, int(getattr(getattr(runner, "scheduler_config", None), "max_num_seqs", 1) or 1))
+        anchors = mx.zeros((b,), dtype=mx.int32)
+        caches: list[Any] = [_MTPStepCache(None, 0) for _ in self.mtp.layers]
+        draft_tokens, _, conf_logits = self.mtp.draft_block(
+            self.target_model,
+            anchors,
+            caches,
+            num_draft_tokens=self.num_draft_tokens,
+            return_logits=False,
+        )
+        mx.eval(main_x, *kv_projs, draft_tokens, conf_logits)
+
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
         if self.storage is None or self.mtp_views is None:
             raise RuntimeError("DSpark cache is not bound to scheduler KV")

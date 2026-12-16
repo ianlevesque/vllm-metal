@@ -2098,3 +2098,41 @@ class TestBuildMultimodalAdapterPassesBidirectionalFlag:
             object(), hf_config, sidecar=object()
         )
         assert captured["flag"] is None
+
+
+class TestDeepseekV41ModalityNormalization:
+    def test_flattened_vision_config_keeps_image_and_disables_audio_video(
+        self, tmp_path: Path
+    ) -> None:
+        config = SimpleNamespace(
+            model=str(tmp_path),
+            revision=None,
+            trust_remote_code=False,
+            mm_processor_kwargs=None,
+            quantization=None,
+            runner_type="generate",
+            multimodal_config=SimpleNamespace(
+                language_model_only=False,
+                limit_per_prompt={},
+                enable_mm_embeds=False,
+            ),
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v41",
+                architectures=["DeepseekV41ForCausalLM"],
+                quantization_config=None,
+                vision_config=None,
+                vision_n_layers=32,
+            ),
+        )
+        DefaultModelAdapter().normalize_model_config(config)
+
+        limits = config.multimodal_config.limit_per_prompt
+        assert "image" not in limits
+        assert (
+            isinstance(limits["audio"], AudioDummyOptions)
+            and limits["audio"].count == 0
+        )
+        assert (
+            isinstance(limits["video"], VideoDummyOptions)
+            and limits["video"].count == 0
+        )

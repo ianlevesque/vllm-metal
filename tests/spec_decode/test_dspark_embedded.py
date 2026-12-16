@@ -243,3 +243,31 @@ class TestDSparkEmbeddedProposer:
         assert drafts.req_ids == ["r0", "r1"]
         assert len(drafts.draft_token_ids[0]) == 3
         assert len(drafts.draft_token_ids[1]) == 3
+
+    def test_dspark_profile_warmup_runs_before_kv_binding(self) -> None:
+        args = _make_tiny_args(with_mtp=True)
+        model = Model(args)
+        _init_weights(model, seed=43)
+
+        ctrl = SpeculativeDecodeController()
+        spec = SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=3,
+            enable_adaptive_verification=False,
+            draft_sample_method="greedy",
+            rejection_sample_method="standard",
+        )
+        stub_runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                speculative_config=spec,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            ),
+            model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+            scheduler_config=SimpleNamespace(max_num_seqs=4),
+            kv_cache_dtype=mx.bfloat16,
+            _forward_model=model,
+            _spec_decode_controller=ctrl,
+        )
+        proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+        assert proposer.mtp_views is None
+        proposer.profile_warmup(stub_runner, mx.zeros((1, 16), dtype=mx.int32))  # type: ignore[arg-type]

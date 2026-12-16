@@ -714,7 +714,10 @@ class DefaultModelAdapter(ModelAdapter):
         if native_family == "deepseek_v41":
             self._restrict_modalities(
                 model_config.multimodal_config,
-                keep_image=getattr(hf_config, "vision_config", None) is not None,
+                keep_image=(
+                    getattr(hf_config, "vision_config", None) is not None
+                    or int(getattr(hf_config, "vision_n_layers", 0) or 0) > 0
+                ),
                 keep_audio=False,
                 keep_video=False,
             )
