@@ -1536,3 +1536,140 @@ class TestIdleBurstCoalescer:
             assert llm.engine_core.added[-1] == "r4"
 
         asyncio.run(_scenario())
+
+    def test_render_chat_request_holds_burst_window_across_staggered_renders(
+        self, monkeypatch
+    ) -> None:
+        import asyncio
+        from types import SimpleNamespace
+
+        import vllm.entrypoints.openai.chat_completion.serving as serving_mod
+        import vllm.v1.engine.async_llm as async_llm_mod
+
+        class _StubOutputProcessor:
+            def __init__(self) -> None:
+                self.active: list[str] = []
+
+            def has_unfinished_requests(self) -> bool:
+                return bool(self.active)
+
+            def has_request(self, rid: str) -> bool:
+                return rid in self.active
+
+            def add_request(self, req, _prompt, _parent, _idx, _queue) -> None:
+                self.active.append(req.request_id)
+
+        class _StubEngineCore:
+            def __init__(self) -> None:
+                self.added: list[str] = []
+
+            async def add_request_async(self, req) -> None:
+                self.added.append(req.request_id)
+
+        class _StubAsyncLLM:
+            def __init__(self) -> None:
+                self.output_processor = _StubOutputProcessor()
+                self.engine_core = _StubEngineCore()
+                self.log_requests = False
+
+            def check_admission(self, request_id: str | None = None) -> None:
+                return None
+
+            async def _add_request(self, request, prompt, parent_req, index, queue):
+                self.output_processor.add_request(request, prompt, parent_req, index, queue)
+                await self.engine_core.add_request_async(request)
+
+        slow_render_gate = asyncio.Event()
+
+        class _StubServingChat:
+            def __init__(self, engine_client: _StubAsyncLLM) -> None:
+                self.engine_client = engine_client
+
+            async def render_chat_request(self, request, tok_params=None):
+                if request.request_id == "r1":
+                    await slow_render_gate.wait()
+                return request
+
+        monkeypatch.setattr(async_llm_mod, "AsyncLLM", _StubAsyncLLM)
+        monkeypatch.setattr(serving_mod, "OpenAIServingChat", _StubServingChat)
+        monkeypatch.setenv("VLLM_METAL_IDLE_BURST_COALESCE_MS", "200")
+        monkeypatch.setenv("VLLM_METAL_IDLE_BURST_QUIET_MS", "3")
+        compat.ensure_vllm_idle_burst_coalescer_patch()
+
+        async def _scenario() -> None:
+            llm = _StubAsyncLLM()
+            chat = _StubServingChat(llm)
+
+            async def _handle(rid: str) -> None:
+                req = await chat.render_chat_request(SimpleNamespace(request_id=rid))
+                await llm._add_request(req, None, None, 0, None)
+
+            t0 = asyncio.create_task(_handle("r0"))
+            t1 = asyncio.create_task(_handle("r1"))
+            # Sleep longer than quiet window (3ms) while r1 is still rendering.
+            await asyncio.sleep(0.015)
+            assert llm.output_processor.active == ["r0"]
+            assert llm.engine_core.added == []
+
+            slow_render_gate.set()
+            await asyncio.gather(t0, t1)
+            assert llm.engine_core.added == ["r0", "r1"]
+
+        asyncio.run(_scenario())
+
+    def test_engine_core_process_input_queue_drains_idle_burst_only(
+        self, monkeypatch
+    ) -> None:
+        import queue as py_queue
+        import threading
+        import time
+
+        import vllm.v1.engine.core as core_mod
+
+        class _StubEngineCoreProc:
+            def __init__(self, initial_work: bool = False) -> None:
+                self.input_queue: py_queue.Queue[tuple[str, str]] = py_queue.Queue()
+                self.handled: list[tuple[str, str]] = []
+                self._work = initial_work
+
+            def has_work(self) -> bool:
+                return self._work
+
+            def is_running(self) -> bool:
+                return True
+
+            def _handle_client_request(self, kind: str, rid: str) -> None:
+                self.handled.append((kind, rid))
+                if kind == "ADD":
+                    self._work = True
+
+            def _process_input_queue(self) -> None:
+                kind, rid = self.input_queue.get(block=True)
+                self._handle_client_request(kind, rid)
+
+        monkeypatch.setattr(core_mod, "EngineCoreProc", _StubEngineCoreProc)
+        monkeypatch.setenv("VLLM_METAL_IDLE_BURST_COALESCE_MS", "100")
+        monkeypatch.setenv("VLLM_METAL_IDLE_BURST_QUIET_MS", "25")
+        compat.ensure_vllm_idle_burst_coalescer_patch()
+
+        idle_core = _StubEngineCoreProc(initial_work=False)
+        idle_core.input_queue.put(("ADD", "r0"))
+
+        def _delayed_push(q: py_queue.Queue[tuple[str, str]]) -> None:
+            time.sleep(0.005)
+            q.put(("ADD", "r1"))
+
+        th = threading.Thread(target=_delayed_push, args=(idle_core.input_queue,))
+        th.start()
+        idle_core._process_input_queue()
+        th.join()
+        assert idle_core.handled == [("ADD", "r0"), ("ADD", "r1")]
+
+        # Busy engine skips the extra quiet drain window immediately.
+        busy_core = _StubEngineCoreProc(initial_work=True)
+        busy_core.input_queue.put(("ADD", "r2"))
+        t0 = time.monotonic()
+        busy_core._process_input_queue()
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert busy_core.handled == [("ADD", "r2")]
+        assert elapsed_ms < 20.0

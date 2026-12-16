@@ -115,6 +115,7 @@ class _MacTPFuture(Future):
         single_value: bool,
         ack_only: bool,
         lock: threading.Lock,
+        prior_future: _MacTPFuture | None = None,
     ) -> None:
         super().__init__()
         self._futures_queue = futures_queue
@@ -123,6 +124,7 @@ class _MacTPFuture(Future):
         self._single_value = single_value
         self._ack_only = ack_only
         self._lock = lock
+        self._prior_future = prior_future
         self._futures_queue.appendleft(self)
 
     def poll(self) -> bool:
@@ -142,6 +144,8 @@ class _MacTPFuture(Future):
             while not self.done():
                 head = self._futures_queue.pop()
                 head._collect()
+        if self._prior_future is not None:
+            self._prior_future.result()
         return super().result()
 
     def _responses_ready(self) -> bool:
@@ -223,6 +227,7 @@ class MacRDMAExecutor(Executor):
 
         self._world_size = tp_size
         self._futures_queue: deque[_MacTPFuture] = deque()
+        self._pending_exec_future: _MacTPFuture | None = None
         self._queue_lock = threading.Lock()
         self._worker_sockets: dict[int, socket.socket] = {}
         self._listen_sock: socket.socket | None = None
@@ -310,6 +315,12 @@ class MacRDMAExecutor(Executor):
             self.shutdown()
             raise
 
+    def _drain_pending_exec(self) -> None:
+        pending = getattr(self, "_pending_exec_future", None)
+        if pending is not None:
+            self._pending_exec_future = None
+            pending.result()
+
     def collective_rpc(  # type: ignore[override]
         self,
         method: str | Callable,
@@ -319,6 +330,8 @@ class MacRDMAExecutor(Executor):
         non_block: bool = False,
         single_value: bool = False,
     ) -> Any:
+        if method != "sample_tokens":
+            self._drain_pending_exec()
         if kwargs is None:
             kwargs = {}
         assert self.driver_worker is not None
@@ -356,27 +369,46 @@ class MacRDMAExecutor(Executor):
     def execute_model(  # type: ignore[override]
         self, scheduler_output: SchedulerOutput, non_block: bool = False
     ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
+        self._drain_pending_exec()
         output = self.collective_rpc(
             "execute_model",
             args=(scheduler_output,),
-            non_block=non_block,
+            non_block=True,
             single_value=True,
         )
-        if non_block and output.done():
+        if isinstance(output._local_result, BaseException):
             output.result()
-        return output
+        if output._local_result is not None:
+            if non_block:
+                if output.done():
+                    output.result()
+                return output
+            return output.result()
+        self._pending_exec_future = output
+        if non_block:
+            done_fut: Future[ModelRunnerOutput | None] = Future()
+            done_fut.set_result(None)
+            return done_fut
+        return None
 
     def sample_tokens(  # type: ignore[override]
         self, grammar_output: GrammarOutput | None, non_block: bool = False
     ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
-        return self.collective_rpc(
+        pending = getattr(self, "_pending_exec_future", None)
+        self._pending_exec_future = None
+        sample_fut = self.collective_rpc(
             "sample_tokens",
             args=(grammar_output,),
-            non_block=non_block,
+            non_block=True,
             single_value=True,
         )
+        sample_fut._prior_future = pending
+        if non_block:
+            return sample_fut
+        return sample_fut.result()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        self._drain_pending_exec()
         assert self.driver_worker is not None
         return self.driver_worker.take_draft_token_ids()
 
@@ -384,6 +416,10 @@ class MacRDMAExecutor(Executor):
         return
 
     def shutdown(self) -> None:
+        try:
+            self._drain_pending_exec()
+        except Exception:
+            logger.exception("Pending execute_model future failed during shutdown")
         for sock in getattr(self, "_ordered_socks", []):
             try:
                 payload = pickle.dumps(

@@ -216,3 +216,101 @@ def test_dumps_rpc_pickle_fast_path_and_cloudpickle_fallback() -> None:
     ack, fn, args, kw = pickle.loads(payload_fn)
     assert ack is False and args == () and kw == {}
     assert fn(5) == 12
+
+
+def _make_pipelined_stub_executor(
+    cli: socket.socket, exec_return: Any = None, sample_return: Any = "sampled"
+) -> Any:
+    from types import SimpleNamespace
+
+    from vllm_metal.distributed.executor import MacRDMAExecutor
+
+    ex = MacRDMAExecutor.__new__(MacRDMAExecutor)
+    ex._futures_queue = deque()
+    ex._pending_exec_future = None
+    ex._queue_lock = threading.Lock()
+    ex._ordered_socks = [cli]
+    ex.calls = []  # type: ignore[attr-defined]
+
+    def _exec(sched_out: Any) -> Any:
+        ex.calls.append(("execute_model", sched_out))  # type: ignore[attr-defined]
+        return exec_return
+
+    def _sample(gram_out: Any) -> Any:
+        ex.calls.append(("sample_tokens", gram_out))  # type: ignore[attr-defined]
+        return sample_return
+
+    ex.driver_worker = SimpleNamespace(
+        execute_model=_exec,
+        sample_tokens=_sample,
+        take_draft_token_ids=lambda: ["draft-1"],
+        shutdown=lambda: None,
+    )
+    return ex
+
+
+def test_mac_rdma_executor_pipelines_execute_model_and_sample_tokens() -> None:
+    import pickle
+
+    srv, cli = socket.socketpair()
+    try:
+        ex = _make_pipelined_stub_executor(cli, exec_return=None, sample_return="tok-out")
+
+        # execute_model returns a resolved Future(None) before peer sends any ACK.
+        exec_fut = ex.execute_model("sched-1", non_block=True)
+        assert exec_fut.done()
+        assert exec_fut.result() is None
+
+        # Wire has execute_model frame; send sample_tokens before peer ACKs execute_model.
+        f1 = pickle.loads(_recv_frame(srv))
+        assert f1[1] == "execute_model"
+
+        sample_fut = ex.sample_tokens("gram-1", non_block=True)
+        f2 = pickle.loads(_recv_frame(srv))
+        assert f2[1] == "sample_tokens"
+        assert not sample_fut.done()
+
+        # Now peer sends both replies in wire order.
+        _send_frame(srv, b"\x01")
+        _send_frame(srv, b"\x01")
+        assert sample_fut.result() == "tok-out"
+        assert ex._pending_exec_future is None
+        assert len(ex._futures_queue) == 0
+    finally:
+        srv.close()
+        cli.close()
+
+
+def test_mac_rdma_executor_propagates_deferred_exec_error_in_sample_tokens() -> None:
+    srv, cli = socket.socketpair()
+    try:
+        ex = _make_pipelined_stub_executor(cli, exec_return=None, sample_return="tok-out")
+        assert ex.execute_model("sched-1", non_block=False) is None
+        _ = _recv_frame(srv)
+
+        sample_fut = ex.sample_tokens(None, non_block=True)
+        _ = _recv_frame(srv)
+
+        # Peer fails on execute_model (frame 1), then succeeds on sample_tokens (frame 2).
+        _send_frame(srv, b"\x00" + cloudpickle.dumps(RuntimeError("remote exec boom")))
+        _send_frame(srv, b"\x01")
+        with pytest.raises(RuntimeError, match="remote exec boom"):
+            sample_fut.result()
+        assert len(ex._futures_queue) == 0
+    finally:
+        srv.close()
+        cli.close()
+
+
+def test_mac_rdma_executor_non_none_execute_model_does_not_defer() -> None:
+    srv, cli = socket.socketpair()
+    try:
+        ex = _make_pipelined_stub_executor(cli, exec_return="pool-out")
+        _send_frame(srv, b"\x01")
+        assert ex.execute_model("sched-pool", non_block=False) == "pool-out"
+        _ = _recv_frame(srv)
+        assert ex._pending_exec_future is None
+        assert len(ex._futures_queue) == 0
+    finally:
+        srv.close()
+        cli.close()

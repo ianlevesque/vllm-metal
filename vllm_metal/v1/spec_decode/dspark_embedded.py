@@ -524,6 +524,7 @@ class DSparkEmbeddedProposer:
         self.dead_rows_tau = float(
             os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", str(_DEFAULT_DEAD_ROWS_TAU))
         )
+        self.max_draft_b2 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B2", "0"))
         self.max_draft_b4 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0"))
         sharding_group = getattr(mtp, "sharding_group", None)
         is_distributed = sharding_group is not None and sharding_group.size() > 1
@@ -851,6 +852,8 @@ class DSparkEmbeddedProposer:
 
         if self.max_draft_b4 > 0 and len(req_ids) >= 4:
             limits = [min(lim, self.max_draft_b4) for lim in limits]
+        elif self.max_draft_b2 > 0 and len(req_ids) >= 2:
+            limits = [min(lim, self.max_draft_b2) for lim in limits]
 
         n_draft = max(limits)
 
@@ -1113,6 +1116,8 @@ class DSparkEmbeddedProposer:
                 float(attn.rope.mscale),
             )
         self._valid_ends.update(updates)
+        if self.mtp_views:
+            mx.async_eval(*self.mtp_views)
 
     @staticmethod
     def _contiguous_pairs(slices: list[slice]) -> list[tuple[int, int]]:
@@ -1377,6 +1382,8 @@ class DSparkEmbeddedProposer:
                 h_mlp = layer.mlp(h_mlp_in, input_ids=None)
                 pending_prev = (h_mlp, ffn_post, ffn_comb)
                 pre_mix = ffn_pre
+                if m == 0:
+                    mx.async_eval(streams, pre_mix, h_mlp, ffn_post, ffn_comb)
             else:
                 streams = _expand(h, streams, attn_post, attn_comb)
 
@@ -1392,6 +1399,8 @@ class DSparkEmbeddedProposer:
                 )
                 streams = _expand(h, streams, ffn_post, ffn_comb)
                 pre_mix = ffn_pre
+                if m == 0:
+                    mx.async_eval(streams, pre_mix)
 
         if pending_prev is not None:
             px, pp, pc = pending_prev
