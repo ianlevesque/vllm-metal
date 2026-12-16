@@ -694,12 +694,15 @@ class TestDSV41FusedKernels:
         scores = mx.random.uniform(0.1, 1.0, shape=(t_tok, top_k)).astype(mx.float32)
 
         c_exp, c_pairs, p_to_out = ops.dsv41_moe_group_routes(inds, num_exp)
+        assert c_pairs.shape == (t_tok * top_k * 8,)
         inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
             x, gp["weight"], gp["scales"], up["weight"], up["scales"], c_exp, c_pairs, top_k, 10.0
         )
+        assert inter.shape == (t_tok * top_k, n_mid)
         exp_out = ops.dsv41_mxfp4_moe_down(
             inter, dp["weight"], dp["scales"], c_exp, c_pairs
         )
+        assert exp_out.shape == (t_tok * top_k, d_out)
         shared_out = mx.random.normal((t_tok, d_out)).astype(mx.bfloat16)
         got = ops.dsv41_moe_combine(exp_out, scores, p_to_out, shared_out=shared_out)
 
@@ -1152,3 +1155,68 @@ class TestDSV41FusedKernels:
         mx.eval(wc_lazy, q_lazy, wc_ref, q_ref)
         assert np.array_equal(np.asarray(wc_lazy), np.asarray(wc_ref))
         assert np.array_equal(np.asarray(q_lazy.astype(mx.float32)), np.asarray(q_ref.astype(mx.float32)))
+
+    def test_top2_argmax_ties_tail_and_dtypes(self) -> None:
+        ops = get_ops()
+        for dt in (mx.bfloat16, mx.float16, mx.float32):
+            arr = mx.array(
+                [
+                    [1.0, 5.0, 2.0, 5.0, -3.0, 99.0],  # tie at idx 1 & 3 within valid_cols=5; 99 masked out
+                    [-4.0, -2.0, -1.0, -3.0, -5.0, 99.0],
+                    [0.5, 4.0, 2.0, 3.5, 1.0, 99.0],
+                ],
+                dtype=dt,
+            )
+            res = ops.dsv41_top2_argmax(arr, vocab_offset=100, valid_cols=5)
+            mx.eval(res)
+            assert res.shape == (3, 3) and res.dtype == mx.int32
+            v1 = np.asarray(res[:, 0].view(mx.float32))
+            idx = np.asarray(res[:, 1])
+            v2 = np.asarray(res[:, 2].view(mx.float32))
+            assert idx.tolist() == [101, 102, 101]
+            np.testing.assert_allclose(v1, [5.0, -1.0, 4.0], atol=1e-3)
+            np.testing.assert_allclose(v2, [5.0, -2.0, 3.5], atol=1e-3)
+
+        empty = ops.dsv41_top2_argmax(mx.zeros((0, 8), dtype=mx.float32))
+        mx.eval(empty)
+        assert empty.shape == (0, 3)
+
+    def test_mxfp4_moe_large_bf16_activation_and_max_m8_chunk(self) -> None:
+        from mlx_lm.models.deepseek_v41.layers import QuantizedSwitchLinear
+
+        mx.random.seed(29)
+        ops = get_ops()
+        t_tok, k_in, n_mid, d_out, num_exp, top_k = 10, 64, 64, 64, 4, 2
+        x = (mx.random.normal((t_tok, k_in)) * 0.25).astype(mx.bfloat16)
+        # Inject > 65504 BF16 activation alongside exact-zero weights to verify no FP16 INF*0=NaN.
+        x_np = np.asarray(x).copy()
+        x_np[0, 0] = np.float32(80000.0)
+        x = mx.array(x_np).astype(mx.bfloat16)
+
+        def _make_mxfp4(e: int, out_d: int, in_d: int) -> QuantizedSwitchLinear:
+            mod = QuantizedSwitchLinear(
+                in_d, out_d, e, bias=False, group_size=32, bits=4, mode="mxfp4"
+            )
+            mod["weight"] = mx.zeros((e, out_d, in_d // 8), dtype=mx.uint32)
+            mod["scales"] = mx.full((e, out_d, in_d // 32), 127, dtype=mx.uint8)
+            return mod
+
+        gp = _make_mxfp4(num_exp, n_mid, k_in)
+        up = _make_mxfp4(num_exp, n_mid, k_in)
+        dp = _make_mxfp4(num_exp, d_out, n_mid)
+        # Send 7 pairs to expert 0 (exercises MAX_M=8 chunk size) and 7 to expert 1, plus 6 to expert 2.
+        inds = mx.array([[0, 1]] * 7 + [[2, 3]] * 3, dtype=mx.uint32)
+        scores = mx.ones((t_tok, top_k), dtype=mx.float32)
+
+        c_exp, c_pairs, p_to_out = ops.dsv41_moe_group_routes(inds, num_exp)
+        inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+            x, gp["weight"], gp["scales"], up["weight"], up["scales"], c_exp, c_pairs, top_k, 0.0
+        )
+        exp_out = ops.dsv41_mxfp4_moe_down(
+            inter, dp["weight"], dp["scales"], c_exp, c_pairs
+        )
+        got = ops.dsv41_moe_combine(exp_out, scores, p_to_out)
+        mx.eval(got)
+        got_np = np.asarray(got)
+        assert np.all(np.isfinite(got_np))
+        np.testing.assert_allclose(got_np, 0.0, atol=1e-6)

@@ -1466,3 +1466,73 @@ class TestD3WeightLayoutTransform:
         weights = {"model.embed_tokens.weight": "W-embed", "lm_head.weight": "W-head"}
 
         assert compat._d3_weight_layout(None, weights) == weights
+
+
+class TestIdleBurstCoalescer:
+    def test_coalesces_idle_burst_and_bypasses_when_busy(
+        self, monkeypatch
+    ) -> None:
+        import asyncio
+        from types import SimpleNamespace
+
+        import vllm.v1.engine.async_llm as async_llm_mod
+
+        class _StubOutputProcessor:
+            def __init__(self) -> None:
+                self.active: list[str] = []
+
+            def has_unfinished_requests(self) -> bool:
+                return bool(self.active)
+
+            def has_request(self, rid: str) -> bool:
+                return rid in self.active
+
+            def add_request(self, req, _prompt, _parent, _idx, _queue) -> None:
+                self.active.append(req.request_id)
+
+        class _StubEngineCore:
+            def __init__(self) -> None:
+                self.added: list[str] = []
+
+            async def add_request_async(self, req) -> None:
+                self.added.append(req.request_id)
+
+        class _StubAsyncLLM:
+            def __init__(self) -> None:
+                self.output_processor = _StubOutputProcessor()
+                self.engine_core = _StubEngineCore()
+                self.log_requests = False
+
+            def check_admission(self, request_id: str | None = None) -> None:
+                return None
+
+            async def _add_request(self, request, prompt, parent_req, index, queue):
+                self.output_processor.add_request(request, prompt, parent_req, index, queue)
+                await self.engine_core.add_request_async(request)
+
+        monkeypatch.setattr(async_llm_mod, "AsyncLLM", _StubAsyncLLM)
+        monkeypatch.setenv("VLLM_METAL_IDLE_BURST_COALESCE_MS", "25")
+        monkeypatch.setenv("VLLM_METAL_IDLE_BURST_QUIET_MS", "2")
+        compat.ensure_vllm_idle_burst_coalescer_patch()
+
+        async def _scenario() -> None:
+            llm = _StubAsyncLLM()
+            reqs = [SimpleNamespace(request_id=f"r{i}") for i in range(4)]
+            # Schedule 4 concurrent arrivals while engine is idle: must coalesce into one flush.
+            tasks = [
+                asyncio.create_task(llm._add_request(r, None, None, 0, None))
+                for r in reqs
+            ]
+            # Wait briefly so coroutines register with output_processor inside coalescing window.
+            await asyncio.sleep(0.0002)
+            assert llm.output_processor.active == ["r0", "r1", "r2", "r3"]
+            assert llm.engine_core.added == []
+            await asyncio.gather(*tasks)
+            assert llm.engine_core.added == ["r0", "r1", "r2", "r3"]
+
+            # Once window is closed and engine has unfinished requests, arrival bypasses wait.
+            r4 = SimpleNamespace(request_id="r4")
+            await llm._add_request(r4, None, None, 0, None)
+            assert llm.engine_core.added[-1] == "r4"
+
+        asyncio.run(_scenario())

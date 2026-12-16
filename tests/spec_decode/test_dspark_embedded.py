@@ -665,3 +665,157 @@ class TestDSparkEmbeddedProposer:
         # Still rejected for non-dsv41 models without CUDA graphs.
         with pytest.raises(ValueError, match="Adaptive verification requires full CUDA graphs"):
             VllmConfig._validate_adaptive_verification(_fake_cfg("qwen3"))  # type: ignore[arg-type]
+
+    def test_markov_readout_top2_margin_and_c1_scale(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vllm_metal.v1.spec_decode.dspark_embedded import (
+            _resolve_sharded_top2_margin,
+            _step_cost_factor,
+        )
+
+        args = _make_tiny_args(with_mtp=True)
+        model = Model(args)
+        _init_weights(model, seed=71)
+        plan = DSV41Plan.from_config(args)
+        ctrl = SpeculativeDecodeController()
+        spec = SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=3,
+            enable_adaptive_verification=True,
+            draft_sample_method="greedy",
+            rejection_sample_method="standard",
+        )
+        stub_runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                speculative_config=spec,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            ),
+            model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+            kv_cache_dtype=mx.bfloat16,
+            _forward_model=model,
+            _spec_decode_controller=ctrl,
+        )
+        monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C1_SCALE", "1.4")
+        proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+        assert proposer.c1_scale == pytest.approx(1.4)
+        assert _step_cost_factor(4, num_reqs=1, row_cost=0.025, k_draft=3, c1_scale=1.4) == pytest.approx(
+            1.0 + 0.025 * 1.4 * 4.0
+        )
+
+        hidden = mx.random.normal((2, 3, args.hidden_size)).astype(mx.bfloat16)
+        anchors = mx.array([5, 11], dtype=mx.int32)
+        toks, conf, margins = proposer._markov_readout(hidden, hidden, anchors, n_draft=3)
+        mx.eval(toks, conf, margins)
+        assert toks.shape == (2, 3) and conf.shape == (2, 3) and margins is not None
+        assert margins.shape == (2, 3)
+
+        # Verify sharded top2 resolution on cross-shard ties, intra-shard ties, and distinct shards.
+        def _bits(x: float) -> int:
+            return int(np.array([x], dtype=np.float32).view(np.int32)[0])
+
+        gathered = mx.array(
+            [
+                [[_bits(5.0), 4, _bits(3.0)], [_bits(5.0), 3, _bits(4.5)], [_bits(2.0), 1, _bits(1.0)]],
+                [[_bits(4.0), 20, _bits(1.0)], [_bits(5.0), 19, _bits(2.0)], [_bits(6.0), 25, _bits(4.2)]],
+            ],
+            dtype=mx.int32,
+        )
+        winners, sharded_margins = _resolve_sharded_top2_margin(gathered, vocab_size=64)
+        mx.eval(winners, sharded_margins)
+        assert winners.tolist() == [4, 3, 25]
+        np.testing.assert_allclose(np.asarray(sharded_margins), [1.0, 0.0, 1.8], atol=1e-5)
+
+    def test_vocab_parallel_greedy_fast_path_and_sampling(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vllm_metal.v1.model_adapter import ModelAdapter
+        from vllm_metal.v1.model_runner import MetalModelRunner, _PagedForwardState
+
+        runner = MetalModelRunner.__new__(MetalModelRunner)
+        runner.tp = SimpleNamespace(size=2, rank=1)  # type: ignore[assignment]
+        runner._selective_logits_supported = True
+        runner._vocab_size = 64
+        runner._model_adapter = ModelAdapter()
+        runner._paged_request_seq_lens = {"r0": 10, "r1": 10}
+        runner._request_states = {
+            "p0": SimpleNamespace(prompt_len=4, token_ids=[1, 2, 3, 4], generated_tokens=0, mrope_position_delta=None),
+        }
+        runner._paged_attention_runtime = None
+        runner._drafter = None
+        runner._prompt_logprobs_tracker = SimpleNamespace(wants=lambda _rid: False)
+        runner._native_sampling_enabled = False
+        runner._draft_token_ids = None
+        runner._structured_output_applier = None  # type: ignore[assignment]
+
+        class _Head:
+            def project_greedy_tokens(self, h: mx.array) -> mx.array:
+                return mx.arange(h.shape[1], dtype=mx.int32)[None, :] + 7
+
+        runner._forward_model = SimpleNamespace(
+            lm_head=_Head(),
+            args=SimpleNamespace(tie_word_embeddings=False),
+        )
+
+        sched_ok = SimpleNamespace(has_structured_output_requests=False)
+        req_r0 = _req_state(temperature=0.0)
+        req_r1 = _req_state(temperature=0.0)
+        req_t = _req_state(temperature=0.7)
+        pref_g = SimpleNamespace(req_id="p0", prompt_len=4, token_ids=[1, 2, 3, 4], start_pos=0, sampling_params=SamplingParams(temperature=0.0))
+
+        assert runner._can_use_vocab_parallel_greedy(
+            sched_ok, [("r0", req_r0)], [pref_g], needs_prompt_logprob_rows=False  # type: ignore[arg-type]
+        )
+        assert not runner._can_use_vocab_parallel_greedy(
+            sched_ok, [("r0", req_t)], [], needs_prompt_logprob_rows=False  # type: ignore[arg-type]
+        )
+
+        # Verify selective greedy projection on subset indices.
+        hidden = mx.zeros((1, 5, 8), dtype=mx.float32)
+        sel = runner._model_adapter.project_greedy_tokens(
+            runner._forward_model, hidden, logits_indices=mx.array([1, 4], dtype=mx.int32)
+        )
+        mx.eval(sel)
+        assert sel.shape == (1, 2) and sel.dtype == mx.int32
+
+        # Verify _sample_paged_batch consumes greedy_token_ids without broadcasting.
+        broadcast_calls = 0
+
+        def _no_broadcast(*_a, **_k) -> None:
+            nonlocal broadcast_calls
+            broadcast_calls += 1
+
+        monkeypatch.setattr(runner, "_broadcast_sampled_tokens", _no_broadcast)
+        outputs: dict[int, list[int]] = {}
+        batch = SimpleNamespace(
+            paged_prefill_entries=[SimpleNamespace(result_mode="final", output_idx=2)],
+            paged_decode_reqs=[("r0", req_r0), ("r1", req_r1)],
+            set_output=lambda idx, toks, _lp=None: outputs.__setitem__(idx, toks),
+            add_output=lambda req_id, toks, _lp=None: outputs.__setitem__(hash(req_id), toks),
+        )
+        segs = (
+            PagedDecodeSegment("r0", (1, 10, 11), start_row=0, num_query_tokens=3, draft_token_ids=(10, 11), cache_start_pos=9, block_ids=((0,),)),
+            PagedDecodeSegment("r1", (2,), start_row=3, num_query_tokens=1, draft_token_ids=(), cache_start_pos=9, block_ids=((1,),)),
+        )
+        # r0 accepts 10, rejects 11 with 99; r1 gets 42; prefill p0 gets 55.
+        runner._execute_model_state = _PagedForwardState(
+            batch=batch,  # type: ignore[arg-type]
+            prefill_reqs=[pref_g],  # type: ignore[list-item]
+            decode_reqs=[("r0", req_r0), ("r1", req_r1)],  # type: ignore[list-item]
+            scheduler_output=SimpleNamespace(has_structured_output_requests=False, num_spec_tokens_to_schedule=0, finished_req_ids=set()),  # type: ignore[arg-type]
+            logits=None,
+            target_hidden_states=None,
+            cu_seqlens=[0, 3, 4, 8],
+            logits_cu_seqlens=[0, 3, 4, 5],
+            decode_segments=segs,
+            num_decode_tokens=4,
+            mm_prefill_deltas={},
+            greedy_token_ids=mx.array([[10, 99, 12, 42, 55]], dtype=mx.int32),
+        )
+        runner._sample_paged_batch(None)
+        assert broadcast_calls == 0
+        assert req_r0.token_ids == [1, 10, 99]
+        assert req_r1.token_ids == [1, 42]
+        assert outputs[2] == [55]
+        assert outputs[hash("r0")] == [10, 99]
+        assert outputs[hash("r1")] == [42]

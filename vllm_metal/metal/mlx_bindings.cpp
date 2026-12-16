@@ -649,4 +649,9 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("query_pos"), nb::arg("ratio"), nb::arg("max_entries"),
         "Simdgroup MMA tiled indexer scoring over padded FP4 queries and paged keys.");
 
+  m.def("dsv41_top2_argmax", &dsv41_top2_argmax_fn,
+        nb::arg("logits"), nb::arg("vocab_offset") = 0,
+        nb::arg("valid_cols") = -1,
+        "Rowwise [top1_f32_bits, vocab_offset + top1_idx, top2_f32_bits] int32 reduction.");
+
 }

@@ -161,7 +161,9 @@ if TYPE_CHECKING:
     VLLM_METAL_TP_RPC_HOST: str = "192.168.0.1"
     VLLM_METAL_DSPARK_TAU: float = 0.12
     VLLM_METAL_PIN_WEIGHTS: bool = True
-    VLLM_METAL_DSV41_CUSTOM_MOE: bool = False
+    VLLM_METAL_DSV41_CUSTOM_MOE: bool = True
+    VLLM_METAL_IDLE_BURST_COALESCE_MS: float = 12.0
+    VLLM_METAL_IDLE_BURST_QUIET_MS: float = 0.5
     VLLM_METAL_TP_RPC_BIND: str = "0.0.0.0"
     VLLM_METAL_TP_RPC_PORT: int = 9922
     VLLM_METAL_TP_GLOO_PORT: int = 9923
@@ -333,8 +335,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_DSPARK_TAU": _float("VLLM_METAL_DSPARK_TAU", 0.12),
     # Pin loaded model weights into a Metal GPU residency set (macOS Tahoe).
     "VLLM_METAL_PIN_WEIGHTS": _bool("VLLM_METAL_PIN_WEIGHTS", True),
-    # Opt-in custom MXFP4 MoE Metal kernels (SwitchGLU + gather_qmv is faster on M5 Ultra).
-    "VLLM_METAL_DSV41_CUSTOM_MOE": _bool("VLLM_METAL_DSV41_CUSTOM_MOE", False),
+    # Custom zero-barrier MAX_M=8 MXFP4 MoE Metal kernels for T <= 24 (falls back to MLX NAX above).
+    "VLLM_METAL_DSV41_CUSTOM_MOE": _bool("VLLM_METAL_DSV41_CUSTOM_MOE", True),
+    # Max idle-engine burst coalescing window in milliseconds (0 disables).
+    "VLLM_METAL_IDLE_BURST_COALESCE_MS": _float(
+        "VLLM_METAL_IDLE_BURST_COALESCE_MS", 12.0
+    ),
+    # Quiet gap inside an open burst window before flushing pending requests.
+    "VLLM_METAL_IDLE_BURST_QUIET_MS": _float(
+        "VLLM_METAL_IDLE_BURST_QUIET_MS", 0.5
+    ),
 }
 
 

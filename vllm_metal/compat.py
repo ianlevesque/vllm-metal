@@ -7,12 +7,16 @@ the later general-plugin hook. Unexpected runtime errors remain visible.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
@@ -126,6 +130,7 @@ def apply_compat_patches() -> None:
     _APPLIED = True
     _patch_torch_mps_empty_host_cache()
     _apply_bytelevel_patch_during_registration()
+    _apply_idle_burst_coalescer_during_registration()
     _patch_mlx_lm_qwen35_fp8_sanitize()
     _patch_mlx_lm_qwen3_flat_weight_prefix()
     _patch_mlx_lm_d3_weight_layout()
@@ -161,6 +166,14 @@ def _apply_bytelevel_patch_during_registration() -> None:
         ensure_vllm_bytelevel_tokenizer_patch()
     except ImportError as exc:
         logger.debug("Deferring vLLM ByteLevel tokenizer patch: %s", exc)
+
+
+def _apply_idle_burst_coalescer_during_registration() -> None:
+    """Best-effort install while vLLM may still be partially imported."""
+    try:
+        ensure_vllm_idle_burst_coalescer_patch()
+    except ImportError as exc:
+        logger.debug("Deferring vLLM idle burst coalescer patch: %s", exc)
 
 
 def _exaone4_layer_types_from_pattern(
@@ -550,6 +563,131 @@ def ensure_vllm_adaptive_verification_patch() -> None:
 
     setattr(_patched_validate_adaptive_verification, guard_attr, True)
     VllmConfig._validate_adaptive_verification = _patched_validate_adaptive_verification  # type: ignore[method-assign]
+
+
+@dataclass
+class _IdleBurstCoalescerState:
+    window_open: bool = False
+    burst_deadline: float = 0.0
+    quiet_deadline: float = 0.0
+    pending: list[tuple[Any, asyncio.Future[None]]] = field(default_factory=list)
+    wake_event: asyncio.Event | None = None
+    flush_task: asyncio.Task[None] | None = None
+
+
+def ensure_vllm_idle_burst_coalescer_patch() -> None:
+    """Coalesce idle-engine concurrent request bursts in ``AsyncLLM._add_request``.
+
+    Mirrors Spark switchless's ``IdleBurstCoalescer``: when an idle engine
+    receives a burst of concurrent HTTP requests over separate asyncio tasks,
+    wait for a short quiet window (bounded by ``VLLM_METAL_IDLE_BURST_COALESCE_MS``)
+    before flushing the batch back-to-back into ``EngineCore.add_request_async``
+    so the first scheduler step sees one packed batch instead of fragmenting.
+    Requests arriving while work is already in flight bypass immediately.
+    """
+    import vllm.v1.engine.async_llm as async_llm_mod
+
+    from vllm_metal import envs
+
+    sentinel = "_vllm_metal_idle_burst_coalescer_patch"
+    async_llm_cls = async_llm_mod.AsyncLLM
+    current = async_llm_cls._add_request
+    if getattr(current, sentinel, False):
+        return
+
+    states: weakref.WeakKeyDictionary[Any, _IdleBurstCoalescerState] = (
+        weakref.WeakKeyDictionary()
+    )
+
+    async def _flush_burst(llm: Any, state: _IdleBurstCoalescerState) -> None:
+        try:
+            while state.window_open:
+                now = time.monotonic()
+                target = min(state.burst_deadline, state.quiet_deadline)
+                remaining = target - now
+                if remaining <= 0.0:
+                    break
+                assert state.wake_event is not None
+                state.wake_event.clear()
+                try:
+                    await asyncio.wait_for(state.wake_event.wait(), timeout=remaining)
+                except TimeoutError:
+                    break
+            state.window_open = False
+            batch = state.pending[:]
+            state.pending.clear()
+            for req, fut in batch:
+                if fut.cancelled():
+                    if hasattr(llm.output_processor, "abort_requests"):
+                        llm.output_processor.abort_requests([req.request_id])
+                    continue
+                try:
+                    await llm.engine_core.add_request_async(req)
+                    if getattr(llm, "log_requests", False):
+                        async_llm_mod.logger.info("Added request %s.", req.request_id)
+                except BaseException as exc:
+                    if not fut.done():
+                        fut.set_exception(exc)
+                else:
+                    if not fut.done():
+                        fut.set_result(None)
+        except BaseException as exc:
+            state.window_open = False
+            batch = state.pending[:]
+            state.pending.clear()
+            for _, fut in batch:
+                if not fut.done():
+                    fut.set_exception(exc)
+
+    @wraps(current)
+    async def _patched_add_request(
+        self: Any,
+        request: Any,
+        prompt: str | None,
+        parent_req: Any,
+        index: int,
+        queue: Any,
+    ) -> None:
+        window_ms = float(envs.VLLM_METAL_IDLE_BURST_COALESCE_MS)
+        quiet_ms = float(envs.VLLM_METAL_IDLE_BURST_QUIET_MS)
+        # Sample engine idle state BEFORE output_processor.add_request() marks it active.
+        was_idle = not self.output_processor.has_unfinished_requests()
+        state = states.get(self)
+        if state is None:
+            state = _IdleBurstCoalescerState()
+            states[self] = state
+
+        if window_ms <= 0.0 or (not state.window_open and not was_idle):
+            await current(self, request, prompt, parent_req, index, queue)
+            return
+
+        if parent_req is None and not self.output_processor.has_request(
+            request.request_id
+        ):
+            self.check_admission(request_id=request.request_id)
+
+        self.output_processor.add_request(request, prompt, parent_req, index, queue)
+
+        now = time.monotonic()
+        window_s = window_ms / 1000.0
+        quiet_s = max(0.0, min(window_s, quiet_ms / 1000.0))
+        if not state.window_open:
+            state.window_open = True
+            state.burst_deadline = now + window_s
+        state.quiet_deadline = min(state.burst_deadline, now + quiet_s)
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        state.pending.append((request, fut))
+        if state.wake_event is None:
+            state.wake_event = asyncio.Event()
+        state.wake_event.set()
+        if state.flush_task is None or state.flush_task.done():
+            state.flush_task = loop.create_task(_flush_burst(self, state))
+        await fut
+
+    setattr(_patched_add_request, sentinel, True)
+    async_llm_cls._add_request = _patched_add_request  # type: ignore[method-assign]
 
 
 def ensure_vllm_bytelevel_tokenizer_patch() -> None:

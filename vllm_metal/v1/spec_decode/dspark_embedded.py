@@ -106,15 +106,15 @@ _WARM_MARGIN_CONFIDENCE_INTERCEPTS: tuple[float, ...] = (
     -2.25,
     -2.23,
 )
-_DEFAULT_ADAPTIVE_ROW_COST = 0.035
-_SINGLE_REQ_CALIBRATED_ROW_COST_SCALE = 2.5
+_DEFAULT_ADAPTIVE_ROW_COST = 0.025
+_SINGLE_REQ_CALIBRATED_ROW_COST_SCALE = 1.6
 _SMALL_BATCH_L2_ROW_COST_BONUS = 0.76
 _SMALL_BATCH_COALESCE_REQS = 8
 _HIGH_ROW_COST_KNEE = 16
 _CALIBRATED_HIGH_ROW_COST_SCALE = 0.65
 _WIDE_ROW_COST_KNEE = 32
 _CALIBRATED_WIDE_ROW_COST_SCALE = 0.50
-_CALIBRATED_TILE_COST_SHARE = 0.30
+_CALIBRATED_TILE_COST_SHARE = 0.0
 _EXPLORE_AFTER_IDLE_STEPS = 32
 _COPY_MIN_MATCH = 4
 
@@ -122,7 +122,7 @@ _COPY_MIN_MATCH = 4
 class _OnlineAcceptanceEstimator:
     """Margin-augmented damped IRLS estimator for conditional draft acceptance."""
 
-    REFIT_INTERVAL = 100
+    REFIT_INTERVAL = 25
     DAMPING_OBSERVATIONS = 50.0
     L2 = 1e-3
     INFO_RETENTION = 0.75
@@ -311,11 +311,18 @@ class _CopyDrafter:
             self._stats.pop(req_id, None)
 
 
-def _step_cost_factor(total_rows: int, *, num_reqs: int, row_cost: float, k_draft: int) -> float:
+def _step_cost_factor(
+    total_rows: int,
+    *,
+    num_reqs: int,
+    row_cost: float,
+    k_draft: int,
+    c1_scale: float = _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE,
+) -> float:
     """Piecewise verification step cost model ported from ``spark_ds41``."""
     r = float(total_rows)
     if num_reqs <= 1:
-        c1_rc = row_cost * _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE
+        c1_rc = row_cost * c1_scale
         base_block = float(1 + k_draft)
         r1 = min(r, base_block)
         r2 = max(min(r, float(_HIGH_ROW_COST_KNEE)) - base_block, 0.0)
@@ -345,12 +352,39 @@ def _step_cost_factor(total_rows: int, *, num_reqs: int, row_cost: float, k_draf
             + _CALIBRATED_WIDE_ROW_COST_SCALE * x3
         )
 
+    if _CALIBRATED_TILE_COST_SHARE == 0.0:
+        return 1.0 + eff_rc * _piecewise(r)
+
     draft_rows = max(total_rows - num_reqs, 0)
     padded_rows = num_reqs + ((draft_rows + num_reqs - 1) // num_reqs) * num_reqs
     eff_rows = (1.0 - _CALIBRATED_TILE_COST_SHARE) * _piecewise(r) + (
         _CALIBRATED_TILE_COST_SHARE * _piecewise(float(padded_rows))
     )
     return 1.0 + eff_rc * eff_rows
+
+
+def _resolve_sharded_top2_margin(
+    gathered: mx.array,
+    *,
+    vocab_size: int,
+    margin_cap: float = _MARGIN_CAP,
+) -> tuple[mx.array, mx.array]:
+    """Resolve global winner ID and clipped top1-top2 margin from per-rank top2 records."""
+    v1_all = gathered[:, :, 0].view(mx.float32)
+    gids_all = gathered[:, :, 1]
+    v2_all = gathered[:, :, 2].view(mx.float32)
+
+    top1_val = mx.max(v1_all, axis=0)
+    is_top1 = v1_all == top1_val[None, :]
+    sentinel = vocab_size + 1
+    winner = mx.min(mx.where(is_top1, gids_all, sentinel), axis=0).astype(mx.int32)
+    winner = mx.where(winner <= vocab_size, winner, gids_all[0])
+
+    is_win_slot = gids_all == winner[None, :]
+    other_v1 = mx.where(is_win_slot, -float("inf"), v1_all)
+    top2_val = mx.max(mx.concatenate([other_v1, v2_all], axis=0), axis=0)
+    margin = mx.clip(mx.maximum(top1_val - top2_val, 0.0), 0.0, margin_cap)
+    return winner, margin
 
 
 class DSparkEmbeddedProposer:
@@ -395,6 +429,12 @@ class DSparkEmbeddedProposer:
         self.row_cost = float(
             os.environ.get("VLLM_METAL_ADAPTIVE_ROW_COST", str(_DEFAULT_ADAPTIVE_ROW_COST))
         )
+        self.c1_scale = float(
+            os.environ.get(
+                "VLLM_METAL_ADAPTIVE_C1_SCALE",
+                str(_SINGLE_REQ_CALIBRATED_ROW_COST_SCALE),
+            )
+        )
         self.sliding_window = int(mtp.args.sliding_window)
         self.block_size_draft = int(mtp.args.dspark_block_size)
         self.num_draft_tokens = min(
@@ -418,6 +458,8 @@ class DSparkEmbeddedProposer:
         self._copy_drafter = _CopyDrafter(min_match=_COPY_MIN_MATCH)
         self._last_proposed: dict[str, tuple[np.ndarray | None, int, bool]] = {}
         self._idle_zero_steps: dict[str, int] = {}
+        self._cached_noise_vec: mx.array | None = None
+        self._cached_pre_mix: dict[int, mx.array] = {}
 
     def target_capture(self, model: Any) -> DSV41AuxCapture:
         return DSV41AuxCapture(model)
@@ -571,15 +613,24 @@ class DSparkEmbeddedProposer:
 
         candidates.sort(key=lambda item: item[0], reverse=True)
         total_avail = len(candidates)
+        c1_scale = getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
         best_m = 0
         best_util = float(b) / _step_cost_factor(
-            b, num_reqs=b, row_cost=self.row_cost, k_draft=self.num_draft_tokens
+            b,
+            num_reqs=b,
+            row_cost=self.row_cost,
+            k_draft=self.num_draft_tokens,
+            c1_scale=c1_scale,
         )
         cum_gain = float(b)
         for m in range(1, total_avail + 1):
             cum_gain += candidates[m - 1][0]
             util = cum_gain / _step_cost_factor(
-                b + m, num_reqs=b, row_cost=self.row_cost, k_draft=self.num_draft_tokens
+                b + m,
+                num_reqs=b,
+                row_cost=self.row_cost,
+                k_draft=self.num_draft_tokens,
+                c1_scale=c1_scale,
             )
             if util > best_util:
                 best_util = util
@@ -601,17 +652,6 @@ class DSparkEmbeddedProposer:
             elif counts[idx] > 0:
                 self._idle_zero_steps[req_id] = 0
         return counts
-
-    def _tp_sync_probs(self, probs_np: np.ndarray) -> np.ndarray:
-        group = self.mtp.sharding_group
-        if group is None or group.size() <= 1:
-            return probs_np
-        arr = mx.array(probs_np, dtype=mx.float32)
-        if group.rank() != 0:
-            arr = mx.zeros_like(arr)
-        synced = mx.distributed.all_sum(arr, group=group)
-        mx.eval(synced)
-        return np.asarray(synced, dtype=np.float64)
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
         if self.storage is None or self.mtp_views is None:
@@ -746,7 +786,6 @@ class DSparkEmbeddedProposer:
             if self.adaptive_verification:
                 feats_np = self._estimator.build_features(raw_conf_np, margins_np)
                 probs_np = self._estimator.predict(feats_np)
-                probs_np = self._tp_sync_probs(probs_np)
                 # Override per request if suffix copy beats DSpark expected yield.
                 for idx, (c_toks, c_rate, limit) in enumerate(
                     zip(copy_proposals, copy_rates, limits, strict=True)
@@ -978,17 +1017,38 @@ class DSparkEmbeddedProposer:
         b = len(anchors)
         block_size = self.block_size_draft
         anchor_mx = mx.array(anchors, dtype=mx.int32)
-        draft_ids = mx.full(
-            (b, block_size), self.mtp.args.dspark_noise_token_id, dtype=mx.int32
-        )
-        draft_ids[:, 0] = anchor_mx
-        emb = self.target_model.model.embed_tokens(draft_ids)
+        noise_vec = getattr(self, "_cached_noise_vec", None)
+        if noise_vec is None:
+            noise_id = mx.full(
+                (1, 1), self.mtp.args.dspark_noise_token_id, dtype=mx.int32
+            )
+            noise_vec = self.target_model.model.embed_tokens(noise_id)
+            mx.eval(noise_vec)
+            self._cached_noise_vec = noise_vec
+        anchor_emb = self.target_model.model.embed_tokens(anchor_mx[:, None])
+        if block_size > 1:
+            noise_tail = mx.broadcast_to(
+                noise_vec, (b, block_size - 1, self.mtp.args.hidden_size)
+            )
+            emb = mx.concatenate([anchor_emb, noise_tail], axis=1)
+        else:
+            emb = anchor_emb
         streams = mx.broadcast_to(
             emb[:, :, None, :],
             (b, block_size, self.mtp.args.hc_mult, self.mtp.args.hidden_size),
         )
-        pre_mix = mx.zeros((b, block_size, self.mtp.args.hc_mult), dtype=mx.float32)
-        pre_mix[..., 0] = 1.0
+        pre_mix_cache = getattr(self, "_cached_pre_mix", None)
+        if pre_mix_cache is None:
+            pre_mix_cache = {}
+            self._cached_pre_mix = pre_mix_cache
+        pre_mix = pre_mix_cache.get(b)
+        if pre_mix is None:
+            pre_mix = mx.zeros(
+                (b, block_size, self.mtp.args.hc_mult), dtype=mx.float32
+            )
+            pre_mix[..., 0] = 1.0
+            mx.eval(pre_mix)
+            pre_mix_cache[b] = pre_mix
 
         pos_flat = mx.array(
             np.concatenate(
@@ -1064,10 +1124,16 @@ class DSparkEmbeddedProposer:
             ).astype(self.dtype)
 
             win_bt = bt_by_group[self._group_by_layer[m]]
+            sinks_f32 = getattr(attn, "_sinks_f32", None)
+            if sinks_f32 is None:
+                sinks_f32 = attn.sinks.astype(mx.float32)
+            inv_rope_mscale = getattr(attn, "_inv_rope_mscale", None)
+            if inv_rope_mscale is None:
+                inv_rope_mscale = 1.0 / float(attn.rope.mscale)
             out_flat = ops.dsv41_paged_mtp_draft_mla(
                 q_roped,
                 draft_kv,
-                attn.sinks.astype(mx.float32),
+                sinks_f32,
                 self.mtp_views[m],
                 win_bt,
                 ctx_lens_mx,
@@ -1076,7 +1142,7 @@ class DSparkEmbeddedProposer:
                 attn.head_dim**-0.5,
                 rope_freqs=attn.rope._freqs,
                 rope_scale=1.0,
-                rope_inv_mscale=1.0 / float(attn.rope.mscale),
+                rope_inv_mscale=inv_rope_mscale,
                 replay_starts=replay_mx,
             )
             out_g = apply_o_a_proj(
@@ -1134,10 +1200,13 @@ class DSparkEmbeddedProposer:
         markov_embeds: list[mx.array] = []
         margins_list: list[mx.array] = []
 
+        ops = get_ops()
         if sharded_vocab:
             assert group is not None
             world, rank = group.size(), group.rank()
             local_v = target.lm_head.local_vocab_size
+            offset = rank * local_v
+            valid_cols = max(0, min(local_v, vocab_size - offset))
             base_local = (
                 target.lm_head._project_local(hidden.reshape(-1, hidden.shape[-1]))
                 .reshape(b, n_draft, local_v)
@@ -1149,24 +1218,17 @@ class DSparkEmbeddedProposer:
                 step_local = base_local[:, i, :] + mtp.markov_head.bias(m_emb).astype(
                     mx.float32
                 )
-                local_idx = mx.argmax(step_local, axis=-1).astype(mx.int32)
-                local_max = mx.take_along_axis(
-                    step_local, local_idx[:, None], axis=-1
-                ).squeeze(-1)
-                pair = mx.stack(
-                    [local_max.view(mx.int32), local_idx + rank * local_v], axis=-1
+                top2_loc = ops.dsv41_top2_argmax(
+                    step_local, vocab_offset=offset, valid_cols=valid_cols
                 )
-                gathered = mx.distributed.all_gather(pair, group=group).reshape(
-                    world, b, 2
+                gathered = mx.distributed.all_gather(top2_loc, group=group).reshape(
+                    world, b, 3
                 )
-                scores = gathered[:, :, 0].view(mx.float32)
-                ids_all = gathered[:, :, 1]
-                best_rank = mx.argmax(scores, axis=0)
-                prev = mx.take_along_axis(ids_all, best_rank[None, :], axis=0)[0].astype(
-                    mx.int32
+                prev, margin = _resolve_sharded_top2_margin(
+                    gathered, vocab_size=vocab_size, margin_cap=_MARGIN_CAP
                 )
+                margins_list.append(margin[:, None])
                 out_toks.append(prev[:, None])
-            margins_mx: mx.array | None = None
         else:
             base_logits = target.lm_head(hidden).astype(mx.float32)
             if (
@@ -1188,15 +1250,23 @@ class DSparkEmbeddedProposer:
                 step_logits = base_logits[:, i, :] + mtp.markov_head.bias(
                     m_emb
                 ).astype(mx.float32)
-                top2 = mx.topk(step_logits, k=2, axis=-1)
-                margin = mx.clip(mx.abs(top2[:, 0] - top2[:, 1]), 0.0, _MARGIN_CAP)
+                top2 = ops.dsv41_top2_argmax(
+                    step_logits, vocab_offset=0, valid_cols=vocab_size
+                )
+                top1_val = top2[:, 0].view(mx.float32)
+                prev = top2[:, 1]
+                top2_val = top2[:, 2].view(mx.float32)
+                margin = mx.clip(mx.maximum(top1_val - top2_val, 0.0), 0.0, _MARGIN_CAP)
                 margins_list.append(margin[:, None])
-                prev = mx.argmax(step_logits, axis=-1).astype(mx.int32)
                 out_toks.append(prev[:, None])
-            margins_mx = mx.concatenate(margins_list, axis=1)
 
+        margins_mx = mx.concatenate(margins_list, axis=1)
         markov_stack = mx.concatenate(markov_embeds, axis=1)
         conf_logits = mtp.confidence_head(head_hidden, markov_stack)
+        if group is not None and group.size() > 1:
+            if group.rank() != 0:
+                conf_logits = mx.zeros_like(conf_logits)
+            conf_logits = mx.distributed.all_sum(conf_logits, group=group)
         return mx.concatenate(out_toks, axis=1), conf_logits, margins_mx
 
 

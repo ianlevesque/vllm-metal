@@ -113,6 +113,7 @@ from vllm_metal.v1.prompt_logprobs import (
 )
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
+    GREEDY_TEMPERATURE_EPS,
     SamplingBatch,
     _SamplingResult,
     create_request_generator,
@@ -370,6 +371,7 @@ class _PagedForwardState(NamedTuple):
     # forward was available (skip-sampling is decoupled from skip-projection
     # so unsupported models cannot advance seeded RNG on a discarded token).
     intermediate_only: bool = False
+    greedy_token_ids: mx.array | None = None
 
 
 class MetalModelRunner:
@@ -936,6 +938,7 @@ class MetalModelRunner:
         cache: Any | None = None,
         collect_hidden_states: bool = False,
         logits_indices: mx.array | None = None,
+        greedy_tokens_only: bool = False,
     ) -> TargetModelForwardOutput:
         capture: dict[str, Any] = (
             {"aux_capture": self._aux_capture} if self._aux_capture is not None else {}
@@ -946,8 +949,58 @@ class MetalModelRunner:
             cache=cache,
             collect_hidden_states=collect_hidden_states,
             logits_indices=logits_indices,
+            greedy_tokens_only=greedy_tokens_only,
             **capture,
         )
+
+    def _can_use_vocab_parallel_greedy(
+        self,
+        scheduler_output: SchedulerOutput,
+        decode_reqs: list[tuple[str, RequestState]],
+        prefill_reqs: list[PrefillRequest],
+        *,
+        needs_prompt_logprob_rows: bool,
+    ) -> bool:
+        """Whether TP > 1 greedy token IDs can bypass full-vocab logits all_gather."""
+        if self.tp is None or self.tp.size <= 1:
+            return False
+        if not self._selective_logits_supported:
+            return False
+        if scheduler_output.has_structured_output_requests or needs_prompt_logprob_rows:
+            return False
+        if not self._model_adapter.supports_vocab_parallel_greedy(self._forward_model):
+            return False
+        sampling_params_to_check = [state.sampling_params for _, state in decode_reqs]
+        sampling_params_to_check.extend(
+            pr.sampling_params for pr in prefill_reqs if pr.prompt_len is not None
+        )
+        if not sampling_params_to_check:
+            return False
+        for sp in sampling_params_to_check:
+            if sp is None:
+                return False
+            if float(getattr(sp, "temperature", 1.0)) >= GREEDY_TEMPERATURE_EPS:
+                return False
+            if (
+                getattr(sp, "logprobs", None) is not None
+                or getattr(sp, "num_logprobs", None) is not None
+                or getattr(sp, "prompt_logprobs", None) is not None
+            ):
+                return False
+            if (
+                float(getattr(sp, "presence_penalty", 0.0)) != 0.0
+                or float(getattr(sp, "frequency_penalty", 0.0)) != 0.0
+                or float(getattr(sp, "repetition_penalty", 1.0)) != 1.0
+            ):
+                return False
+            if (
+                getattr(sp, "logit_bias", None)
+                or getattr(sp, "allowed_token_ids", None)
+                or getattr(sp, "bad_words_token_ids", None)
+                or int(getattr(sp, "min_tokens", 0) or 0) != 0
+            ):
+                return False
+        return True
 
     def _paged_logits_layout(
         self,
@@ -1643,6 +1696,7 @@ class MetalModelRunner:
             cu_seqlens.append(cu_seqlens[-1] + len(pr.token_ids))
 
         logits: mx.array | None = None
+        greedy_token_ids: mx.array | None = None
         # Overwritten by the branch that runs the target forward; the other
         # branches project nothing, so the packed boundaries stand.
         logits_layout = _PagedLogitsLayout(None, cu_seqlens)
@@ -1860,13 +1914,21 @@ class MetalModelRunner:
                             cu_seqlens,
                             num_decode_segments=len(decode_segments),
                         )
+                    use_vp_greedy = self._can_use_vocab_parallel_greedy(
+                        scheduler_output,
+                        decode_reqs,
+                        prefill_reqs,
+                        needs_prompt_logprob_rows=needs_prompt_logprob_rows,
+                    )
                     target_output = self._target_forward(
                         input_ids,
                         cache=offset_caches,
                         collect_hidden_states=collect_target_hidden_states,
                         logits_indices=logits_layout.indices,
+                        greedy_tokens_only=use_vp_greedy,
                     )
                     logits = target_output.logits
+                    greedy_token_ids = target_output.greedy_token_ids
                     target_hidden_states = target_output.hidden_states
                     target_aux_hidden_states = target_output.aux_hidden_states
                     del target_output
@@ -1885,6 +1947,12 @@ class MetalModelRunner:
             # Non-last pipeline stage: no logits, just push the hidden state to
             # the next stage, plus any runtime-owned forward side effects.
             self._submit_paged_forward_outputs(pp_send_handle)
+        elif greedy_token_ids is not None:
+            forward_outputs: list[mx.array] = [greedy_token_ids]
+            forward_outputs.extend(target_aux_hidden_states)
+            if target_hidden_states is not None:
+                forward_outputs.append(target_hidden_states)
+            self._submit_paged_forward_outputs(*forward_outputs)
         else:
             assert logits is not None
             if logits.shape[-1] > self._vocab_size:
@@ -1915,6 +1983,7 @@ class MetalModelRunner:
             num_decode_tokens=num_decode_tokens,
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
+            greedy_token_ids=greedy_token_ids,
         )
 
     def _evaluate_pipeline_gate(
@@ -2102,11 +2171,17 @@ class MetalModelRunner:
         # eagerly: the Gemma4 MTP drafter (target_hidden_states). Otherwise the
         # sampler's own eval pulls the forward through, so a separate wait here
         # is a redundant per-step sync.
-        if target_hidden_states is not None:
+        greedy_token_ids = paged_state.greedy_token_ids
+        if target_hidden_states is not None and logits is not None:
             mx.eval(logits, target_hidden_states)
 
         # ---- apply structured output bitmask if present ----
         if grammar_output is not None:
+            if greedy_token_ids is not None:
+                raise RuntimeError(
+                    "Vocab-parallel greedy path cannot be combined with grammar_output"
+                )
+            assert logits is not None
             logits = self._structured_output_applier.apply_paged(
                 scheduler_output,
                 grammar_output,
@@ -2152,7 +2227,40 @@ class MetalModelRunner:
         )
         decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
         decode_logprobs_rows: list[LogprobsLists | None] = [None for _ in decode_reqs]
-        if skip_rank1_sampling:
+        if greedy_token_ids is not None:
+            if target_hidden_states is not None:
+                mx.eval(greedy_token_ids, target_hidden_states)
+            else:
+                mx.eval(greedy_token_ids)
+            flat_greedy: list[int] = [
+                int(t) for t in greedy_token_ids.reshape(-1).tolist()
+            ]
+            for i, segment in enumerate(decode_segments):
+                row_tokens = flat_greedy[
+                    segment.start_row : segment.start_row + segment.num_query_tokens
+                ]
+                output_ids: list[int] = []
+                rejected = False
+                for draft_index, draft_token_id in enumerate(segment.draft_token_ids):
+                    target_token_id = row_tokens[draft_index]
+                    if target_token_id == draft_token_id:
+                        output_ids.append(draft_token_id)
+                        continue
+                    output_ids.append(target_token_id)
+                    rejected = True
+                    break
+                if not rejected:
+                    output_ids.append(row_tokens[len(segment.draft_token_ids)])
+                decode_token_ids[i] = output_ids
+            prefill_token_ids = [
+                flat_greedy[logits_cu_seqlens[num_decode_segments + j + 1] - 1]
+                if pr.prompt_len is not None
+                else 0
+                for j, pr in enumerate(prefill_reqs)
+            ]
+            prefill_result = _SamplingResult(prefill_token_ids, None)
+            decode_logprobs = None
+        elif skip_rank1_sampling:
             if target_hidden_states is None:
                 mx.eval(logits)
             decode_logprobs = None
@@ -2252,6 +2360,7 @@ class MetalModelRunner:
         if (
             self.tp is not None
             and self.tp.size > 1
+            and greedy_token_ids is None
             and (decode_token_ids or prefill_result.token_ids)
         ):
             self._broadcast_sampled_tokens(

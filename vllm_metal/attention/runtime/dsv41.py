@@ -33,7 +33,7 @@ FULL_ENTRY_BYTES = 356
 COMPRESS_HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
 _INDEXER_SCORE_CHUNK_ROWS = 1024
-_MOE_CUSTOM_MAX_TOKENS = 64
+_MOE_CUSTOM_MAX_TOKENS = 24
 _MOE_CUSTOM_MAX_ROUTES = 512
 _MOE_CUSTOM_MAX_EXPERTS = 512
 
@@ -591,9 +591,15 @@ class _PagedAttention(nn.Module):
         )
 
         # 3. Paged sparse MLA with sink + MXFP8 window + FP4 compressed top-k + inv RoPE epilogue
+        sinks_f32 = getattr(attn, "_sinks_f32", None)
+        if sinks_f32 is None:
+            sinks_f32 = attn.sinks.astype(mx.float32)
+        inv_rope_mscale = getattr(attn, "_inv_rope_mscale", None)
+        if inv_rope_mscale is None:
+            inv_rope_mscale = 1.0 / rope_mscale
         out = ops.dsv41_paged_sparse_mla(
             q,
-            attn.sinks.astype(mx.float32),
+            sinks_f32,
             updated_win,
             win_block_tables,
             req_ids_per_tok,
@@ -605,7 +611,7 @@ class _PagedAttention(nn.Module):
             topk_indices=topk_indices,
             rope_freqs=rope_freqs,
             rope_scale=rope_scale,
-            rope_inv_mscale=1.0 / rope_mscale,
+            rope_inv_mscale=inv_rope_mscale,
             replay_starts=replay_starts,
         ).astype(x_2d.dtype)
         out_grouped = l_mod.apply_o_a_proj(
@@ -1340,7 +1346,13 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
                 "built from tokenizer.json during model loading"
             )
         use_custom_moe = bool(envs.VLLM_METAL_DSV41_CUSTOM_MOE)
+        precomputed_sinks: list[mx.array] = []
         for layer_id, layer in enumerate(text.layers):
+            attn_mod = getattr(layer.self_attn, "inner", layer.self_attn)
+            sinks_f32 = attn_mod.sinks.astype(mx.float32)
+            attn_mod._sinks_f32 = sinks_f32
+            attn_mod._inv_rope_mscale = 1.0 / float(attn_mod.rope.mscale)
+            precomputed_sinks.append(sinks_f32)
             layer.self_attn = _PagedAttention(layer.self_attn, layer_id, self)
             if (
                 use_custom_moe
@@ -1351,12 +1363,19 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
         mtp = getattr(model, "mtp", None)
         if mtp is not None and hasattr(mtp, "layers"):
             for layer in mtp.layers:
+                attn_mod = getattr(layer.self_attn, "inner", layer.self_attn)
+                sinks_f32 = attn_mod.sinks.astype(mx.float32)
+                attn_mod._sinks_f32 = sinks_f32
+                attn_mod._inv_rope_mscale = 1.0 / float(attn_mod.rope.mscale)
+                precomputed_sinks.append(sinks_f32)
                 if (
                     use_custom_moe
                     and hasattr(layer, "mlp")
                     and isinstance(layer.mlp, l_mod.MoE)
                 ):
                     layer.mlp = _PagedMoE(layer.mlp)
+        if precomputed_sinks:
+            mx.eval(*precomputed_sinks)
         patched_text = _PagedTextModel(text, self)
         if hasattr(model, "model"):
             model.model = patched_text

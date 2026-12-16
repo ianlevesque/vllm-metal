@@ -302,3 +302,6 @@ array dsv41_paged_indexer_scores_mma_fn(
     const array& q_fp4, const array& weights, const array& full_cache,
     const array& block_tables, const array& req_ids_per_tok,
     const array& query_pos, int ratio, int max_entries);
+
+array dsv41_top2_argmax_fn(
+    const array& logits, int vocab_offset = 0, int valid_cols = -1);

@@ -745,7 +745,7 @@ class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
     enc.set_bytes(k, 6);
     enc.set_bytes(n, 7);
 
-    const int tiles_x = (n + 15) / 16;
+    const int tiles_x = (n + 7) / 8;
     enc.dispatch_threadgroups(
         MTL::Size::Make(tiles_x, p, 1),
         MTL::Size::Make(64, 1, 1));
@@ -1024,6 +1024,55 @@ class DSV41PagedIndexerScoresMmaPrimitive : public UnaryPrimitive {
   int ratio_;
   int entries_per_block_;
   int max_entries_;
+};
+
+class DSV41Top2ArgmaxPrimitive : public UnaryPrimitive {
+ public:
+  DSV41Top2ArgmaxPrimitive(Stream stream, int v_eff, int vocab_offset)
+      : UnaryPrimitive(stream), v_eff_(v_eff), vocab_offset_(vocab_offset) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("DSV41Top2Argmax only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    out.set_data(allocator::malloc(out.nbytes()));
+    const array& logits = inputs[0];
+    const int b = static_cast<int>(logits.shape(0));
+    const int v_stride = static_cast<int>(logits.shape(1));
+    if (b == 0) {
+      return;
+    }
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    const std::string kname =
+        "dsv41_top2_argmax_" + dsv41_kernel_suffix(logits.dtype(), true);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* kernel = d.get_kernel(kname, lib, kname, {});
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(out, 0);
+    enc.set_input_array(logits, 1);
+    enc.set_bytes(v_stride, 2);
+    enc.set_bytes(v_eff_, 3);
+    enc.set_bytes(vocab_offset_, 4);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(b, 1, 1),
+        MTL::Size::Make(256, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41Top2Argmax"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41Top2ArgmaxPrimitive*>(&other);
+    return rhs && rhs->v_eff_ == v_eff_ && rhs->vocab_offset_ == vocab_offset_;
+  }
+
+ private:
+  int v_eff_;
+  int vocab_offset_;
 };
 
 }  // namespace
@@ -1470,7 +1519,7 @@ std::tuple<array, array, array> dsv41_moe_group_routes_fn(
       : contiguous_if_needed(astype(inds, uint32, s));
   auto prim = std::make_shared<DSV41MoeGroupRoutesPrimitive>(s, p, num_experts);
   auto outputs = array::make_arrays(
-      {Shape{p}, Shape{p * 4}, Shape{p}},
+      {Shape{p}, Shape{p * 8}, Shape{p}},
       {int32, int32, int32},
       std::move(prim),
       {inds_u32});
@@ -1508,17 +1557,17 @@ array dsv41_mxfp4_moe_gate_up_swiglu_fn(
   const int p = static_cast<int>(chunk_expert.shape(0));
   if (chunk_expert.ndim() != 1 || chunk_expert.dtype() != int32 ||
       chunk_pairs.ndim() != 1 || chunk_pairs.dtype() != int32 ||
-      chunk_pairs.shape(0) != p * 4 || top_k <= 0) {
+      chunk_pairs.shape(0) != p * 8 || top_k <= 0) {
     throw std::invalid_argument(
         "dsv41_mxfp4_moe_gate_up_swiglu: invalid routing metadata");
   }
   if (p == 0 || x.shape(0) == 0 || n == 0) {
-    return zeros({p * 4, n}, x.dtype());
+    return zeros({p, n}, x.dtype());
   }
   auto prim = std::make_shared<DSV41Mxfp4MoeGateUpSwigluPrimitive>(
       default_stream(Device::gpu), top_k, limit);
   return array(
-      {p * 4, n},
+      {p, n},
       x.dtype(),
       std::move(prim),
       {contiguous_if_needed(x),
@@ -1538,7 +1587,7 @@ array dsv41_mxfp4_moe_down_fn(
     const array& chunk_pairs) {
   if (inter.ndim() != 2 || inter.shape(1) <= 0 || (inter.shape(1) % 32) != 0) {
     throw std::invalid_argument(
-        "dsv41_mxfp4_moe_down: inter must be [P*4, K] with K > 0 and K % 32 == 0");
+        "dsv41_mxfp4_moe_down: inter must be [P, K] with K > 0 and K % 32 == 0");
   }
   dsv41_kernel_suffix(inter.dtype());
   const int p = static_cast<int>(chunk_expert.shape(0));
@@ -1547,7 +1596,7 @@ array dsv41_mxfp4_moe_down_fn(
   const int n = static_cast<int>(down_w.shape(1));
   if (chunk_expert.ndim() != 1 || chunk_expert.dtype() != int32 ||
       chunk_pairs.ndim() != 1 || chunk_pairs.dtype() != int32 ||
-      chunk_pairs.shape(0) != p * 4 || inter.shape(0) != p * 4) {
+      chunk_pairs.shape(0) != p * 8 || inter.shape(0) != p) {
     throw std::invalid_argument(
         "dsv41_mxfp4_moe_down: invalid chunk shapes");
   }
@@ -1560,12 +1609,12 @@ array dsv41_mxfp4_moe_down_fn(
         "dsv41_mxfp4_moe_down: weight/scale shapes or dtypes mismatch");
   }
   if (p == 0 || n == 0) {
-    return zeros({p * 4, n}, inter.dtype());
+    return zeros({p, n}, inter.dtype());
   }
   auto prim = std::make_shared<DSV41Mxfp4MoeDownPrimitive>(
       default_stream(Device::gpu));
   return array(
-      {p * 4, n},
+      {p, n},
       inter.dtype(),
       std::move(prim),
       {contiguous_if_needed(inter),
@@ -1767,4 +1816,26 @@ array dsv41_paged_indexer_scores_mma_fn(
        contiguous_if_needed(block_tables),
        contiguous_if_needed(req_ids_per_tok),
        contiguous_if_needed(query_pos)});
+}
+
+array dsv41_top2_argmax_fn(
+    const array& logits, int vocab_offset, int valid_cols) {
+  if (logits.ndim() != 2) {
+    throw std::invalid_argument("dsv41_top2_argmax: logits must be 2-D [B, V]");
+  }
+  dsv41_kernel_suffix(logits.dtype(), true);
+  const int b = static_cast<int>(logits.shape(0));
+  const int v_stride = static_cast<int>(logits.shape(1));
+  const int v_eff =
+      (valid_cols < 0) ? v_stride : std::min(std::max(valid_cols, 0), v_stride);
+  if (b == 0) {
+    return zeros({0, 3}, int32);
+  }
+  auto prim = std::make_shared<DSV41Top2ArgmaxPrimitive>(
+      default_stream(Device::gpu), v_eff, vocab_offset);
+  return array(
+      {b, 3},
+      int32,
+      std::move(prim),
+      {contiguous_if_needed(logits)});
 }
