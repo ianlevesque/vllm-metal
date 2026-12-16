@@ -107,11 +107,38 @@ def _sample_from_prob_row(row_p: mx.array, generator: torch.Generator | None) ->
     return int(mx.random.categorical(mx.log(mx.maximum(row_p, 1e-30))).item())
 
 
+def _block_accept_length(
+    p_accept: Sequence[float], draws: Sequence[float]
+) -> int:
+    """Lossless one-hot block verification (Sun et al., 2024)."""
+    k_draft = len(p_accept)
+    accepted_len = 0
+    pi = 1.0
+    for j in range(k_draft):
+        pi *= max(0.0, min(1.0, float(p_accept[j])))
+        if j < k_draft - 1:
+            next_p = max(0.0, min(1.0, float(p_accept[j + 1])))
+            res_mass = pi * (1.0 - next_p)
+            denom = res_mass + (1.0 - pi)
+            h = (res_mass / denom) if denom > 0.0 else 1.0
+        else:
+            h = pi
+        if 1.0 - h <= 1e-12 or float(draws[j]) < h:
+            accepted_len = j + 1
+    return accepted_len
+
+
 class SpeculativeDecodeController:
     """Owns Metal's current target-side speculative decode contract."""
 
-    def __init__(self, *, allow_stochastic: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        allow_stochastic: bool = False,
+        use_block_verification: bool = True,
+    ) -> None:
         self.allow_stochastic = allow_stochastic
+        self.use_block_verification = use_block_verification
 
     @staticmethod
     def active_spec_decode_tokens(
@@ -441,6 +468,26 @@ class SpeculativeDecodeController:
 
             for s_pos, (idx, _, d_base) in enumerate(seg_row_spans):
                 segment = decode_segments[idx]
+                k_draft = len(segment.draft_token_ids)
+                if self.use_block_verification:
+                    p_slice = [float(p_accept_host[d_base + j]) for j in range(k_draft)]
+                    draws = [_rand_uniform(None) for _ in range(k_draft)]
+                    accepted_len = _block_accept_length(p_slice, draws)
+                    output_ids = list(segment.draft_token_ids[:accepted_len])
+                    if accepted_len == k_draft:
+                        output_ids.append(int(bonus_draws_host[s_pos]))
+                    else:
+                        p_rej = p_slice[accepted_len]
+                        if (
+                            1.0 - p_rej <= 1e-12
+                            or float(res_sum_host[d_base + accepted_len]) <= 1e-12
+                        ):
+                            output_ids.append(segment.draft_token_ids[accepted_len])
+                        else:
+                            output_ids.append(int(res_draws_host[d_base + accepted_len]))
+                    sampled_token_ids[idx] = output_ids
+                    continue
+
                 output_ids = []
                 rejected = False
                 for j, draft_token_id in enumerate(segment.draft_token_ids):
@@ -467,6 +514,30 @@ class SpeculativeDecodeController:
             segment = decode_segments[idx]
             gen = getattr(req_state, "generator", None)
             k_draft = len(segment.draft_token_ids)
+            if self.use_block_verification:
+                p_slice = [float(p_accept_host[d_base + j]) for j in range(k_draft)]
+                draws = [_rand_uniform(gen) for _ in range(k_draft)]
+                accepted_len = _block_accept_length(p_slice, draws)
+                output_ids = list(segment.draft_token_ids[:accepted_len])
+                if accepted_len == k_draft:
+                    output_ids.append(_sample_from_prob_row(probs[r_base + k_draft], gen))
+                else:
+                    rej_tok = segment.draft_token_ids[accepted_len]
+                    p_rej = p_slice[accepted_len]
+                    if 1.0 - p_rej <= 1e-12:
+                        output_ids.append(rej_tok)
+                    else:
+                        row_res = mx.where(
+                            vocab_idx != rej_tok, probs[r_base + accepted_len], 0.0
+                        )
+                        res_sum = float(mx.sum(row_res).item())
+                        if res_sum <= 1e-12:
+                            output_ids.append(rej_tok)
+                        else:
+                            output_ids.append(_sample_from_prob_row(row_res / res_sum, gen))
+                sampled_token_ids[idx] = output_ids
+                continue
+
             output_ids = []
             rejected = False
             for j, draft_token_id in enumerate(segment.draft_token_ids):

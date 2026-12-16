@@ -201,3 +201,18 @@ def test_ensure_jaccl_env_unwraps_mlx_launch_hostfile(
         [None, ["rdma_en3", "rdma_en4"]],
         [["rdma_en3", "rdma_en4"], None],
     ]
+
+
+def test_dumps_rpc_pickle_fast_path_and_cloudpickle_fallback() -> None:
+    import pickle
+
+    from vllm_metal.distributed.executor import _dumps_rpc
+
+    payload_str = _dumps_rpc((True, "execute_model", (1, 2), {"flag": False}))
+    assert pickle.loads(payload_str) == (True, "execute_model", (1, 2), {"flag": False})
+
+    local_fn = lambda x: x + 7  # noqa: E731
+    payload_fn = _dumps_rpc((False, local_fn, (), {}), force_cloudpickle=True)
+    ack, fn, args, kw = pickle.loads(payload_fn)
+    assert ack is False and args == () and kw == {}
+    assert fn(5) == 12

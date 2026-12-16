@@ -723,7 +723,7 @@ class TestDSV41FusedKernels:
         ref = mx.sum(routed_ref * scores[:, :, None], axis=1) + shared_out.astype(mx.float32)
         mx.eval(got, ref)
         np.testing.assert_allclose(
-            np.asarray(got), np.asarray(ref), atol=5e-2, rtol=3e-2
+            np.asarray(got.astype(mx.float32)), np.asarray(ref), atol=5e-2, rtol=3e-2
         )
 
         # Verify _PagedMoE wrapper dispatches identically when attached to MoE.
@@ -1221,3 +1221,332 @@ class TestDSV41FusedKernels:
         got_np = np.asarray(got.astype(mx.float32))
         assert np.all(np.isfinite(got_np))
         np.testing.assert_allclose(got_np, 0.0, atol=1e-6)
+
+    def test_wave2_grouped_mla_out_groups(self) -> None:
+        ops = get_ops()
+        mx.random.seed(41)
+        t_tok, num_heads, head_dim, o_groups = 6, 8, 512, 4
+        win_blocks, block_sz, k_draft = 8, 16, 4
+        q = mx.random.normal((t_tok, num_heads, head_dim)).astype(mx.bfloat16)
+        sinks = mx.random.normal((num_heads,)).astype(mx.float32) * 0.2
+        win_cache = mx.zeros((win_blocks, block_sz, 528), dtype=mx.uint8)
+        kv = mx.random.normal((24, head_dim)).astype(mx.bfloat16)
+        win_cache = ops.dsv41_write_window_cache(
+            kv, win_cache, mx.arange(24, dtype=mx.int32)
+        )
+        win_bt = mx.array([[0, 1], [1, 0]], dtype=mx.int32)
+        req_ids = mx.array([0, 0, 0, 1, 1, 1], dtype=mx.int32)
+        q_pos = mx.array([10, 11, 12, 8, 9, 10], dtype=mx.int32)
+
+        ref = ops.dsv41_paged_sparse_mla(
+            q, sinks, win_cache, win_bt, req_ids, q_pos, 8, head_dim**-0.5, out_groups=0
+        )
+        grp = ops.dsv41_paged_sparse_mla(
+            q,
+            sinks,
+            win_cache,
+            win_bt,
+            req_ids,
+            q_pos,
+            8,
+            head_dim**-0.5,
+            out_groups=o_groups,
+        )
+        mx.eval(ref, grp)
+        assert grp.shape == (o_groups, t_tok, (num_heads // o_groups) * head_dim)
+        ref_grp = ref.reshape(t_tok, o_groups, -1).swapaxes(0, 1)
+        mx.eval(ref_grp)
+        assert np.array_equal(
+            np.asarray(grp.astype(mx.float32)), np.asarray(ref_grp.astype(mx.float32))
+        )
+
+        # Verify MTP draft MLA out_groups matches out_groups=0 as well (B=2, K=3 -> T=6).
+        b_sz = 2
+        q_mtp = mx.random.normal((b_sz * 3, num_heads, head_dim)).astype(mx.bfloat16)
+        draft_kv = mx.random.normal((b_sz * 3, head_dim)).astype(mx.bfloat16)
+        ctx_lens = mx.array([10, 12], dtype=mx.int32)
+        ref_d = ops.dsv41_paged_mtp_draft_mla(
+            q_mtp, draft_kv, sinks, win_cache, win_bt, ctx_lens, 3, 8, head_dim**-0.5, out_groups=0
+        )
+        grp_d = ops.dsv41_paged_mtp_draft_mla(
+            q_mtp,
+            draft_kv,
+            sinks,
+            win_cache,
+            win_bt,
+            ctx_lens,
+            3,
+            8,
+            head_dim**-0.5,
+            out_groups=o_groups,
+        )
+        mx.eval(ref_d, grp_d)
+        assert grp_d.shape == (o_groups, b_sz * 3, (num_heads // o_groups) * head_dim)
+        ref_d_grp = ref_d.reshape(b_sz * 3, o_groups, -1).swapaxes(0, 1)
+        mx.eval(ref_d_grp)
+        assert np.array_equal(
+            np.asarray(grp_d.astype(mx.float32)), np.asarray(ref_d_grp.astype(mx.float32))
+        )
+
+    def test_wave2_moe_indirect_and_tg256_parity(self) -> None:
+        from mlx_lm.models.deepseek_v41.layers import QuantizedSwitchLinear
+
+        ops = get_ops()
+        mx.random.seed(43)
+        k_in, d_out, num_exp, top_k = 128, 128, 12, 3
+
+        def _make_mxfp4(e: int, out_d: int, in_d: int) -> QuantizedSwitchLinear:
+            mod = QuantizedSwitchLinear(
+                in_d, out_d, e, bias=False, group_size=32, bits=4, mode="mxfp4"
+            )
+            w = (mx.random.normal((e, out_d, in_d)) * 0.05).astype(mx.bfloat16)
+            qw, qs = mx.quantize(w, group_size=32, bits=4, mode="mxfp4")
+            mod["weight"], mod["scales"] = qw, qs
+            return mod
+
+        for n_mid, dn_threads_list in ((128, (64, 256)), (192, (64,))):
+            gp = _make_mxfp4(num_exp, n_mid, k_in)
+            up = _make_mxfp4(num_exp, n_mid, k_in)
+            dp = _make_mxfp4(num_exp, d_out, n_mid)
+            gp_f = mx.dequantize(
+                gp["weight"], gp["scales"], group_size=32, bits=4, mode="mxfp4", dtype=mx.float32
+            )
+            up_f = mx.dequantize(
+                up["weight"], up["scales"], group_size=32, bits=4, mode="mxfp4", dtype=mx.float32
+            )
+            dp_f = mx.dequantize(
+                dp["weight"], dp["scales"], group_size=32, bits=4, mode="mxfp4", dtype=mx.float32
+            )
+            for t_tok in (1, 2, 7, 16, 48):
+                x = (mx.random.normal((t_tok, k_in)) * 0.5).astype(mx.bfloat16)
+                inds = mx.array(
+                    np.stack(
+                        [
+                            np.random.default_rng(t_tok + n_mid).choice(
+                                num_exp, size=top_k, replace=False
+                            )
+                            for _ in range(t_tok)
+                        ],
+                        axis=0,
+                    ),
+                    dtype=mx.int32,
+                )
+                scores = mx.softmax(
+                    mx.random.normal((t_tok, top_k)), axis=-1
+                ).astype(mx.float32)
+                shared = (mx.random.normal((t_tok, d_out)) * 0.2).astype(mx.bfloat16)
+
+                xf = x.astype(mx.float32)
+                g_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, gp_f[inds]), None, 10.0)
+                u_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, up_f[inds]), -10.0, 10.0)
+                act_ref = (nn.silu(g_ref) * u_ref).astype(mx.bfloat16).astype(mx.float32)
+                routed_ref = mx.einsum("ten,tedn->ted", act_ref, dp_f[inds])
+                ref = (
+                    mx.sum(routed_ref * scores[:, :, None], axis=1)
+                    + shared.astype(mx.float32)
+                )
+
+                for dn_threads in dn_threads_list:
+                    if t_tok == 1 and dn_threads == 256:
+                        continue
+                    gu_tiles = (n_mid + 31) // 32 if t_tok >= 2 else (n_mid + 7) // 8
+                    dn_tiles = (d_out + 63) // 64 if dn_threads == 256 else (d_out + 7) // 8
+                    c_exp, c_pairs, p_to_out, indirect = ops.dsv41_moe_group_routes_indirect(
+                        inds, num_exp, gu_tiles, dn_tiles
+                    )
+                    inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+                        x,
+                        gp["weight"],
+                        gp["scales"],
+                        up["weight"],
+                        up["scales"],
+                        c_exp,
+                        c_pairs,
+                        top_k,
+                        10.0,
+                        indirect_args=indirect,
+                    )
+                    exp_out = ops.dsv41_mxfp4_moe_down(
+                        inter,
+                        dp["weight"],
+                        dp["scales"],
+                        c_exp,
+                        c_pairs,
+                        indirect_args=indirect,
+                        kernel_threads=dn_threads,
+                    )
+                    got = ops.dsv41_moe_combine(exp_out, scores, p_to_out, shared_out=shared)
+                    mx.eval(got, ref)
+                    assert got.dtype == mx.bfloat16
+                    np.testing.assert_allclose(
+                        np.asarray(got.astype(mx.float32)),
+                        np.asarray(ref),
+                        atol=6e-2,
+                        rtol=3e-2,
+                    )
+
+    def test_wave2_hc_fused_and_expand_parity(self) -> None:
+        from mlx_lm.models.deepseek_v41.kernels import hc_collapse_rmsnorm
+        from mlx_lm.models.deepseek_v41.layers import HyperConnection, _expand
+
+        ops = get_ops()
+        mx.random.seed(47)
+        tiny = _make_tiny_args(with_engram=False)
+        tiny.hidden_size = 256
+        tiny.hc_mult = 4
+        hc = HyperConnection(tiny)
+        hc.fn = mx.random.normal(hc.fn.shape).astype(mx.float32) * 0.1
+        hc.base = mx.random.normal(hc.base.shape).astype(mx.float32) * 0.2
+        hc.scale = mx.array([0.8, 1.1, 0.9], dtype=mx.float32)
+
+        for dt in (mx.bfloat16, mx.float16):
+            t_tok = 7
+            streams = (mx.random.normal((1, t_tok, 4, 256)) * 0.5).astype(dt)
+            pre_in = mx.random.uniform(0.1, 1.0, shape=(1, t_tok, 4)).astype(mx.float32)
+            ln_w = (mx.random.normal((256,)) * 0.2 + 1.0).astype(dt)
+
+            # Case 1: without prev + capture_aux=True
+            aux_ref = streams.astype(mx.float32).mean(axis=2).astype(dt)
+            pre_ref, post_ref, comb_ref = hc(streams)
+            h_ref = hc_collapse_rmsnorm(streams, pre_in, ln_w, eps=1e-6)
+            out1 = ops.dsv41_hc_fused(
+                streams,
+                pre_in,
+                hc.fn,
+                hc.scale,
+                hc.base,
+                ln_w,
+                hc_eps=float(hc.hc_eps),
+                norm_eps=float(hc.norm_eps),
+                iters=int(hc.iters),
+                capture_aux=True,
+            )
+            assert len(out1) == 6
+            s_out, h_out, pre_out, post_out, comb_out, aux_out = out1
+            mx.eval(
+                s_out, h_out, pre_out, post_out, comb_out, aux_out,
+                h_ref, pre_ref, post_ref, comb_ref, aux_ref,
+            )
+            tol = {"atol": 3e-2, "rtol": 3e-2}
+            np.testing.assert_allclose(np.asarray(h_out.astype(mx.float32)), np.asarray(h_ref.astype(mx.float32)), **tol)
+            np.testing.assert_allclose(np.asarray(pre_out), np.asarray(pre_ref), atol=1e-4, rtol=1e-4)
+            np.testing.assert_allclose(np.asarray(post_out), np.asarray(post_ref), atol=1e-4, rtol=1e-4)
+            np.testing.assert_allclose(np.asarray(comb_out), np.asarray(comb_ref), atol=1e-4, rtol=1e-4)
+            np.testing.assert_allclose(np.asarray(aux_out.astype(mx.float32)), np.asarray(aux_ref.astype(mx.float32)), **tol)
+
+            # Case 2: with deferred prev expand + capture_aux=True, then standalone expand
+            prev_x = (mx.random.normal((1, t_tok, 256)) * 0.4).astype(dt)
+            exp_ref = _expand(prev_x, streams, post_ref, comb_ref)
+            aux2_ref = exp_ref.astype(mx.float32).mean(axis=2).astype(dt)
+            pre2_ref, post2_ref, comb2_ref = hc(exp_ref)
+            h2_ref = hc_collapse_rmsnorm(exp_ref, pre_ref, ln_w, eps=1e-6)
+            out2 = ops.dsv41_hc_fused(
+                streams,
+                pre_ref,
+                hc.fn,
+                hc.scale,
+                hc.base,
+                ln_w,
+                prev_x=prev_x,
+                prev_post=post_ref,
+                prev_comb=comb_ref,
+                hc_eps=float(hc.hc_eps),
+                norm_eps=float(hc.norm_eps),
+                iters=int(hc.iters),
+                capture_aux=True,
+            )
+            mx.eval(*out2, exp_ref, h2_ref, pre2_ref, post2_ref, comb2_ref, aux2_ref)
+            np.testing.assert_allclose(np.asarray(out2[0].astype(mx.float32)), np.asarray(exp_ref.astype(mx.float32)), **tol)
+            np.testing.assert_allclose(np.asarray(out2[1].astype(mx.float32)), np.asarray(h2_ref.astype(mx.float32)), **tol)
+            np.testing.assert_allclose(np.asarray(out2[5].astype(mx.float32)), np.asarray(aux2_ref.astype(mx.float32)), **tol)
+
+            exp_only = ops.dsv41_hc_expand(prev_x, streams, post_ref, comb_ref, capture_aux=True)
+            mx.eval(*exp_only)
+            np.testing.assert_allclose(np.asarray(exp_only[0].astype(mx.float32)), np.asarray(exp_ref.astype(mx.float32)), **tol)
+            np.testing.assert_allclose(np.asarray(exp_only[1].astype(mx.float32)), np.asarray(aux2_ref.astype(mx.float32)), **tol)
+
+    def test_wave2_router_gate_topk_variants(self) -> None:
+        from mlx_lm.models.deepseek_v41.layers import Router
+
+        ops = get_ops()
+        mx.random.seed(53)
+        tiny = _make_tiny_args(with_engram=False, with_vision=True)
+        tiny.hidden_size = 128
+        tiny.n_routed_experts = 384
+        tiny.num_experts_per_tok = 6
+
+        for sf, sf_id in (("sigmoid", 0), ("softmax", 1), ("softplus_sqrt", 2)):
+            tiny.scoring_func = sf
+            tiny.gate_temp = 0.85
+            tiny.norm_topk_prob = sf_id != 1
+            tiny.routed_scaling_factor = 2.5
+            tiny.image_token_id = 100
+            router = Router(tiny)
+            router.weight = (mx.random.normal((384, 128)) * 0.25).astype(mx.bfloat16)
+            router.e_score_correction_bias = (
+                mx.random.normal((384,)) * 0.05
+            ).astype(mx.float32)
+            router.bias_vl = (mx.random.normal((384,)) * 0.05).astype(mx.float32)
+
+            t_tok = 19
+            x = (mx.random.normal((t_tok, 128)) * 0.4).astype(mx.bfloat16)
+            in_ids = mx.array([5, 100, 104, 105, 9] * 4, dtype=mx.int32)[:t_tok]
+
+            ref_inds, ref_w = router(x, input_ids=in_ids)
+            got_inds, got_w = ops.dsv41_router_gate_topk(
+                x,
+                router.weight,
+                router.e_score_correction_bias,
+                bias_vl=router.bias_vl,
+                input_ids=in_ids,
+                top_k=6,
+                image_token_id=100,
+                score_func=sf_id,
+                gate_temp=0.85,
+                norm_topk_prob=(sf_id != 1),
+                route_scale=2.5,
+            )
+            mx.eval(ref_inds, ref_w, got_inds, got_w)
+            ri = np.asarray(ref_inds)
+            rw = np.asarray(ref_w)
+            gi = np.asarray(got_inds)
+            gw = np.asarray(got_w)
+            for r in range(t_tok):
+                ref_pairs = dict(zip(ri[r].tolist(), rw[r].tolist(), strict=True))
+                got_pairs = dict(zip(gi[r].tolist(), gw[r].tolist(), strict=True))
+                assert set(ref_pairs) == set(got_pairs)
+                for k in ref_pairs:
+                    np.testing.assert_allclose(got_pairs[k], ref_pairs[k], atol=1e-4, rtol=1e-4)
+
+    def test_wave2_markov_top2_argmax_sharded_and_fallback(self) -> None:
+        ops = get_ops()
+        mx.random.seed(59)
+        for r_dim in (128, 48, 272):
+            b, v_stride, valid_cols, offset = 3, 512, 500, 1000
+            base = (mx.random.normal((b, v_stride)) * 1.5).astype(mx.bfloat16)
+            emb = (mx.random.normal((b, r_dim)) * 0.3).astype(mx.bfloat16)
+            mw = (mx.random.normal((v_stride, r_dim)) * 0.3).astype(mx.bfloat16)
+
+            got = ops.dsv41_markov_top2_argmax(
+                base, emb, mw, vocab_offset=offset, valid_cols=valid_cols
+            )
+            full_logits = base.astype(mx.float32) + (
+                emb.astype(mx.float32) @ mw.T.astype(mx.float32)
+            )
+            ref = ops.dsv41_top2_argmax(
+                full_logits, vocab_offset=offset, valid_cols=valid_cols
+            )
+            mx.eval(got, ref)
+            assert np.array_equal(np.asarray(got[:, 1]), np.asarray(ref[:, 1]))
+            np.testing.assert_allclose(
+                np.asarray(got[:, 0].view(mx.float32)),
+                np.asarray(ref[:, 0].view(mx.float32)),
+                atol=1e-3,
+                rtol=1e-3,
+            )
+            np.testing.assert_allclose(
+                np.asarray(got[:, 2].view(mx.float32)),
+                np.asarray(ref[:, 2].view(mx.float32)),
+                atol=1e-3,
+                rtol=1e-3,
+            )

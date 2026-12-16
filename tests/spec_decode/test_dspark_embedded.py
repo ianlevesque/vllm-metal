@@ -121,6 +121,38 @@ class TestStochasticSpeculativeVerification:
         emp = np.array(counts, dtype=np.float64) / n_trials
         np.testing.assert_allclose(emp, [0.2, 0.5, 0.3], atol=0.06)
 
+    def test_block_verification_k3_preserves_target_distribution(self) -> None:
+        # Three draft tokens (1, 2, 0) over a 4-token vocabulary across K=3 steps.
+        p0 = [0.15, 0.55, 0.20, 0.10]  # target prob of draft 1 is 0.55
+        p1 = [0.25, 0.15, 0.45, 0.15]  # target prob of draft 2 is 0.45
+        p2 = [0.60, 0.10, 0.20, 0.10]  # target prob of draft 0 is 0.60
+        p3 = [0.25, 0.25, 0.25, 0.25]  # bonus distribution if all 3 accepted
+        logits = _logits_from_probs([p0, p1, p2, p3])
+        seg = PagedDecodeSegment(
+            req_id="r0",
+            input_token_ids=(9, 1, 2, 0),
+            start_row=0,
+            num_query_tokens=4,
+            draft_token_ids=(1, 2, 0),
+            cache_start_pos=1,
+            block_ids=((0,),),
+        )
+        ctrl = SpeculativeDecodeController(
+            allow_stochastic=True, use_block_verification=True
+        )
+        step0_counts = np.zeros(4, dtype=np.float64)
+        joint_12_bonus = np.zeros(4, dtype=np.float64)
+        state = _req_state(temperature=1.0, top_p=1.0, seed=9876)
+        n_trials = 2400
+        for _ in range(n_trials):
+            res = ctrl.verify_greedy(logits, [("r0", state)], (seg,))[0]
+            step0_counts[res[0]] += 1.0
+            if len(res) == 4 and res[:3] == [1, 2, 0]:
+                joint_12_bonus[res[3]] += 1.0
+        np.testing.assert_allclose(step0_counts / n_trials, p0, atol=0.04)
+        expected_all3 = 0.55 * 0.45 * 0.60 * np.array(p3)
+        np.testing.assert_allclose(joint_12_bonus / n_trials, expected_all3, atol=0.025)
+
 
 def _logits_from_probs(rows: list[list[float]]) -> mx.array:
     arr = mx.array(rows, dtype=mx.float32)
@@ -707,7 +739,8 @@ class TestDSparkEmbeddedProposer:
         anchors = mx.array([5, 11], dtype=mx.int32)
         toks, conf, margins = proposer._markov_readout(hidden, hidden, anchors, n_draft=3)
         mx.eval(toks, conf, margins)
-        assert toks.shape == (2, 3) and conf.shape == (2, 3) and margins is not None
+        assert toks.shape == (2, 3) and conf.shape == (2, 3)
+        assert margins is not None
         assert margins.shape == (2, 3)
 
         # Verify sharded top2 resolution on cross-shard ties, intra-shard ties, and distinct shards.
@@ -725,6 +758,98 @@ class TestDSparkEmbeddedProposer:
         mx.eval(winners, sharded_margins)
         assert winners.tolist() == [4, 3, 25]
         np.testing.assert_allclose(np.asarray(sharded_margins), [1.0, 0.0, 1.8], atol=1e-5)
+
+    def test_adaptive_dead_rows_tau_and_greedy_only_irls(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vllm.sampling_params import SamplingParams
+
+        args = _make_tiny_args(with_mtp=True)
+        model = Model(args)
+        _init_weights(model, seed=79)
+        ctrl = SpeculativeDecodeController()
+        spec = SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=4,
+            enable_adaptive_verification=True,
+            draft_sample_method="greedy",
+            rejection_sample_method="block",
+        )
+        stub_runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                speculative_config=spec,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            ),
+            model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+            kv_cache_dtype=mx.bfloat16,
+            _forward_model=model,
+            _spec_decode_controller=ctrl,
+        )
+        monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", "0.20")
+        proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+        assert ctrl.use_block_verification is True
+        # probs: j=0 -> 0.50 (survival=0.50); j=1 -> 0.30 (survival=0.15 < 0.20 -> cut!);
+        # even if j=2 has prob=0.99 it cannot enter after dead-row survival < 0.20.
+        counts = proposer._allocate_adaptive_counts(
+            ["r0"],
+            np.array([[0.50, 0.30, 0.99, 0.99]], dtype=np.float64),
+            [4],
+        )
+        assert counts[0] <= 1
+
+        # IRLS observes greedy proposals (temperature=0.0), skips stochastic (temperature=0.8).
+        proposer._last_proposed["r_stoch"] = (
+            np.ones((4,), dtype=np.float64),
+            2,
+            False,
+        )
+        seg_s = SimpleNamespace(req_id="r_stoch")
+        req_s = SimpleNamespace(sampling_params=SamplingParams(temperature=0.8))
+        n_before = float(np.sum(proposer._estimator._n))
+        proposer._observe_verified_step(
+            ProposeContext(
+                target_hidden_states=None,
+                target_aux_hidden_states=(),
+                decode_reqs=[("r_stoch", req_s)],  # type: ignore[list-item]
+                decode_segments=(seg_s,),  # type: ignore[arg-type]
+                decode_token_ids=([1, 2],),
+                prefill_reqs=(),
+                prefill_token_ids=(),
+                prefill_result_modes=(),
+                request_states={"r_stoch": req_s},  # type: ignore[dict-item]
+                cu_seqlens=[0, 3],
+                num_decode_segments=1,
+                num_speculative_tokens=4,
+                finished_req_ids=set(),
+            )
+        )
+        assert float(np.sum(proposer._estimator._n)) == n_before
+
+        proposer._last_proposed["r_greedy"] = (
+            np.ones((4,), dtype=np.float64),
+            2,
+            False,
+        )
+        seg_g = SimpleNamespace(req_id="r_greedy")
+        req_g = SimpleNamespace(sampling_params=SamplingParams(temperature=0.0))
+        proposer._observe_verified_step(
+            ProposeContext(
+                target_hidden_states=None,
+                target_aux_hidden_states=(),
+                decode_reqs=[("r_greedy", req_g)],  # type: ignore[list-item]
+                decode_segments=(seg_g,),  # type: ignore[arg-type]
+                decode_token_ids=([1, 2, 3],),
+                prefill_reqs=(),
+                prefill_token_ids=(),
+                prefill_result_modes=(),
+                request_states={"r_greedy": req_g},  # type: ignore[dict-item]
+                cu_seqlens=[0, 3],
+                num_decode_segments=1,
+                num_speculative_tokens=4,
+                finished_req_ids=set(),
+            )
+        )
+        assert float(np.sum(proposer._estimator._n)) == n_before + 2.0
 
     def test_vocab_parallel_greedy_fast_path_and_sampling(
         self, monkeypatch: pytest.MonkeyPatch

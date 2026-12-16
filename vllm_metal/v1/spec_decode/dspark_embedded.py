@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -106,17 +107,21 @@ _WARM_MARGIN_CONFIDENCE_INTERCEPTS: tuple[float, ...] = (
     -2.25,
     -2.23,
 )
-_DEFAULT_ADAPTIVE_ROW_COST = 0.025
-_SINGLE_REQ_CALIBRATED_ROW_COST_SCALE = 1.6
+_DEFAULT_ADAPTIVE_ROW_COST = 0.038
+_SINGLE_REQ_CALIBRATED_ROW_COST_SCALE = 1.8
 _SMALL_BATCH_L2_ROW_COST_BONUS = 0.76
 _SMALL_BATCH_COALESCE_REQS = 8
 _HIGH_ROW_COST_KNEE = 16
 _CALIBRATED_HIGH_ROW_COST_SCALE = 0.65
 _WIDE_ROW_COST_KNEE = 32
 _CALIBRATED_WIDE_ROW_COST_SCALE = 0.50
-_CALIBRATED_TILE_COST_SHARE = 0.0
+_CALIBRATED_TILE_COST_SHARE = 0.30
+_DEFAULT_DEAD_ROWS_TAU = 0.20
 _EXPLORE_AFTER_IDLE_STEPS = 32
 _COPY_MIN_MATCH = 4
+_ONLINE_COST_DECAY = 0.97
+_ONLINE_COST_MIN_RC = 0.02
+_ONLINE_COST_MAX_RC = 0.50
 
 
 class _OnlineAcceptanceEstimator:
@@ -305,6 +310,7 @@ class _CopyDrafter:
         return [pat[j % period] for j in range(limit)]
 
     def release_requests(self, req_ids: set[str]) -> None:
+        self._bt_decode_cache.clear()
         for req_id in req_ids:
             self._hist_bytes.pop(req_id, None)
             self._hist_len.pop(req_id, None)
@@ -363,6 +369,83 @@ def _step_cost_factor(
     return 1.0 + eff_rc * eff_rows
 
 
+class _OnlineStepCostModel:
+    """Single-rank WLS fit of marginal row cost (disabled under TP>1 lockstep)."""
+
+    def __init__(
+        self,
+        prior_row_cost: float,
+        *,
+        decay: float = _ONLINE_COST_DECAY,
+        prior_base_s: float = 0.04,
+        min_row_cost: float = _ONLINE_COST_MIN_RC,
+        max_row_cost: float = _ONLINE_COST_MAX_RC,
+    ) -> None:
+        self.prior_row_cost = max(
+            min_row_cost, min(max_row_cost, float(prior_row_cost))
+        )
+        self.decay = float(decay)
+        self.min_row_cost = float(min_row_cost)
+        self.max_row_cost = float(max_row_cost)
+        a0 = float(prior_base_s)
+        s0 = a0 * self.prior_row_cost
+        self._p_w = 2.0
+        self._p_x = 6.0
+        self._p_xx = 20.0
+        self._p_y = (a0 + 2.0 * s0) + (a0 + 4.0 * s0)
+        self._p_xy = 2.0 * (a0 + 2.0 * s0) + 4.0 * (a0 + 4.0 * s0)
+        self._stats: dict[int, list[float]] = {}
+        self._last_t: float | None = None
+        self._last_reqs: int = 0
+        self._last_rows: int = 0
+        self._last_pure_decode: bool = False
+
+    def observe(
+        self, *, now_s: float, num_reqs: int, rows: int, pure_decode: bool
+    ) -> None:
+        if (
+            self._last_t is not None
+            and self._last_pure_decode
+            and self._last_reqs > 0
+            and self._last_rows > 0
+        ):
+            dt = float(now_s - self._last_t)
+            if 0.005 <= dt <= 1.5:
+                st = self._stats.get(self._last_reqs)
+                if st is None:
+                    st = [0.0, 0.0, 0.0, 0.0, 0.0]
+                    self._stats[self._last_reqs] = st
+                g = self.decay
+                x = float(self._last_rows)
+                st[0] = st[0] * g + 1.0
+                st[1] = st[1] * g + x
+                st[2] = st[2] * g + x * x
+                st[3] = st[3] * g + dt
+                st[4] = st[4] * g + x * dt
+        self._last_t = float(now_s)
+        self._last_reqs = int(num_reqs)
+        self._last_rows = int(rows)
+        self._last_pure_decode = bool(pure_decode)
+
+    def row_cost(self, num_reqs: int) -> float:
+        st = self._stats.get(int(num_reqs))
+        if st is None or st[0] < 1.0:
+            return self.prior_row_cost
+        w = st[0] + self._p_w
+        x = st[1] + self._p_x
+        xx = st[2] + self._p_xx
+        y = st[3] + self._p_y
+        xy = st[4] + self._p_xy
+        det = w * xx - x * x
+        if det <= 1e-9:
+            return self.prior_row_cost
+        a = (xx * y - x * xy) / det
+        s = (w * xy - x * y) / det
+        if a <= 0.002 or s <= 0.0:
+            return self.min_row_cost if s <= 0.0 else self.prior_row_cost
+        return max(self.min_row_cost, min(self.max_row_cost, float(s / a)))
+
+
 def _resolve_sharded_top2_margin(
     gathered: mx.array,
     *,
@@ -397,11 +480,11 @@ class DSparkEmbeddedProposer:
             raise ValueError("DSparkEmbeddedProposer requires speculative method='dspark'")
         if (
             spec.draft_sample_method != "greedy"
-            or spec.rejection_sample_method != "standard"
+            or spec.rejection_sample_method not in ("standard", "block")
         ):
             raise NotImplementedError(
-                "Embedded DSpark on Metal requires greedy drafting and standard "
-                "verification."
+                "Embedded DSpark on Metal requires greedy drafting and standard or "
+                "block verification."
             )
         target_model = runner._forward_model
         mtp = getattr(target_model, "mtp", None)
@@ -422,6 +505,10 @@ class DSparkEmbeddedProposer:
         self.mtp = mtp
         self.controller = runner._spec_decode_controller
         self.controller.allow_stochastic = True
+        self.controller.use_block_verification = (
+            spec.rejection_sample_method == "block"
+            or os.environ.get("VLLM_METAL_DSPARK_BLOCK_VERIFY", "1") != "0"
+        )
         self.enable_prefix_caching = bool(
             config.cache_config.enable_prefix_caching
         )
@@ -434,6 +521,20 @@ class DSparkEmbeddedProposer:
                 "VLLM_METAL_ADAPTIVE_C1_SCALE",
                 str(_SINGLE_REQ_CALIBRATED_ROW_COST_SCALE),
             )
+        )
+        self.dead_rows_tau = float(
+            os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", str(_DEFAULT_DEAD_ROWS_TAU))
+        )
+        self.max_draft_b4 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0"))
+        sharding_group = getattr(mtp, "sharding_group", None)
+        is_distributed = sharding_group is not None and sharding_group.size() > 1
+        use_online = (
+            not is_distributed
+            and self.adaptive_verification
+            and os.environ.get("VLLM_METAL_ADAPTIVE_ONLINE_ROW_COST", "0") == "1"
+        )
+        self._online_cost: _OnlineStepCostModel | None = (
+            _OnlineStepCostModel(self.row_cost) if use_online else None
         )
         self.sliding_window = int(mtp.args.sliding_window)
         self.block_size_draft = int(mtp.args.dspark_block_size)
@@ -460,6 +561,9 @@ class DSparkEmbeddedProposer:
         self._idle_zero_steps: dict[str, int] = {}
         self._cached_noise_vec: mx.array | None = None
         self._cached_pre_mix: dict[int, mx.array] = {}
+        self._bt_decode_cache: dict[
+            int, tuple[tuple[tuple[int, ...], ...], mx.array]
+        ] = {}
 
     def target_capture(self, model: Any) -> DSV41AuxCapture:
         return DSV41AuxCapture(model)
@@ -525,6 +629,7 @@ class DSparkEmbeddedProposer:
         )
 
     def release_requests(self, req_ids: set[str]) -> None:
+        self._bt_decode_cache.clear()
         for req_id in req_ids:
             self._valid_ends.pop(req_id, None)
             self._floors.pop(req_id, None)
@@ -570,6 +675,20 @@ class DSparkEmbeddedProposer:
     def _observe_verified_step(self, ctx: ProposeContext) -> None:
         if not self.adaptive_verification:
             return
+        if self._online_cost is not None:
+            import time
+
+            pure_decode = bool(ctx.decode_segments) and not bool(ctx.prefill_reqs)
+            obs_rows = sum(
+                int(getattr(seg, "num_query_tokens", 1))
+                for seg in ctx.decode_segments
+            )
+            self._online_cost.observe(
+                now_s=time.monotonic(),
+                num_reqs=len(ctx.decode_segments),
+                rows=obs_rows,
+                pure_decode=pure_decode,
+            )
         observed_dspark = False
         for segment, sampled in zip(
             ctx.decode_segments, ctx.decode_token_ids, strict=True
@@ -585,8 +704,13 @@ class DSparkEmbeddedProposer:
             if was_copy:
                 self._copy_drafter.observe(req_id, accepted, drafted_len)
             elif feats_row is not None:
-                self._estimator.observe(feats_row, accepted, drafted_len)
-                observed_dspark = True
+                req_state = ctx.request_states.get(req_id)
+                if (
+                    req_state is None
+                    or float(getattr(req_state.sampling_params, "temperature", 0.0)) == 0.0
+                ):
+                    self._estimator.observe(feats_row, accepted, drafted_len)
+                    observed_dspark = True
         if observed_dspark:
             self._estimator.maybe_refit()
 
@@ -600,25 +724,28 @@ class DSparkEmbeddedProposer:
         b = len(req_ids)
         if b == 0:
             return []
+        dead_tau = float(getattr(self, "dead_rows_tau", _DEFAULT_DEAD_ROWS_TAU))
         candidates: list[tuple[float, int]] = []
-        survivals_by_req: list[list[float]] = []
         for idx, (limit, p_row) in enumerate(zip(limits, probs, strict=True)):
             s = 1.0
-            s_list: list[float] = []
             for j in range(limit):
                 s *= float(p_row[j])
-                s_list.append(s)
+                if j > 0 and dead_tau > 0.0 and s < dead_tau:
+                    break
                 candidates.append((s, idx))
-            survivals_by_req.append(s_list)
 
         candidates.sort(key=lambda item: item[0], reverse=True)
         total_avail = len(candidates)
         c1_scale = getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
+        online_cost = getattr(self, "_online_cost", None)
+        eff_row_cost = (
+            online_cost.row_cost(b) if online_cost is not None else self.row_cost
+        )
         best_m = 0
         best_util = float(b) / _step_cost_factor(
             b,
             num_reqs=b,
-            row_cost=self.row_cost,
+            row_cost=eff_row_cost,
             k_draft=self.num_draft_tokens,
             c1_scale=c1_scale,
         )
@@ -628,7 +755,7 @@ class DSparkEmbeddedProposer:
             util = cum_gain / _step_cost_factor(
                 b + m,
                 num_reqs=b,
-                row_cost=self.row_cost,
+                row_cost=eff_row_cost,
                 k_draft=self.num_draft_tokens,
                 c1_scale=c1_scale,
             )
@@ -722,6 +849,9 @@ class DSparkEmbeddedProposer:
             if self.storage.buffers:
                 mx.async_eval(*self.storage.buffers)
             return None
+
+        if self.max_draft_b4 > 0 and len(req_ids) >= 4:
+            limits = [min(lim, self.max_draft_b4) for lim in limits]
 
         n_draft = max(limits)
 
@@ -1005,6 +1135,7 @@ class DSparkEmbeddedProposer:
         replay_starts: Sequence[int] | None = None,
     ) -> tuple[mx.array, mx.array, mx.array | None]:
         """Unified Metal paged MTP draft forward across BS=1..32."""
+        from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchLinear
         from mlx_lm.models.deepseek_v41.kernels import hc_collapse_rmsnorm
         from mlx_lm.models.deepseek_v41.layers import (
             _expand,
@@ -1063,21 +1194,73 @@ class DSparkEmbeddedProposer:
             else None
         )
         bt_by_group: dict[int, mx.array] = {}
+        bt_cache = getattr(self, "_bt_decode_cache", None)
+        if bt_cache is None:
+            bt_cache = {}
+            self._bt_decode_cache = bt_cache
         for g_idx in set(self._group_by_layer):
             tables = [blocks[g_idx] for blocks in block_ids_list]
-            max_blks = max((len(t) for t in tables), default=1)
-            padded = [list(t) + [0] * (max_blks - len(t)) for t in tables] or [[0]]
-            bt_by_group[g_idx] = mx.array(padded, dtype=mx.int32)
+            sig = tuple(tuple(t) for t in tables)
+            cached = bt_cache.get(g_idx)
+            if cached is not None and cached[0] == sig:
+                bt_by_group[g_idx] = cached[1]
+            else:
+                max_blks = max((len(t) for t in tables), default=1)
+                padded = [list(t) + [0] * (max_blks - len(t)) for t in tables] or [[0]]
+                bt_mx = mx.array(padded, dtype=mx.int32)
+                bt_cache[g_idx] = (sig, bt_mx)
+                bt_by_group[g_idx] = bt_mx
 
         ops = get_ops()
+        use_fused_hc = (
+            self.mtp.args.hc_mult == 4
+            and (self.mtp.args.hidden_size % 128) == 0
+            and streams.dtype in (mx.bfloat16, mx.float16)
+        )
+        pending_prev: tuple[mx.array, mx.array, mx.array] | None = None
+
         for m, layer in enumerate(self.mtp.layers):
-            attn_pre, attn_post, attn_comb = layer.attn_hc(streams)
-            x = hc_collapse_rmsnorm(
-                streams,
-                pre_mix,
-                layer.input_layernorm.weight,
-                eps=layer.input_layernorm.eps,
-            )
+            if use_fused_hc:
+                if pending_prev is not None:
+                    px, pp, pc = pending_prev
+                    hc1 = ops.dsv41_hc_fused(
+                        streams,
+                        pre_mix,
+                        layer.attn_hc.fn,
+                        layer.attn_hc.scale,
+                        layer.attn_hc.base,
+                        layer.input_layernorm.weight,
+                        prev_x=px,
+                        prev_post=pp,
+                        prev_comb=pc,
+                        hc_eps=float(layer.attn_hc.hc_eps),
+                        norm_eps=float(layer.input_layernorm.eps),
+                        iters=int(layer.attn_hc.iters),
+                        capture_aux=False,
+                    )
+                else:
+                    hc1 = ops.dsv41_hc_fused(
+                        streams,
+                        pre_mix,
+                        layer.attn_hc.fn,
+                        layer.attn_hc.scale,
+                        layer.attn_hc.base,
+                        layer.input_layernorm.weight,
+                        hc_eps=float(layer.attn_hc.hc_eps),
+                        norm_eps=float(layer.input_layernorm.eps),
+                        iters=int(layer.attn_hc.iters),
+                        capture_aux=False,
+                    )
+                streams, x, attn_pre, attn_post, attn_comb = hc1[:5]
+                pending_prev = None
+            else:
+                attn_pre, attn_post, attn_comb = layer.attn_hc(streams)
+                x = hc_collapse_rmsnorm(
+                    streams,
+                    pre_mix,
+                    layer.input_layernorm.weight,
+                    eps=layer.input_layernorm.eps,
+                )
             attn = layer.self_attn
 
             fused_qk = getattr(attn, "_q_a_kv_fused", None)
@@ -1130,6 +1313,10 @@ class DSparkEmbeddedProposer:
             inv_rope_mscale = getattr(attn, "_inv_rope_mscale", None)
             if inv_rope_mscale is None:
                 inv_rope_mscale = 1.0 / float(attn.rope.mscale)
+            use_grouped_oa = (
+                isinstance(attn.o_a_proj, (QuantizedSwitchLinear, SwitchLinear))
+                and "bias" not in attn.o_a_proj
+            )
             out_flat = ops.dsv41_paged_mtp_draft_mla(
                 q_roped,
                 draft_kv,
@@ -1144,29 +1331,72 @@ class DSparkEmbeddedProposer:
                 rope_scale=1.0,
                 rope_inv_mscale=inv_rope_mscale,
                 replay_starts=replay_mx,
+                out_groups=attn.o_groups if use_grouped_oa else 0,
             )
-            out_g = apply_o_a_proj(
-                attn.o_a_proj,
-                out_flat.reshape(b * block_size, attn.o_groups, -1),
-                attn._group_ids,
-            )
+            if use_grouped_oa:
+                o_a = attn.o_a_proj
+                if isinstance(o_a, QuantizedSwitchLinear):
+                    out_g = mx.quantized_matmul(
+                        out_flat,
+                        o_a["weight"],
+                        o_a["scales"],
+                        o_a.get("biases"),
+                        transpose=True,
+                        group_size=o_a.group_size,
+                        bits=o_a.bits,
+                        mode=o_a.mode,
+                        global_scale=o_a.global_scale,
+                    ).swapaxes(0, 1)
+                else:
+                    out_g = (out_flat @ o_a["weight"].swapaxes(-1, -2)).swapaxes(0, 1)
+            else:
+                out_g = apply_o_a_proj(
+                    attn.o_a_proj,
+                    out_flat.reshape(b * block_size, attn.o_groups, -1),
+                    attn._group_ids,
+                )
             h = attn.o_b_proj(out_g.reshape(b, block_size, -1))
             if attn.sharding_group is not None and attn.sharding_group.size() > 1:
                 h = mx.distributed.all_sum(h, group=attn.sharding_group)
-            streams = _expand(h, streams, attn_post, attn_comb)
-
-            ffn_pre, ffn_post, ffn_comb = layer.ffn_hc(streams)
-            h = layer.mlp(
-                hc_collapse_rmsnorm(
+            if use_fused_hc:
+                hc2 = ops.dsv41_hc_fused(
                     streams,
                     attn_pre,
+                    layer.ffn_hc.fn,
+                    layer.ffn_hc.scale,
+                    layer.ffn_hc.base,
                     layer.post_attention_layernorm.weight,
-                    eps=layer.post_attention_layernorm.eps,
-                ),
-                input_ids=None,
-            )
-            streams = _expand(h, streams, ffn_post, ffn_comb)
-            pre_mix = ffn_pre
+                    prev_x=h,
+                    prev_post=attn_post,
+                    prev_comb=attn_comb,
+                    hc_eps=float(layer.ffn_hc.hc_eps),
+                    norm_eps=float(layer.post_attention_layernorm.eps),
+                    iters=int(layer.ffn_hc.iters),
+                    capture_aux=False,
+                )
+                streams, h_mlp_in, ffn_pre, ffn_post, ffn_comb = hc2[:5]
+                h_mlp = layer.mlp(h_mlp_in, input_ids=None)
+                pending_prev = (h_mlp, ffn_post, ffn_comb)
+                pre_mix = ffn_pre
+            else:
+                streams = _expand(h, streams, attn_post, attn_comb)
+
+                ffn_pre, ffn_post, ffn_comb = layer.ffn_hc(streams)
+                h = layer.mlp(
+                    hc_collapse_rmsnorm(
+                        streams,
+                        attn_pre,
+                        layer.post_attention_layernorm.weight,
+                        eps=layer.post_attention_layernorm.eps,
+                    ),
+                    input_ids=None,
+                )
+                streams = _expand(h, streams, ffn_post, ffn_comb)
+                pre_mix = ffn_pre
+
+        if pending_prev is not None:
+            px, pp, pc = pending_prev
+            streams = ops.dsv41_hc_expand(px, streams, pp, pc)[0]
 
         head_hidden = collapse(streams, pre_mix)[:, :n_draft, :]
         hidden = mx.fast.rms_norm(
@@ -1201,26 +1431,46 @@ class DSparkEmbeddedProposer:
         margins_list: list[mx.array] = []
 
         ops = get_ops()
+        markov_head_lin = getattr(mtp.markov_head, "head", None)
+        can_fuse_markov = (
+            isinstance(markov_head_lin, nn.Linear)
+            and "bias" not in markov_head_lin
+            and markov_head_lin.weight.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        )
         if sharded_vocab:
             assert group is not None
             world, rank = group.size(), group.rank()
             local_v = target.lm_head.local_vocab_size
             offset = rank * local_v
             valid_cols = max(0, min(local_v, vocab_size - offset))
-            base_local = (
-                target.lm_head._project_local(hidden.reshape(-1, hidden.shape[-1]))
-                .reshape(b, n_draft, local_v)
-                .astype(mx.float32)
+            base_local = target.lm_head._project_local(
+                hidden.reshape(-1, hidden.shape[-1])
+            ).reshape(b, n_draft, local_v)
+            use_fused = can_fuse_markov and base_local.dtype in (
+                mx.bfloat16,
+                mx.float16,
+                mx.float32,
             )
+            if not use_fused:
+                base_local = base_local.astype(mx.float32)
             for i in range(n_draft):
                 m_emb = mtp.markov_head.embed_tokens(prev)
                 markov_embeds.append(m_emb[:, None, :])
-                step_local = base_local[:, i, :] + mtp.markov_head.bias(m_emb).astype(
-                    mx.float32
-                )
-                top2_loc = ops.dsv41_top2_argmax(
-                    step_local, vocab_offset=offset, valid_cols=valid_cols
-                )
+                if use_fused:
+                    top2_loc = ops.dsv41_markov_top2_argmax(
+                        base_local[:, i, :],
+                        m_emb,
+                        markov_head_lin.weight,
+                        vocab_offset=offset,
+                        valid_cols=valid_cols,
+                    )
+                else:
+                    step_local = base_local[:, i, :] + mtp.markov_head.bias(
+                        m_emb
+                    ).astype(mx.float32)
+                    top2_loc = ops.dsv41_top2_argmax(
+                        step_local, vocab_offset=offset, valid_cols=valid_cols
+                    )
                 gathered = mx.distributed.all_gather(top2_loc, group=group).reshape(
                     world, b, 3
                 )
@@ -1230,7 +1480,7 @@ class DSparkEmbeddedProposer:
                 margins_list.append(margin[:, None])
                 out_toks.append(prev[:, None])
         else:
-            base_logits = target.lm_head(hidden).astype(mx.float32)
+            base_logits = target.lm_head(hidden)
             if (
                 base_logits.shape[-1] != vocab_size
                 and group is not None
@@ -1244,15 +1494,31 @@ class DSparkEmbeddedProposer:
                     .transpose(1, 2, 0, 3)
                     .reshape(b, n_draft, world * local_v)
                 )[:, :, :vocab_size]
+            use_fused = (
+                can_fuse_markov
+                and base_logits.dtype in (mx.bfloat16, mx.float16, mx.float32)
+                and int(markov_head_lin.weight.shape[0]) >= vocab_size
+            )
+            if not use_fused:
+                base_logits = base_logits.astype(mx.float32)
             for i in range(n_draft):
                 m_emb = mtp.markov_head.embed_tokens(prev)
                 markov_embeds.append(m_emb[:, None, :])
-                step_logits = base_logits[:, i, :] + mtp.markov_head.bias(
-                    m_emb
-                ).astype(mx.float32)
-                top2 = ops.dsv41_top2_argmax(
-                    step_logits, vocab_offset=0, valid_cols=vocab_size
-                )
+                if use_fused:
+                    top2 = ops.dsv41_markov_top2_argmax(
+                        base_logits[:, i, :],
+                        m_emb,
+                        markov_head_lin.weight,
+                        vocab_offset=0,
+                        valid_cols=vocab_size,
+                    )
+                else:
+                    step_logits = base_logits[:, i, :] + mtp.markov_head.bias(
+                        m_emb
+                    ).astype(mx.float32)
+                    top2 = ops.dsv41_top2_argmax(
+                        step_logits, vocab_offset=0, valid_cols=vocab_size
+                    )
                 top1_val = top2[:, 0].view(mx.float32)
                 prev = top2[:, 1]
                 top2_val = top2[:, 2].view(mx.float32)
@@ -1262,11 +1528,9 @@ class DSparkEmbeddedProposer:
 
         margins_mx = mx.concatenate(margins_list, axis=1)
         markov_stack = mx.concatenate(markov_embeds, axis=1)
+        # Replicated weights + identical inputs mean every TP rank already computes
+        # identical confidence logits locally without an extra RDMA all_sum.
         conf_logits = mtp.confidence_head(head_hidden, markov_stack)
-        if group is not None and group.size() > 1:
-            if group.rank() != 0:
-                conf_logits = mx.zeros_like(conf_logits)
-            conf_logits = mx.distributed.all_sum(conf_logits, group=group)
         return mx.concatenate(out_toks, axis=1), conf_logits, margins_mx
 
 

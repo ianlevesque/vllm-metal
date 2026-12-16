@@ -585,6 +585,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("rope_scale") = 1.0f,
         nb::arg("rope_inv_mscale") = 1.0f,
         nb::arg("replay_starts").none() = nb::none(),
+        nb::arg("out_groups") = 0,
         "Fused paged Sparse MLA attention over MXFP8 window and FP4 full caches.");
 
   m.def("dsv41_paged_mtp_draft_mla", &dsv41_paged_mtp_draft_mla_fn,
@@ -597,6 +598,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("rope_scale") = 1.0f,
         nb::arg("rope_inv_mscale") = 1.0f,
         nb::arg("replay_starts").none() = nb::none(),
+        nb::arg("out_groups") = 0,
         "Bidirectional MTP draft attention over MXFP8 window history and BF16 draft block KV.");
 
   m.def("dsv41_paged_rope", &dsv41_paged_rope_fn,
@@ -615,21 +617,58 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("inds"), nb::arg("num_experts"),
         "Deterministic device-side MoE route deduplication into expert chunks <= 4.");
 
+  m.def("dsv41_moe_group_routes_indirect", &dsv41_moe_group_routes_indirect_fn,
+        nb::arg("inds"), nb::arg("num_experts"),
+        nb::arg("gu_tiles_x"), nb::arg("dn_tiles_x"),
+        "Deterministic MoE route deduplication returning an indirect dispatch buffer.");
+
   m.def("dsv41_mxfp4_moe_gate_up_swiglu", &dsv41_mxfp4_moe_gate_up_swiglu_fn,
         nb::arg("x"), nb::arg("gate_w"), nb::arg("gate_s"),
         nb::arg("up_w"), nb::arg("up_s"), nb::arg("chunk_expert"),
         nb::arg("chunk_pairs"), nb::arg("top_k"), nb::arg("limit"),
+        nb::arg("indirect_args").none() = nb::none(),
         "Expert-deduplicated MXFP4 gate+up projection with clamped SwiGLU.");
 
   m.def("dsv41_mxfp4_moe_down", &dsv41_mxfp4_moe_down_fn,
         nb::arg("inter"), nb::arg("down_w"), nb::arg("down_s"),
         nb::arg("chunk_expert"), nb::arg("chunk_pairs"),
+        nb::arg("indirect_args").none() = nb::none(),
+        nb::arg("kernel_threads") = 0,
         "Expert-deduplicated MXFP4 MoE down projection.");
 
   m.def("dsv41_moe_combine", &dsv41_moe_combine_fn,
         nb::arg("expert_out"), nb::arg("scores"), nb::arg("pair_to_out"),
         nb::arg("shared_out").none() = nb::none(),
-        "Deterministic slot-order FP32 MoE combine with optional shared output.");
+        "Deterministic slot-order MoE combine in activation dtype with optional shared output.");
+
+  m.def("dsv41_hc_fused", &dsv41_hc_fused_fn,
+        nb::arg("streams_in"), nb::arg("pre_in"), nb::arg("fn"),
+        nb::arg("scale"), nb::arg("base"), nb::arg("ln_weight"),
+        nb::arg("prev_x").none() = nb::none(),
+        nb::arg("prev_post").none() = nb::none(),
+        nb::arg("prev_comb").none() = nb::none(),
+        nb::arg("hc_eps") = 1e-6f, nb::arg("norm_eps") = 1e-6f,
+        nb::arg("iters") = 20, nb::arg("capture_aux") = false,
+        "Fused optional HC expand + collapse + RMSNorm + Split-K mix projection + Sinkhorn.");
+
+  m.def("dsv41_hc_expand", &dsv41_hc_expand_fn,
+        nb::arg("prev_x"), nb::arg("streams_in"), nb::arg("prev_post"),
+        nb::arg("prev_comb"), nb::arg("capture_aux") = false,
+        "Coalesced HyperConnection residual expand with optional aux mean capture.");
+
+  m.def("dsv41_router_gate_topk", &dsv41_router_gate_topk_fn,
+        nb::arg("x"), nb::arg("weight"), nb::arg("bias"),
+        nb::arg("bias_vl").none() = nb::none(),
+        nb::arg("input_ids").none() = nb::none(),
+        nb::arg("top_k") = 6, nb::arg("image_token_id") = -1,
+        nb::arg("score_func") = 0, nb::arg("gate_temp") = 1.0f,
+        nb::arg("norm_topk_prob") = true, nb::arg("route_scale") = 1.0f,
+        "Fused BF16/FP16-weight exact-FP32 router projection + top-k gating.");
+
+  m.def("dsv41_markov_top2_argmax", &dsv41_markov_top2_argmax_fn,
+        nb::arg("base_logits"), nb::arg("m_emb"), nb::arg("markov_weight"),
+        nb::arg("vocab_offset") = 0, nb::arg("valid_cols") = -1,
+        "Fused Markov head bias projection + base logits addition + rowwise top-2 argmax.");
 
   m.def("dsv41_paged_indexer_candidate_scores",
         &dsv41_paged_indexer_candidate_scores_fn,

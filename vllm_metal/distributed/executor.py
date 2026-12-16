@@ -41,6 +41,15 @@ _LEN_STRUCT = struct.Struct("!Q")
 _HOT_ACK_METHODS = frozenset(("execute_model", "sample_tokens"))
 
 
+def _dumps_rpc(obj: Any, *, force_cloudpickle: bool = False) -> bytes:
+    if not force_cloudpickle:
+        try:
+            return pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+        except (pickle.PicklingError, TypeError, AttributeError):
+            pass
+    return cloudpickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+
+
 def _tune_socket(sock: socket.socket) -> None:
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -316,9 +325,9 @@ class MacRDMAExecutor(Executor):
 
         ack_only = isinstance(method, str) and method in _HOT_ACK_METHODS
         remote_args, remote_kwargs = _sanitize_remote_kwargs(method, args, kwargs)
-        payload = cloudpickle.dumps(
+        payload = _dumps_rpc(
             (ack_only, method, remote_args, remote_kwargs),
-            protocol=pickle.HIGHEST_PROTOCOL,
+            force_cloudpickle=callable(method),
         )
 
         # Write RPC command to remote workers FIRST so TB5 wire transit overlaps
@@ -377,7 +386,7 @@ class MacRDMAExecutor(Executor):
     def shutdown(self) -> None:
         for sock in getattr(self, "_ordered_socks", []):
             try:
-                payload = cloudpickle.dumps(
+                payload = pickle.dumps(
                     (True, "__shutdown__", (), {}),
                     protocol=pickle.HIGHEST_PROTOCOL,
                 )
@@ -453,7 +462,7 @@ def serve_remote_worker(
                     raw = _recv_frame(sock)
                 except EOFError:
                     break
-                ack_only, method, args, kwargs = cloudpickle.loads(raw)
+                ack_only, method, args, kwargs = pickle.loads(raw)
                 if method == "__shutdown__":
                     break
                 if method == "init_worker" and "all_kwargs" in kwargs:

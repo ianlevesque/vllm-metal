@@ -255,7 +255,8 @@ array dsv41_paged_sparse_mla_fn(
     const array* full_cache = nullptr, const array* full_block_tables = nullptr,
     const array* topk_indices = nullptr, int heads_per_tg = 0,
     const array* rope_freqs = nullptr, float rope_scale = 1.0f,
-    float rope_inv_mscale = 1.0f, const array* replay_starts = nullptr);
+    float rope_inv_mscale = 1.0f, const array* replay_starts = nullptr,
+    int out_groups = 0);
 
 array dsv41_paged_mtp_draft_mla_fn(
     const array& q, const array& draft_kv, const array& sinks,
@@ -263,7 +264,7 @@ array dsv41_paged_mtp_draft_mla_fn(
     const array& context_lens, int k_draft, int sliding_window, float scale,
     int heads_per_tg = 0, const array* rope_freqs = nullptr,
     float rope_scale = 1.0f, float rope_inv_mscale = 1.0f,
-    const array* replay_starts = nullptr);
+    const array* replay_starts = nullptr, int out_groups = 0);
 
 array dsv41_paged_rope_fn(
     const array& x, const array& query_pos, const array& freqs,
@@ -277,18 +278,45 @@ array dsv41_kv_norm_rope_write_window_fn(
 std::tuple<array, array, array> dsv41_moe_group_routes_fn(
     const array& inds, int num_experts);
 
+std::tuple<array, array, array, array> dsv41_moe_group_routes_indirect_fn(
+    const array& inds, int num_experts, int gu_tiles_x, int dn_tiles_x);
+
 array dsv41_mxfp4_moe_gate_up_swiglu_fn(
     const array& x, const array& gate_w, const array& gate_s,
     const array& up_w, const array& up_s, const array& chunk_expert,
-    const array& chunk_pairs, int top_k, float limit);
+    const array& chunk_pairs, int top_k, float limit,
+    const array* indirect_args = nullptr);
 
 array dsv41_mxfp4_moe_down_fn(
     const array& inter, const array& down_w, const array& down_s,
-    const array& chunk_expert, const array& chunk_pairs);
+    const array& chunk_expert, const array& chunk_pairs,
+    const array* indirect_args = nullptr, int kernel_threads = 0);
 
 array dsv41_moe_combine_fn(
     const array& expert_out, const array& scores, const array& pair_to_out,
     const array* shared_out = nullptr);
+
+std::vector<array> dsv41_hc_fused_fn(
+    const array& streams_in, const array& pre_in, const array& fn,
+    const array& scale, const array& base, const array& ln_weight,
+    const array* prev_x = nullptr, const array* prev_post = nullptr,
+    const array* prev_comb = nullptr, float hc_eps = 1e-6f,
+    float norm_eps = 1e-6f, int iters = 20, bool capture_aux = false);
+
+std::vector<array> dsv41_hc_expand_fn(
+    const array& prev_x, const array& streams_in, const array& prev_post,
+    const array& prev_comb, bool capture_aux = false);
+
+std::pair<array, array> dsv41_router_gate_topk_fn(
+    const array& x, const array& weight, const array& bias,
+    const array* bias_vl = nullptr, const array* input_ids = nullptr,
+    int top_k = 6, int image_token_id = -1, int score_func = 0,
+    float gate_temp = 1.0f, bool norm_topk_prob = true,
+    float route_scale = 1.0f);
+
+array dsv41_markov_top2_argmax_fn(
+    const array& base_logits, const array& m_emb, const array& markov_weight,
+    int vocab_offset = 0, int valid_cols = -1);
 
 std::pair<array, array> dsv41_paged_indexer_candidate_scores_fn(
     const array& q, const array& weights, const array& full_cache,

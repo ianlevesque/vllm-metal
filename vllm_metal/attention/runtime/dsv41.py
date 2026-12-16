@@ -33,7 +33,7 @@ FULL_ENTRY_BYTES = 356
 COMPRESS_HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
 _INDEXER_SCORE_CHUNK_ROWS = 1024
-_MOE_CUSTOM_MAX_TOKENS = 24
+_MOE_CUSTOM_MAX_TOKENS = 80
 _MOE_CUSTOM_MAX_ROUTES = 512
 _MOE_CUSTOM_MAX_EXPERTS = 512
 
@@ -267,6 +267,22 @@ class _PagedTextModel(nn.Module):
             mx.array(keep_rows_np, dtype=mx.int32) if ced_compact else None
         )
         active_inputs = inputs
+        use_fused_hc = (
+            args.hc_mult == 4
+            and args.hidden_size > 0
+            and (args.hidden_size % 128) == 0
+            and h.dtype in (mx.bfloat16, mx.float16)
+        )
+        ops = get_ops() if use_fused_hc else None
+        pending_prev: tuple[mx.array, mx.array, mx.array] | None = None
+
+        def _flush_pending() -> None:
+            nonlocal streams, pending_prev
+            if pending_prev is not None:
+                assert ops is not None
+                px, pp, pc = pending_prev
+                streams = ops.dsv41_hc_expand(px, streams, pp, pc)[0]
+                pending_prev = None
 
         runtime.exit_compacted_decoder()
         try:
@@ -274,6 +290,7 @@ class _PagedTextModel(nn.Module):
                 if ced_start is not None and layer.layer_idx == ced_start and (
                     ced_skip_all or ced_compact
                 ):
+                    _flush_pending()
                     if (
                         layer.engram is not None
                         and inputs is not None
@@ -321,17 +338,102 @@ class _PagedTextModel(nn.Module):
                     dummy_window_idx = mx.zeros((batch, k_len, 0), dtype=mx.int32)
                     runtime.enter_compacted_decoder(keep_rows_np)
 
-                streams, pre_mix = layer(
-                    streams,
-                    pre_mix,
-                    start_pos=0,
-                    window_idx=dummy_window_idx,
-                    cache=step_cache,
-                    shared=shared,
-                    input_ids=active_inputs,
-                    token_map=inner._engram_token_map,
-                    aux_out=captured_aux if layer.layer_idx in target_aux else None,
-                )
+                if use_fused_hc:
+                    assert ops is not None
+                    if (
+                        layer.engram is not None
+                        and active_inputs is not None
+                        and inner._engram_token_map is not None
+                    ):
+                        _flush_pending()
+                        streams = layer.engram(
+                            streams,
+                            active_inputs,
+                            step_cache,
+                            token_map=inner._engram_token_map,
+                        )
+
+                    want_aux = layer.layer_idx in target_aux
+                    if pending_prev is not None:
+                        px, pp, pc = pending_prev
+                        hc1 = ops.dsv41_hc_fused(
+                            streams,
+                            pre_mix,
+                            layer.attn_hc.fn,
+                            layer.attn_hc.scale,
+                            layer.attn_hc.base,
+                            layer.input_layernorm.weight,
+                            prev_x=px,
+                            prev_post=pp,
+                            prev_comb=pc,
+                            hc_eps=float(layer.attn_hc.hc_eps),
+                            norm_eps=float(layer.input_layernorm.eps),
+                            iters=int(layer.attn_hc.iters),
+                            capture_aux=want_aux,
+                        )
+                    else:
+                        hc1 = ops.dsv41_hc_fused(
+                            streams,
+                            pre_mix,
+                            layer.attn_hc.fn,
+                            layer.attn_hc.scale,
+                            layer.attn_hc.base,
+                            layer.input_layernorm.weight,
+                            hc_eps=float(layer.attn_hc.hc_eps),
+                            norm_eps=float(layer.input_layernorm.eps),
+                            iters=int(layer.attn_hc.iters),
+                            capture_aux=want_aux,
+                        )
+                    streams, h_attn_in, attn_pre, attn_post, attn_comb = hc1[:5]
+                    pending_prev = None
+                    if want_aux:
+                        captured_aux.append(hc1[5])
+
+                    h_attn = layer.self_attn(
+                        h_attn_in,
+                        start_pos=0,
+                        window_idx=dummy_window_idx,
+                        cache=step_cache,
+                        shared=shared,
+                    )
+                    hc2 = ops.dsv41_hc_fused(
+                        streams,
+                        attn_pre,
+                        layer.ffn_hc.fn,
+                        layer.ffn_hc.scale,
+                        layer.ffn_hc.base,
+                        layer.post_attention_layernorm.weight,
+                        prev_x=h_attn,
+                        prev_post=attn_post,
+                        prev_comb=attn_comb,
+                        hc_eps=float(layer.ffn_hc.hc_eps),
+                        norm_eps=float(layer.post_attention_layernorm.eps),
+                        iters=int(layer.ffn_hc.iters),
+                        capture_aux=False,
+                    )
+                    streams, h_ffn_in, ffn_pre, ffn_post, ffn_comb = hc2[:5]
+                    h_ffn = layer.mlp(h_ffn_in, input_ids=active_inputs)
+                    pending_prev = (h_ffn, ffn_post, ffn_comb)
+                    pre_mix = ffn_pre
+                    if (
+                        int(streams.shape[1]) <= 80
+                        and not ced_skip_all
+                        and layer.layer_idx in (3, 15, 27)
+                    ):
+                        mx.async_eval(streams, pre_mix, h_ffn, ffn_post, ffn_comb)
+                else:
+                    streams, pre_mix = layer(
+                        streams,
+                        pre_mix,
+                        start_pos=0,
+                        window_idx=dummy_window_idx,
+                        cache=step_cache,
+                        shared=shared,
+                        input_ids=active_inputs,
+                        token_map=inner._engram_token_map,
+                        aux_out=captured_aux if layer.layer_idx in target_aux else None,
+                    )
+            _flush_pending()
         finally:
             runtime.exit_compacted_decoder()
 
@@ -374,24 +476,80 @@ class _PagedMoE(nn.Module):
                 raise
             return getattr(self["inner"], name)
 
+    def _route_gate(
+        self, flat: mx.array, input_ids: mx.array | None
+    ) -> tuple[mx.array, mx.array]:
+        gate = self.inner.gate
+        num_experts = int(gate.weight.shape[0])
+        top_k = int(gate.top_k)
+        in_dim = int(flat.shape[1])
+        if (
+            flat.dtype in (mx.bfloat16, mx.float16)
+            and gate.weight.dtype in (mx.bfloat16, mx.float16, mx.float32)
+            and 1 <= num_experts <= _MOE_CUSTOM_MAX_EXPERTS
+            and 1 <= top_k <= min(8, num_experts)
+            and (in_dim % 8) == 0
+        ):
+            sf = str(gate.score_func)
+            score_fn_id = 0 if sf == "sigmoid" else (1 if sf == "softmax" else 2)
+            bias_vl = getattr(gate, "bias_vl", None)
+            img_id = getattr(gate, "image_token_id", None)
+            has_vl = (
+                bias_vl is not None
+                and input_ids is not None
+                and img_id is not None
+                and int(img_id) >= 0
+            )
+            return get_ops().dsv41_router_gate_topk(
+                flat,
+                gate.weight,
+                gate.e_score_correction_bias,
+                bias_vl=bias_vl if has_vl else None,
+                input_ids=input_ids.reshape(-1) if has_vl else None,
+                top_k=top_k,
+                image_token_id=int(img_id if img_id is not None else -1),
+                score_func=score_fn_id,
+                gate_temp=float(gate.gate_temp),
+                norm_topk_prob=bool(gate.norm_topk_prob),
+                route_scale=float(gate.route_scale),
+            )
+        return gate(flat, input_ids=input_ids)
+
     def __call__(
         self, x: mx.array, input_ids: mx.array | None = None
     ) -> mx.array:
         inner = self.inner
         shape = x.shape
         t_tokens = int(np.prod(shape[:-1])) if len(shape) > 1 else 1
-        if t_tokens <= 0 or t_tokens > _MOE_CUSTOM_MAX_TOKENS:
-            return inner(x, input_ids=input_ids)
-
         _, l_mod, m_mod = _dsv41_mlx_modules()
         experts = getattr(inner, "experts", None)
         if type(experts) is not l_mod.Experts or not hasattr(experts, "switch_mlp"):
             return inner(x, input_ids=input_ids)
+
+        in_dim = int(inner.dim)
+        flat = x.reshape(-1, in_dim)
         switch_mlp = experts.switch_mlp
         gp = getattr(switch_mlp, "gate_proj", None)
         up = getattr(switch_mlp, "up_proj", None)
         dp = getattr(switch_mlp, "down_proj", None)
         qswitch_cls = m_mod.QuantizedSwitchLinear
+
+        def _fallback_with_fused_router() -> mx.array:
+            indices, weights = self._route_gate(flat, input_ids)
+            routed = switch_mlp(flat, indices)
+            shared_out = inner.shared_experts(flat)
+            out = (
+                l_mod._moe_combine_with_shared(routed, weights, shared_out)
+                .reshape(shape)
+                .astype(x.dtype)
+            )
+            if inner.sharding_group is not None and inner.sharding_group.size() > 1:
+                out = mx.distributed.all_sum(out, group=inner.sharding_group)
+            return out
+
+        if t_tokens <= 0 or t_tokens > _MOE_CUSTOM_MAX_TOKENS:
+            return _fallback_with_fused_router()
+
         if not (
             isinstance(gp, qswitch_cls)
             and isinstance(up, qswitch_cls)
@@ -412,11 +570,10 @@ class _PagedMoE(nn.Module):
             and up.global_scale is None
             and dp.global_scale is None
         ):
-            return inner(x, input_ids=input_ids)
+            return _fallback_with_fused_router()
 
         num_experts = int(gp["weight"].shape[0])
         top_k = int(inner.gate.top_k)
-        in_dim = int(inner.dim)
         inter_dim = int(gp["weight"].shape[1])
         if (
             t_tokens * top_k > _MOE_CUSTOM_MAX_ROUTES
@@ -424,14 +581,21 @@ class _PagedMoE(nn.Module):
             or (in_dim % 32) != 0
             or (inter_dim % 32) != 0
         ):
-            return inner(x, input_ids=input_ids)
+            return _fallback_with_fused_router()
 
-        flat = x.reshape(-1, in_dim)
-        indices, weights = inner.gate(flat, input_ids=input_ids)
+        indices, weights = self._route_gate(flat, input_ids)
         limit = float(getattr(switch_mlp.activation, "limit", 0.0))
 
         ops = get_ops()
-        c_exp, c_pairs, p_to_out = ops.dsv41_moe_group_routes(indices, num_experts)
+        use_gu_256 = t_tokens >= 2
+        use_dn_256 = t_tokens >= 2 and inter_dim <= 1152 and (inter_dim % 128) == 0
+        gu_tiles_x = (inter_dim + 31) // 32 if use_gu_256 else (inter_dim + 7) // 8
+        dn_tiles_x = (in_dim + 63) // 64 if use_dn_256 else (in_dim + 7) // 8
+        dn_threads = 256 if use_dn_256 else 64
+
+        c_exp, c_pairs, p_to_out, indirect_args = ops.dsv41_moe_group_routes_indirect(
+            indices, num_experts, gu_tiles_x, dn_tiles_x
+        )
         inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
             flat,
             gp["weight"],
@@ -442,6 +606,7 @@ class _PagedMoE(nn.Module):
             c_pairs,
             top_k,
             limit,
+            indirect_args=indirect_args,
         )
         expert_out = ops.dsv41_mxfp4_moe_down(
             inter,
@@ -449,6 +614,8 @@ class _PagedMoE(nn.Module):
             dp["scales"],
             c_exp,
             c_pairs,
+            indirect_args=indirect_args,
+            kernel_threads=dn_threads,
         )
         shared_out = inner.shared_experts(flat)
         out = ops.dsv41_moe_combine(
@@ -456,7 +623,7 @@ class _PagedMoE(nn.Module):
             weights,
             p_to_out,
             shared_out=shared_out,
-        ).reshape(shape).astype(x.dtype)
+        ).reshape(shape)
         if inner.sharding_group is not None and inner.sharding_group.size() > 1:
             out = mx.distributed.all_sum(out, group=inner.sharding_group)
         return out
@@ -597,6 +764,11 @@ class _PagedAttention(nn.Module):
         inv_rope_mscale = getattr(attn, "_inv_rope_mscale", None)
         if inv_rope_mscale is None:
             inv_rope_mscale = 1.0 / rope_mscale
+        _, l_mod, m_mod = _dsv41_mlx_modules()
+        use_grouped_oa = (
+            isinstance(attn.o_a_proj, (m_mod.QuantizedSwitchLinear, m_mod.SwitchLinear))
+            and "bias" not in attn.o_a_proj
+        )
         out = ops.dsv41_paged_sparse_mla(
             q,
             sinks_f32,
@@ -613,12 +785,30 @@ class _PagedAttention(nn.Module):
             rope_scale=rope_scale,
             rope_inv_mscale=inv_rope_mscale,
             replay_starts=replay_starts,
-        ).astype(x_2d.dtype)
-        out_grouped = l_mod.apply_o_a_proj(
-            attn.o_a_proj,
-            out.reshape(t_count, attn.o_groups, -1),
-            attn._group_ids,
+            out_groups=attn.o_groups if use_grouped_oa else 0,
         )
+        if use_grouped_oa:
+            o_a = attn.o_a_proj
+            if isinstance(o_a, m_mod.QuantizedSwitchLinear):
+                out_grouped = mx.quantized_matmul(
+                    out,
+                    o_a["weight"],
+                    o_a["scales"],
+                    o_a.get("biases"),
+                    transpose=True,
+                    group_size=o_a.group_size,
+                    bits=o_a.bits,
+                    mode=o_a.mode,
+                    global_scale=o_a.global_scale,
+                ).swapaxes(0, 1)
+            else:
+                out_grouped = (out @ o_a["weight"].swapaxes(-1, -2)).swapaxes(0, 1)
+        else:
+            out_grouped = l_mod.apply_o_a_proj(
+                attn.o_a_proj,
+                out.astype(x_2d.dtype).reshape(t_count, attn.o_groups, -1),
+                attn._group_ids,
+            )
         result = attn.o_b_proj(out_grouped.reshape(1, t_count, -1))
         if attn.sharding_group is not None and attn.sharding_group.size() > 1:
             result = mx.distributed.all_sum(result, group=attn.sharding_group)
@@ -1044,6 +1234,9 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
         self._compacted_keep_idx: np.ndarray | None = None
         self._compacted_token_meta: tuple[mx.array, mx.array, int, int | None] | None = None
         self._compacted_group_cache: dict[int, tuple[mx.array, mx.array]] = {}
+        self._bt_decode_cache: dict[
+            int, tuple[tuple[tuple[int, ...], ...], mx.array]
+        ] = {}
 
     def initialize_from_config(self, config: KVCacheConfig) -> None:
         self.storage = KVCacheStorage(config)
@@ -1164,11 +1357,18 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
         group = ctx.kv_groups[group_idx]
         spans = ctx.request_spans
         req_tables = [group.block_tables[seg_idx] for seg_idx, _, _, _ in spans]
-        max_blocks = max((len(t) for t in req_tables), default=1)
-        padded = [
-            list(t) + [0] * (max_blocks - len(t))
-            for t in req_tables
-        ] or [[0]]
+        bt_sig = tuple(tuple(t) for t in req_tables)
+        cached_bt = self._bt_decode_cache.get(group_idx)
+        if cached_bt is not None and cached_bt[0] == bt_sig:
+            bt_mx = cached_bt[1]
+        else:
+            max_blocks = max((len(t) for t in req_tables), default=1)
+            padded = [
+                list(t) + [0] * (max_blocks - len(t))
+                for t in req_tables
+            ] or [[0]]
+            bt_mx = mx.array(padded, dtype=mx.int32)
+            self._bt_decode_cache[group_idx] = (bt_sig, bt_mx)
         slots_np = np.asarray(group.slot_mapping, dtype=np.int32)
         if group_idx in self._prefix_cacheable_win_groups and any(
             h > 0 for h in self._step_prefix_hit_ends
@@ -1186,7 +1386,7 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
             slots_np = masked
         return (
             mx.array(slots_np, dtype=mx.int32),
-            mx.array(padded, dtype=mx.int32),
+            bt_mx,
         )
 
     def _resolve_ced_keep_rows(
@@ -1408,6 +1608,7 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
     def release_requests(self, req_ids: set[str]) -> None:
         if not req_ids:
             return
+        self._bt_decode_cache.clear()
         for key in [k for k in self._even_proj_by_req if k[1] in req_ids]:
             self._even_proj_by_req.pop(key, None)
 

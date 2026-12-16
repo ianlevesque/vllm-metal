@@ -227,7 +227,8 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
       bool has_rope_inv,
       float rope_scale,
       float rope_inv_mscale,
-      bool has_replay_starts)
+      bool has_replay_starts,
+      int out_groups)
       : UnaryPrimitive(stream),
         sliding_window_(sliding_window),
         full_entries_per_block_(full_entries_per_block),
@@ -237,7 +238,8 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
         has_rope_inv_(has_rope_inv),
         rope_scale_(rope_scale),
         rope_inv_mscale_(rope_inv_mscale),
-        has_replay_starts_(has_replay_starts) {}
+        has_replay_starts_(has_replay_starts),
+        out_groups_(out_groups) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("DSV41PagedSparseMLA only supports GPU");
@@ -313,6 +315,8 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
     enc.set_bytes(rope_inv_mscale_, 24);
     enc.set_input_array(replay_starts, 25);
     enc.set_bytes(has_replay_starts_i, 26);
+    enc.set_bytes(out_groups_, 27);
+    enc.set_bytes(total_tokens, 28);
 
     enc.dispatch_threadgroups(
         MTL::Size::Make(num_heads / heads_per_tg_, total_tokens, 1),
@@ -330,7 +334,8 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
         rhs->has_rope_inv_ == has_rope_inv_ &&
         rhs->rope_scale_ == rope_scale_ &&
         rhs->rope_inv_mscale_ == rope_inv_mscale_ &&
-        rhs->has_replay_starts_ == has_replay_starts_;
+        rhs->has_replay_starts_ == has_replay_starts_ &&
+        rhs->out_groups_ == out_groups_;
   }
 
  private:
@@ -343,6 +348,7 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
   float rope_scale_;
   float rope_inv_mscale_;
   bool has_replay_starts_;
+  int out_groups_;
 };
 
 class DSV41PagedMTPDraftMLAPrimitive : public UnaryPrimitive {
@@ -356,7 +362,8 @@ class DSV41PagedMTPDraftMLAPrimitive : public UnaryPrimitive {
       bool has_rope_inv,
       float rope_scale,
       float rope_inv_mscale,
-      bool has_replay_starts)
+      bool has_replay_starts,
+      int out_groups)
       : UnaryPrimitive(stream),
         k_draft_(k_draft),
         sliding_window_(sliding_window),
@@ -365,7 +372,8 @@ class DSV41PagedMTPDraftMLAPrimitive : public UnaryPrimitive {
         has_rope_inv_(has_rope_inv),
         rope_scale_(rope_scale),
         rope_inv_mscale_(rope_inv_mscale),
-        has_replay_starts_(has_replay_starts) {}
+        has_replay_starts_(has_replay_starts),
+        out_groups_(out_groups) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("DSV41PagedMTPDraftMLA only supports GPU");
@@ -426,6 +434,8 @@ class DSV41PagedMTPDraftMLAPrimitive : public UnaryPrimitive {
     enc.set_bytes(rope_scale_, 18);
     enc.set_bytes(rope_inv_mscale_, 19);
     enc.set_bytes(has_replay_starts_i, 20);
+    enc.set_bytes(out_groups_, 21);
+    enc.set_bytes(total_tokens, 22);
 
     enc.dispatch_threadgroups(
         MTL::Size::Make(num_heads / heads_per_tg_, total_tokens, 1),
@@ -442,7 +452,8 @@ class DSV41PagedMTPDraftMLAPrimitive : public UnaryPrimitive {
         rhs->has_rope_inv_ == has_rope_inv_ &&
         rhs->rope_scale_ == rope_scale_ &&
         rhs->rope_inv_mscale_ == rope_inv_mscale_ &&
-        rhs->has_replay_starts_ == has_replay_starts_;
+        rhs->has_replay_starts_ == has_replay_starts_ &&
+        rhs->out_groups_ == out_groups_;
   }
 
  private:
@@ -454,6 +465,7 @@ class DSV41PagedMTPDraftMLAPrimitive : public UnaryPrimitive {
   float rope_scale_;
   float rope_inv_mscale_;
   bool has_replay_starts_;
+  int out_groups_;
 };
 
 class DSV41PagedRopePrimitive : public UnaryPrimitive {
@@ -593,8 +605,19 @@ class DSV41KvNormRopeWriteWindowPrimitive : public UnaryPrimitive {
 
 class DSV41MoeGroupRoutesPrimitive : public Primitive {
  public:
-  DSV41MoeGroupRoutesPrimitive(Stream stream, int p, int num_experts)
-      : Primitive(stream), p_(p), num_experts_(num_experts) {}
+  DSV41MoeGroupRoutesPrimitive(
+      Stream stream,
+      int p,
+      int num_experts,
+      bool write_indirect = false,
+      int gu_tiles_x = 0,
+      int dn_tiles_x = 0)
+      : Primitive(stream),
+        p_(p),
+        num_experts_(num_experts),
+        write_indirect_(write_indirect),
+        gu_tiles_x_(gu_tiles_x),
+        dn_tiles_x_(dn_tiles_x) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("DSV41MoeGroupRoutes only supports GPU");
@@ -613,6 +636,7 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
     auto* kernel = d.get_kernel(
         "dsv41_moe_group_routes", lib, "dsv41_moe_group_routes", {});
 
+    const int write_indirect_i = write_indirect_ ? 1 : 0;
     auto& enc = metal::get_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
     enc.set_output_array(outputs[0], 0);
@@ -621,6 +645,14 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
     enc.set_input_array(inputs[0], 3);
     enc.set_bytes(p_, 4);
     enc.set_bytes(num_experts_, 5);
+    if (write_indirect_) {
+      enc.set_output_array(outputs[3], 6);
+    } else {
+      enc.set_input_array(inputs[0], 6);
+    }
+    enc.set_bytes(gu_tiles_x_, 7);
+    enc.set_bytes(dn_tiles_x_, 8);
+    enc.set_bytes(write_indirect_i, 9);
     enc.dispatch_threadgroups(
         MTL::Size::Make(1, 1, 1),
         MTL::Size::Make(512, 1, 1));
@@ -630,18 +662,28 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
 
   bool is_equivalent(const Primitive& other) const override {
     auto* rhs = dynamic_cast<const DSV41MoeGroupRoutesPrimitive*>(&other);
-    return rhs && rhs->p_ == p_ && rhs->num_experts_ == num_experts_;
+    return rhs && rhs->p_ == p_ && rhs->num_experts_ == num_experts_ &&
+        rhs->write_indirect_ == write_indirect_ &&
+        rhs->gu_tiles_x_ == gu_tiles_x_ &&
+        rhs->dn_tiles_x_ == dn_tiles_x_;
   }
 
  private:
   int p_;
   int num_experts_;
+  bool write_indirect_;
+  int gu_tiles_x_;
+  int dn_tiles_x_;
 };
 
 class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
  public:
-  DSV41Mxfp4MoeGateUpSwigluPrimitive(Stream stream, int top_k, float limit)
-      : UnaryPrimitive(stream), top_k_(top_k), limit_(limit) {}
+  DSV41Mxfp4MoeGateUpSwigluPrimitive(
+      Stream stream, int top_k, float limit, bool has_indirect)
+      : UnaryPrimitive(stream),
+        top_k_(top_k),
+        limit_(limit),
+        has_indirect_(has_indirect) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("DSV41Mxfp4MoeGateUpSwiglu only supports GPU");
@@ -658,16 +700,20 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
     const array& chunk_pairs = inputs[6];
 
     const int p = static_cast<int>(chunk_expert.shape(0));
-    if (p == 0) {
+    if (p == 0 || x.shape(0) == 0) {
       return;
     }
     const int k = static_cast<int>(x.shape(1));
     const int n = static_cast<int>(gate_w.shape(1));
+    const bool use_tg256 = static_cast<int>(x.shape(0)) >= 2;
 
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string kname =
-        "dsv41_mxfp4_moe_gate_up_swiglu_" + dsv41_kernel_suffix(x.dtype());
+        std::string(use_tg256
+                        ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_"
+                        : "dsv41_mxfp4_moe_gate_up_swiglu_") +
+        dsv41_kernel_suffix(x.dtype());
     auto* lib = d.get_library("paged_mla_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
 
@@ -686,27 +732,39 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
     enc.set_bytes(top_k_, 10);
     enc.set_bytes(limit_, 11);
 
-    const int tiles_x = (n + 7) / 8;
-    enc.dispatch_threadgroups(
-        MTL::Size::Make(tiles_x, p, 1),
-        MTL::Size::Make(64, 1, 1));
+    const int threads = use_tg256 ? 256 : 64;
+    if (has_indirect_) {
+      const array& indirect_args = inputs[7];
+      enc.dispatch_threadgroups(
+          indirect_args, 0, MTL::Size::Make(threads, 1, 1));
+    } else {
+      const int tiles_x = use_tg256 ? ((n + 31) / 32) : ((n + 7) / 8);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(tiles_x, p, 1),
+          MTL::Size::Make(threads, 1, 1));
+    }
   }
 
   const char* name() const override { return "DSV41Mxfp4MoeGateUpSwiglu"; }
 
   bool is_equivalent(const Primitive& other) const override {
     auto* rhs = dynamic_cast<const DSV41Mxfp4MoeGateUpSwigluPrimitive*>(&other);
-    return rhs && rhs->top_k_ == top_k_ && rhs->limit_ == limit_;
+    return rhs && rhs->top_k_ == top_k_ && rhs->limit_ == limit_ &&
+        rhs->has_indirect_ == has_indirect_;
   }
 
  private:
   int top_k_;
   float limit_;
+  bool has_indirect_;
 };
 
 class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
  public:
-  explicit DSV41Mxfp4MoeDownPrimitive(Stream stream) : UnaryPrimitive(stream) {}
+  DSV41Mxfp4MoeDownPrimitive(Stream stream, bool has_indirect, int kernel_threads)
+      : UnaryPrimitive(stream),
+        has_indirect_(has_indirect),
+        kernel_threads_(kernel_threads) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("DSV41Mxfp4MoeDown only supports GPU");
@@ -726,11 +784,17 @@ class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
     }
     const int k = static_cast<int>(inter.shape(1));
     const int n = static_cast<int>(down_w.shape(1));
+    const bool use_tg256 =
+        (kernel_threads_ == 256) ||
+        (kernel_threads_ == 0 && p >= 12 && k <= 1152 && (k % 128) == 0);
 
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string kname =
-        "dsv41_mxfp4_moe_down_" + dsv41_kernel_suffix(inter.dtype());
+        std::string(use_tg256
+                        ? "dsv41_mxfp4_moe_down_tg256_"
+                        : "dsv41_mxfp4_moe_down_") +
+        dsv41_kernel_suffix(inter.dtype());
     auto* lib = d.get_library("paged_mla_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
 
@@ -745,13 +809,30 @@ class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
     enc.set_bytes(k, 6);
     enc.set_bytes(n, 7);
 
-    const int tiles_x = (n + 7) / 8;
-    enc.dispatch_threadgroups(
-        MTL::Size::Make(tiles_x, p, 1),
-        MTL::Size::Make(64, 1, 1));
+    const int threads = use_tg256 ? 256 : 64;
+    if (has_indirect_) {
+      const array& indirect_args = inputs[5];
+      enc.dispatch_threadgroups(
+          indirect_args, 12, MTL::Size::Make(threads, 1, 1));
+    } else {
+      const int tiles_x = use_tg256 ? ((n + 63) / 64) : ((n + 7) / 8);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(tiles_x, p, 1),
+          MTL::Size::Make(threads, 1, 1));
+    }
   }
 
   const char* name() const override { return "DSV41Mxfp4MoeDown"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41Mxfp4MoeDownPrimitive*>(&other);
+    return rhs && rhs->has_indirect_ == has_indirect_ &&
+        rhs->kernel_threads_ == kernel_threads_;
+  }
+
+ private:
+  bool has_indirect_;
+  int kernel_threads_;
 };
 
 class DSV41MoeCombinePrimitive : public UnaryPrimitive {
@@ -1075,6 +1156,398 @@ class DSV41Top2ArgmaxPrimitive : public UnaryPrimitive {
   int vocab_offset_;
 };
 
+static array make_dsv41_temp(
+    metal::CommandEncoder& enc, Shape shape, Dtype dtype) {
+  array a(std::move(shape), dtype, nullptr, {});
+  a.set_data(allocator::malloc(a.nbytes()));
+  enc.add_temporary(a);
+  return a;
+}
+
+class DSV41HcFusedPrimitive : public Primitive {
+ public:
+  DSV41HcFusedPrimitive(
+      Stream stream,
+      bool has_prev,
+      float hc_eps,
+      float norm_eps,
+      int iters,
+      bool capture_aux)
+      : Primitive(stream),
+        has_prev_(has_prev),
+        hc_eps_(hc_eps),
+        norm_eps_(norm_eps),
+        iters_(iters),
+        capture_aux_(capture_aux) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("DSV41HcFused only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    for (auto& o : outputs) {
+      o.set_data(allocator::malloc(o.nbytes()));
+    }
+    const array& streams_in = inputs[0];
+    const array& pre_in = inputs[1];
+    const array& fn = inputs[2];
+    const array& scale = inputs[3];
+    const array& base = inputs[4];
+    const array& ln_weight = inputs[5];
+    const array& prev_x = has_prev_ ? inputs[6] : streams_in;
+    const array& prev_post = has_prev_ ? inputs[7] : pre_in;
+    const array& prev_comb = has_prev_ ? inputs[8] : fn;
+
+    const int h_dim = static_cast<int>(streams_in.shape(-1));
+    const int t_toks = static_cast<int>(streams_in.size() / (4 * h_dim));
+    if (t_toks == 0 || h_dim == 0) {
+      return;
+    }
+    const int splits = h_dim / 64;
+    const int has_prev_i = has_prev_ ? 1 : 0;
+    const int capture_aux_i = capture_aux_ ? 1 : 0;
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    const std::string t_suffix = dsv41_kernel_suffix(streams_in.dtype());
+    const std::string w_suffix = dsv41_kernel_suffix(ln_weight.dtype(), true);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* k_p1 = d.get_kernel(
+        "dsv41_hc_split_part1_" + t_suffix, lib,
+        "dsv41_hc_split_part1_" + t_suffix, {});
+    auto* k_p2 = d.get_kernel(
+        "dsv41_hc_finalize_part2_" + t_suffix + "_" + w_suffix, lib,
+        "dsv41_hc_finalize_part2_" + t_suffix + "_" + w_suffix, {});
+
+    auto& enc = metal::get_command_encoder(s);
+    array collapsed_tmp = make_dsv41_temp(enc, {t_toks, h_dim}, streams_in.dtype());
+    array raw_part = make_dsv41_temp(enc, {t_toks, 24, splits}, float32);
+    array sq_streams_part = make_dsv41_temp(enc, {t_toks, splits}, float32);
+    array sq_col_part = make_dsv41_temp(enc, {t_toks, splits}, float32);
+
+    enc.set_compute_pipeline_state(k_p1);
+    enc.set_output_array(outputs[0], 0);
+    enc.set_output_array(collapsed_tmp, 1);
+    enc.set_output_array(raw_part, 2);
+    enc.set_output_array(sq_streams_part, 3);
+    enc.set_output_array(sq_col_part, 4);
+    if (capture_aux_) {
+      enc.set_output_array(outputs[5], 5);
+    } else {
+      enc.set_input_array(streams_in, 5);
+    }
+    enc.set_input_array(streams_in, 6);
+    enc.set_input_array(pre_in, 7);
+    enc.set_input_array(fn, 8);
+    enc.set_input_array(prev_x, 9);
+    enc.set_input_array(prev_post, 10);
+    enc.set_input_array(prev_comb, 11);
+    enc.set_bytes(t_toks, 12);
+    enc.set_bytes(h_dim, 13);
+    enc.set_bytes(splits, 14);
+    enc.set_bytes(has_prev_i, 15);
+    enc.set_bytes(capture_aux_i, 16);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(splits, (t_toks + 3) / 4, 1),
+        MTL::Size::Make(256, 1, 1));
+
+    enc.set_compute_pipeline_state(k_p2);
+    enc.set_output_array(outputs[1], 0);
+    enc.set_output_array(outputs[2], 1);
+    enc.set_output_array(outputs[3], 2);
+    enc.set_output_array(outputs[4], 3);
+    enc.set_input_array(collapsed_tmp, 4);
+    enc.set_input_array(raw_part, 5);
+    enc.set_input_array(sq_streams_part, 6);
+    enc.set_input_array(sq_col_part, 7);
+    enc.set_input_array(scale, 8);
+    enc.set_input_array(base, 9);
+    enc.set_input_array(ln_weight, 10);
+    enc.set_bytes(h_dim, 11);
+    enc.set_bytes(splits, 12);
+    enc.set_bytes(hc_eps_, 13);
+    enc.set_bytes(norm_eps_, 14);
+    enc.set_bytes(iters_, 15);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(1 + (h_dim + 255) / 256, t_toks, 1),
+        MTL::Size::Make(256, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41HcFused"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41HcFusedPrimitive*>(&other);
+    return rhs && rhs->has_prev_ == has_prev_ && rhs->hc_eps_ == hc_eps_ &&
+        rhs->norm_eps_ == norm_eps_ && rhs->iters_ == iters_ &&
+        rhs->capture_aux_ == capture_aux_;
+  }
+
+ private:
+  bool has_prev_;
+  float hc_eps_;
+  float norm_eps_;
+  int iters_;
+  bool capture_aux_;
+};
+
+class DSV41HcExpandPrimitive : public Primitive {
+ public:
+  DSV41HcExpandPrimitive(Stream stream, bool capture_aux)
+      : Primitive(stream), capture_aux_(capture_aux) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("DSV41HcExpand only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    for (auto& o : outputs) {
+      o.set_data(allocator::malloc(o.nbytes()));
+    }
+    const array& prev_x = inputs[0];
+    const array& streams_in = inputs[1];
+    const array& prev_post = inputs[2];
+    const array& prev_comb = inputs[3];
+
+    const int h_dim = static_cast<int>(streams_in.shape(-1));
+    const int t_toks = static_cast<int>(streams_in.size() / (4 * h_dim));
+    if (t_toks == 0 || h_dim == 0) {
+      return;
+    }
+    const int capture_aux_i = capture_aux_ ? 1 : 0;
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    const std::string kname =
+        "dsv41_hc_expand_" + dsv41_kernel_suffix(streams_in.dtype());
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* kernel = d.get_kernel(kname, lib, kname, {});
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(outputs[0], 0);
+    if (capture_aux_) {
+      enc.set_output_array(outputs[1], 1);
+    } else {
+      enc.set_input_array(prev_x, 1);
+    }
+    enc.set_input_array(prev_x, 2);
+    enc.set_input_array(streams_in, 3);
+    enc.set_input_array(prev_post, 4);
+    enc.set_input_array(prev_comb, 5);
+    enc.set_bytes(h_dim, 6);
+    enc.set_bytes(capture_aux_i, 7);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make((h_dim + 255) / 256, t_toks, 1),
+        MTL::Size::Make(256, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41HcExpand"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41HcExpandPrimitive*>(&other);
+    return rhs && rhs->capture_aux_ == capture_aux_;
+  }
+
+ private:
+  bool capture_aux_;
+};
+
+class DSV41RouterGateTopkPrimitive : public Primitive {
+ public:
+  DSV41RouterGateTopkPrimitive(
+      Stream stream,
+      int top_k,
+      int image_token_id,
+      int score_func,
+      float gate_temp,
+      bool norm_topk_prob,
+      float route_scale,
+      bool use_vl)
+      : Primitive(stream),
+        top_k_(top_k),
+        image_token_id_(image_token_id),
+        score_func_(score_func),
+        gate_temp_(gate_temp),
+        norm_topk_prob_(norm_topk_prob),
+        route_scale_(route_scale),
+        use_vl_(use_vl) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("DSV41RouterGateTopk only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    for (auto& o : outputs) {
+      o.set_data(allocator::malloc(o.nbytes()));
+    }
+    const array& x = inputs[0];
+    const array& weight = inputs[1];
+    const array& bias = inputs[2];
+    const array& bias_vl = use_vl_ ? inputs[3] : bias;
+    const array& input_ids = use_vl_ ? inputs[4] : bias;
+
+    const int t_toks = static_cast<int>(x.shape(0));
+    const int h_dim = static_cast<int>(x.shape(1));
+    const int e_dim = static_cast<int>(weight.shape(0));
+    if (t_toks == 0 || e_dim == 0) {
+      return;
+    }
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    const std::string k_gemm_name = "dsv41_router_gemm_" +
+        dsv41_kernel_suffix(x.dtype()) + "_" +
+        dsv41_kernel_suffix(weight.dtype(), true);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* k_gemm = d.get_kernel(k_gemm_name, lib, k_gemm_name, {});
+    auto* k_topk = d.get_kernel("dsv41_router_topk", lib, "dsv41_router_topk", {});
+
+    auto& enc = metal::get_command_encoder(s);
+    array logits = make_dsv41_temp(enc, {t_toks, e_dim}, float32);
+
+    enc.set_compute_pipeline_state(k_gemm);
+    enc.set_output_array(logits, 0);
+    enc.set_input_array(x, 1);
+    enc.set_input_array(weight, 2);
+    enc.set_bytes(t_toks, 3);
+    enc.set_bytes(e_dim, 4);
+    enc.set_bytes(h_dim, 5);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make((e_dim + 7) / 8, (t_toks + 3) / 4, 1),
+        MTL::Size::Make(256, 1, 1));
+
+    const int norm_topk_i = norm_topk_prob_ ? 1 : 0;
+    const int use_vl_i = use_vl_ ? 1 : 0;
+    enc.set_compute_pipeline_state(k_topk);
+    enc.set_output_array(outputs[0], 0);
+    enc.set_output_array(outputs[1], 1);
+    enc.set_input_array(logits, 2);
+    enc.set_input_array(bias, 3);
+    enc.set_input_array(bias_vl, 4);
+    enc.set_input_array(input_ids, 5);
+    enc.set_bytes(t_toks, 6);
+    enc.set_bytes(e_dim, 7);
+    enc.set_bytes(top_k_, 8);
+    enc.set_bytes(image_token_id_, 9);
+    enc.set_bytes(score_func_, 10);
+    enc.set_bytes(gate_temp_, 11);
+    enc.set_bytes(norm_topk_i, 12);
+    enc.set_bytes(route_scale_, 13);
+    enc.set_bytes(use_vl_i, 14);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(1, (t_toks + 7) / 8, 1),
+        MTL::Size::Make(256, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41RouterGateTopk"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41RouterGateTopkPrimitive*>(&other);
+    return rhs && rhs->top_k_ == top_k_ &&
+        rhs->image_token_id_ == image_token_id_ &&
+        rhs->score_func_ == score_func_ &&
+        rhs->gate_temp_ == gate_temp_ &&
+        rhs->norm_topk_prob_ == norm_topk_prob_ &&
+        rhs->route_scale_ == route_scale_ &&
+        rhs->use_vl_ == use_vl_;
+  }
+
+ private:
+  int top_k_;
+  int image_token_id_;
+  int score_func_;
+  float gate_temp_;
+  bool norm_topk_prob_;
+  float route_scale_;
+  bool use_vl_;
+};
+
+class DSV41MarkovTop2ArgmaxPrimitive : public UnaryPrimitive {
+ public:
+  DSV41MarkovTop2ArgmaxPrimitive(Stream stream, int v_eff, int vocab_offset)
+      : UnaryPrimitive(stream), v_eff_(v_eff), vocab_offset_(vocab_offset) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("DSV41MarkovTop2Argmax only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    out.set_data(allocator::malloc(out.nbytes()));
+    const array& base_logits = inputs[0];
+    const array& m_emb = inputs[1];
+    const array& markov_w = inputs[2];
+
+    const int b = static_cast<int>(base_logits.shape(0));
+    const int v_stride = static_cast<int>(base_logits.shape(1));
+    const int r_dim = static_cast<int>(m_emb.shape(1));
+    if (b == 0) {
+      return;
+    }
+
+    const int num_tgs = std::max(1, std::min(160, (v_eff_ + 7) / 8));
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    const std::string k_part_name = "dsv41_markov_gemv_top2_part_" +
+        dsv41_kernel_suffix(base_logits.dtype(), true) + "_" +
+        dsv41_kernel_suffix(markov_w.dtype(), true);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* k_part = d.get_kernel(k_part_name, lib, k_part_name, {});
+    auto* k_red = d.get_kernel(
+        "dsv41_markov_top2_reduce", lib, "dsv41_markov_top2_reduce", {});
+
+    auto& enc = metal::get_command_encoder(s);
+    for (int b_lo = 0; b_lo < b; b_lo += 8) {
+      const int b_sub = std::min(8, b - b_lo);
+      array part_v1 = make_dsv41_temp(enc, {b_sub, num_tgs}, float32);
+      array part_i1 = make_dsv41_temp(enc, {b_sub, num_tgs}, int32);
+      array part_v2 = make_dsv41_temp(enc, {b_sub, num_tgs}, float32);
+      array part_i2 = make_dsv41_temp(enc, {b_sub, num_tgs}, int32);
+
+      enc.set_compute_pipeline_state(k_part);
+      enc.set_output_array(part_v1, 0);
+      enc.set_output_array(part_i1, 1);
+      enc.set_output_array(part_v2, 2);
+      enc.set_output_array(part_i2, 3);
+      enc.set_input_array(base_logits, 4);
+      enc.set_input_array(m_emb, 5);
+      enc.set_input_array(markov_w, 6);
+      enc.set_bytes(b_lo, 7);
+      enc.set_bytes(b_sub, 8);
+      enc.set_bytes(v_stride, 9);
+      enc.set_bytes(v_eff_, 10);
+      enc.set_bytes(r_dim, 11);
+      enc.set_bytes(num_tgs, 12);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(num_tgs, 1, 1),
+          MTL::Size::Make(256, 1, 1));
+
+      enc.set_compute_pipeline_state(k_red);
+      enc.set_output_array(out, 0);
+      enc.set_input_array(part_v1, 1);
+      enc.set_input_array(part_i1, 2);
+      enc.set_input_array(part_v2, 3);
+      enc.set_input_array(part_i2, 4);
+      enc.set_bytes(b_lo, 5);
+      enc.set_bytes(num_tgs, 6);
+      enc.set_bytes(vocab_offset_, 7);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(b_sub, 1, 1),
+          MTL::Size::Make(256, 1, 1));
+    }
+  }
+
+  const char* name() const override { return "DSV41MarkovTop2Argmax"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41MarkovTop2ArgmaxPrimitive*>(&other);
+    return rhs && rhs->v_eff_ == v_eff_ && rhs->vocab_offset_ == vocab_offset_;
+  }
+
+ private:
+  int v_eff_;
+  int vocab_offset_;
+};
+
 }  // namespace
 
 array dsv41_write_window_cache_fn(
@@ -1204,7 +1677,8 @@ array dsv41_paged_sparse_mla_fn(
     const array* rope_freqs,
     float rope_scale,
     float rope_inv_mscale,
-    const array* replay_starts) {
+    const array* replay_starts,
+    int out_groups) {
   if (q.ndim() != 3 || q.shape(2) != 512) {
     throw std::invalid_argument(
         "dsv41_paged_sparse_mla: q must be [T, num_heads, 512]");
@@ -1212,6 +1686,10 @@ array dsv41_paged_sparse_mla_fn(
   dsv41_kernel_suffix(q.dtype());
   const int t = static_cast<int>(q.shape(0));
   const int num_heads = static_cast<int>(q.shape(1));
+  if (out_groups < 0 || (out_groups > 0 && (num_heads % out_groups) != 0)) {
+    throw std::invalid_argument(
+        "dsv41_paged_sparse_mla: out_groups must be 0 or divide num_heads");
+  }
   if (sinks.ndim() != 1 || sinks.dtype() != float32 || sinks.shape(0) != num_heads) {
     throw std::invalid_argument(
         "dsv41_paged_sparse_mla: sinks must be [num_heads] float32");
@@ -1305,9 +1783,13 @@ array dsv41_paged_sparse_mla_fn(
       has_rope_inv,
       rope_scale,
       rope_inv_mscale,
-      has_replay_starts);
+      has_replay_starts,
+      out_groups);
+  Shape out_shape = (out_groups > 0)
+      ? Shape{out_groups, t, (num_heads / out_groups) * 512}
+      : q.shape();
   return array(
-      q.shape(),
+      std::move(out_shape),
       q.dtype(),
       std::move(prim),
       std::move(prim_inputs));
@@ -1327,7 +1809,8 @@ array dsv41_paged_mtp_draft_mla_fn(
     const array* rope_freqs,
     float rope_scale,
     float rope_inv_mscale,
-    const array* replay_starts) {
+    const array* replay_starts,
+    int out_groups) {
   if (q.ndim() != 3 || q.shape(2) != 512) {
     throw std::invalid_argument(
         "dsv41_paged_mtp_draft_mla: q must be [B * K, num_heads, 512]");
@@ -1335,6 +1818,10 @@ array dsv41_paged_mtp_draft_mla_fn(
   dsv41_kernel_suffix(q.dtype());
   const int t = static_cast<int>(q.shape(0));
   const int num_heads = static_cast<int>(q.shape(1));
+  if (out_groups < 0 || (out_groups > 0 && (num_heads % out_groups) != 0)) {
+    throw std::invalid_argument(
+        "dsv41_paged_mtp_draft_mla: out_groups must be 0 or divide num_heads");
+  }
   if (k_draft <= 0 || (t > 0 && t % k_draft != 0)) {
     throw std::invalid_argument(
         "dsv41_paged_mtp_draft_mla: q.shape(0) must be a multiple of k_draft > 0");
@@ -1397,9 +1884,13 @@ array dsv41_paged_mtp_draft_mla_fn(
       has_rope_inv,
       rope_scale,
       rope_inv_mscale,
-      has_replay_starts);
+      has_replay_starts,
+      out_groups);
+  Shape out_shape = (out_groups > 0)
+      ? Shape{out_groups, t, (num_heads / out_groups) * 512}
+      : q.shape();
   return array(
-      q.shape(),
+      std::move(out_shape),
       q.dtype(),
       std::move(prim),
       std::move(prim_inputs));
@@ -1526,6 +2017,49 @@ std::tuple<array, array, array> dsv41_moe_group_routes_fn(
   return {outputs[0], outputs[1], outputs[2]};
 }
 
+std::tuple<array, array, array, array> dsv41_moe_group_routes_indirect_fn(
+    const array& inds, int num_experts, int gu_tiles_x, int dn_tiles_x) {
+  if (inds.ndim() != 2 || (inds.dtype() != uint32 && inds.dtype() != int32)) {
+    throw std::invalid_argument(
+        "dsv41_moe_group_routes_indirect: inds must be 2-D [T, top_k] uint32 or int32");
+  }
+  if (num_experts <= 0 || num_experts > 512) {
+    throw std::invalid_argument(
+        "dsv41_moe_group_routes_indirect: num_experts must be in 1..512");
+  }
+  if (gu_tiles_x < 0 || dn_tiles_x < 0) {
+    throw std::invalid_argument(
+        "dsv41_moe_group_routes_indirect: tile counts must be non-negative");
+  }
+  const int p = static_cast<int>(inds.shape(0) * inds.shape(1));
+  if (p > 512) {
+    throw std::invalid_argument(
+        "dsv41_moe_group_routes_indirect: total routes T * top_k must be <= 512");
+  }
+  if (p == 0) {
+    uint32_t init[6] = {
+        static_cast<uint32_t>(gu_tiles_x), 0u, 1u,
+        static_cast<uint32_t>(dn_tiles_x), 0u, 1u};
+    return {
+        zeros({0}, int32),
+        zeros({0}, int32),
+        zeros({0}, int32),
+        array(init, {6}, uint32)};
+  }
+  auto s = default_stream(Device::gpu);
+  const array inds_u32 = (inds.dtype() == uint32)
+      ? contiguous_if_needed(inds)
+      : contiguous_if_needed(astype(inds, uint32, s));
+  auto prim = std::make_shared<DSV41MoeGroupRoutesPrimitive>(
+      s, p, num_experts, true, gu_tiles_x, dn_tiles_x);
+  auto outputs = array::make_arrays(
+      {Shape{p}, Shape{p * 4}, Shape{p}, Shape{6}},
+      {int32, int32, int32, uint32},
+      std::move(prim),
+      {inds_u32});
+  return {outputs[0], outputs[1], outputs[2], outputs[3]};
+}
+
 array dsv41_mxfp4_moe_gate_up_swiglu_fn(
     const array& x,
     const array& gate_w,
@@ -1535,7 +2069,8 @@ array dsv41_mxfp4_moe_gate_up_swiglu_fn(
     const array& chunk_expert,
     const array& chunk_pairs,
     int top_k,
-    float limit) {
+    float limit,
+    const array* indirect_args) {
   if (x.ndim() != 2 || x.shape(1) <= 0 || (x.shape(1) % 32) != 0) {
     throw std::invalid_argument(
         "dsv41_mxfp4_moe_gate_up_swiglu: x must be [T, K] with K > 0 and K % 32 == 0");
@@ -1561,22 +2096,35 @@ array dsv41_mxfp4_moe_gate_up_swiglu_fn(
     throw std::invalid_argument(
         "dsv41_mxfp4_moe_gate_up_swiglu: invalid routing metadata");
   }
+  const bool has_indirect = indirect_args != nullptr;
+  if (has_indirect &&
+      (indirect_args->ndim() != 1 || indirect_args->dtype() != uint32 ||
+       indirect_args->shape(0) < 3)) {
+    throw std::invalid_argument(
+        "dsv41_mxfp4_moe_gate_up_swiglu: indirect_args must be uint32[>=3]");
+  }
   if (p == 0 || x.shape(0) == 0 || n == 0) {
     return zeros({p, n}, x.dtype());
   }
+  std::vector<array> prim_inputs = {
+      contiguous_if_needed(x),
+      contiguous_if_needed(gate_w),
+      contiguous_if_needed(gate_s),
+      contiguous_if_needed(up_w),
+      contiguous_if_needed(up_s),
+      contiguous_if_needed(chunk_expert),
+      contiguous_if_needed(chunk_pairs),
+  };
+  if (has_indirect) {
+    prim_inputs.push_back(contiguous_if_needed(*indirect_args));
+  }
   auto prim = std::make_shared<DSV41Mxfp4MoeGateUpSwigluPrimitive>(
-      default_stream(Device::gpu), top_k, limit);
+      default_stream(Device::gpu), top_k, limit, has_indirect);
   return array(
       {p, n},
       x.dtype(),
       std::move(prim),
-      {contiguous_if_needed(x),
-       contiguous_if_needed(gate_w),
-       contiguous_if_needed(gate_s),
-       contiguous_if_needed(up_w),
-       contiguous_if_needed(up_s),
-       contiguous_if_needed(chunk_expert),
-       contiguous_if_needed(chunk_pairs)});
+      std::move(prim_inputs));
 }
 
 array dsv41_mxfp4_moe_down_fn(
@@ -1584,14 +2132,24 @@ array dsv41_mxfp4_moe_down_fn(
     const array& down_w,
     const array& down_s,
     const array& chunk_expert,
-    const array& chunk_pairs) {
+    const array& chunk_pairs,
+    const array* indirect_args,
+    int kernel_threads) {
   if (inter.ndim() != 2 || inter.shape(1) <= 0 || (inter.shape(1) % 32) != 0) {
     throw std::invalid_argument(
         "dsv41_mxfp4_moe_down: inter must be [P, K] with K > 0 and K % 32 == 0");
   }
   dsv41_kernel_suffix(inter.dtype());
+  if (kernel_threads != 0 && kernel_threads != 64 && kernel_threads != 256) {
+    throw std::invalid_argument(
+        "dsv41_mxfp4_moe_down: kernel_threads must be 0, 64, or 256");
+  }
   const int p = static_cast<int>(chunk_expert.shape(0));
   const int k = static_cast<int>(inter.shape(1));
+  if (kernel_threads == 256 && (k > 1152 || (k % 128) != 0)) {
+    throw std::invalid_argument(
+        "dsv41_mxfp4_moe_down: kernel_threads=256 requires K <= 1152 and K % 128 == 0");
+  }
   const int num_experts = static_cast<int>(down_w.shape(0));
   const int n = static_cast<int>(down_w.shape(1));
   if (chunk_expert.ndim() != 1 || chunk_expert.dtype() != int32 ||
@@ -1608,20 +2166,33 @@ array dsv41_mxfp4_moe_down_fn(
     throw std::invalid_argument(
         "dsv41_mxfp4_moe_down: weight/scale shapes or dtypes mismatch");
   }
+  const bool has_indirect = indirect_args != nullptr;
+  if (has_indirect &&
+      (indirect_args->ndim() != 1 || indirect_args->dtype() != uint32 ||
+       indirect_args->shape(0) < 6)) {
+    throw std::invalid_argument(
+        "dsv41_mxfp4_moe_down: indirect_args must be uint32[>=6]");
+  }
   if (p == 0 || n == 0) {
     return zeros({p, n}, inter.dtype());
   }
+  std::vector<array> prim_inputs = {
+      contiguous_if_needed(inter),
+      contiguous_if_needed(down_w),
+      contiguous_if_needed(down_s),
+      contiguous_if_needed(chunk_expert),
+      contiguous_if_needed(chunk_pairs),
+  };
+  if (has_indirect) {
+    prim_inputs.push_back(contiguous_if_needed(*indirect_args));
+  }
   auto prim = std::make_shared<DSV41Mxfp4MoeDownPrimitive>(
-      default_stream(Device::gpu));
+      default_stream(Device::gpu), has_indirect, kernel_threads);
   return array(
       {p, n},
       inter.dtype(),
       std::move(prim),
-      {contiguous_if_needed(inter),
-       contiguous_if_needed(down_w),
-       contiguous_if_needed(down_s),
-       contiguous_if_needed(chunk_expert),
-       contiguous_if_needed(chunk_pairs)});
+      std::move(prim_inputs));
 }
 
 array dsv41_moe_combine_fn(
@@ -1649,7 +2220,7 @@ array dsv41_moe_combine_fn(
     }
   }
   if (t == 0 || d_dim == 0) {
-    return zeros({t, d_dim}, float32);
+    return zeros({t, d_dim}, expert_out.dtype());
   }
   auto s = default_stream(Device::gpu);
   const array scores_f32 = (scores.dtype() == float32)
@@ -1669,7 +2240,7 @@ array dsv41_moe_combine_fn(
   auto prim = std::make_shared<DSV41MoeCombinePrimitive>(s, top_k, has_shared);
   return array(
       {t, d_dim},
-      float32,
+      expert_out.dtype(),
       std::move(prim),
       std::move(prim_inputs));
 }
@@ -1838,4 +2409,291 @@ array dsv41_top2_argmax_fn(
       int32,
       std::move(prim),
       {contiguous_if_needed(logits)});
+}
+
+std::vector<array> dsv41_hc_fused_fn(
+    const array& streams_in,
+    const array& pre_in,
+    const array& fn,
+    const array& scale,
+    const array& base,
+    const array& ln_weight,
+    const array* prev_x,
+    const array* prev_post,
+    const array* prev_comb,
+    float hc_eps,
+    float norm_eps,
+    int iters,
+    bool capture_aux) {
+  if (streams_in.ndim() < 2 || streams_in.shape(-2) != 4 ||
+      streams_in.shape(-1) <= 0 || (streams_in.shape(-1) % 128) != 0) {
+    throw std::invalid_argument(
+        "dsv41_hc_fused: streams_in must be [..., 4, H] with H > 0 and H % 128 == 0");
+  }
+  dsv41_kernel_suffix(streams_in.dtype());
+  dsv41_kernel_suffix(ln_weight.dtype(), true);
+  const int h_dim = static_cast<int>(streams_in.shape(-1));
+  const int t_toks = static_cast<int>(streams_in.size() / (4 * h_dim));
+
+  Shape lead(streams_in.shape().begin(), streams_in.shape().end() - 2);
+  auto mk_shape = [&](std::initializer_list<int> tail) {
+    Shape s = lead;
+    for (int d : tail) {
+      s.push_back(d);
+    }
+    return s;
+  };
+  Shape s_streams = streams_in.shape();
+  Shape s_hidden = mk_shape({h_dim});
+  Shape s_mix4 = mk_shape({4});
+  Shape s_comb = mk_shape({4, 4});
+
+  if (pre_in.ndim() < 1 || pre_in.shape(-1) != 4 || pre_in.size() != t_toks * 4) {
+    throw std::invalid_argument("dsv41_hc_fused: pre_in shape mismatch");
+  }
+  if (fn.ndim() != 2 || fn.shape(0) != 24 || fn.shape(1) != 4 * h_dim) {
+    throw std::invalid_argument("dsv41_hc_fused: fn must be [24, 4*H]");
+  }
+  if (scale.size() != 3 || base.size() != 24 ||
+      ln_weight.ndim() != 1 || ln_weight.shape(0) != h_dim) {
+    throw std::invalid_argument("dsv41_hc_fused: scale/base/ln_weight mismatch");
+  }
+  const bool has_prev = prev_x != nullptr && prev_post != nullptr && prev_comb != nullptr;
+  if ((prev_x != nullptr || prev_post != nullptr || prev_comb != nullptr) && !has_prev) {
+    throw std::invalid_argument(
+        "dsv41_hc_fused: prev_x, prev_post, and prev_comb must all be provided together");
+  }
+  if (has_prev) {
+    if (prev_x->dtype() != streams_in.dtype() || prev_x->shape(-1) != h_dim ||
+        prev_x->size() != t_toks * h_dim || prev_post->size() != t_toks * 4 ||
+        prev_comb->size() != t_toks * 16) {
+      throw std::invalid_argument("dsv41_hc_fused: prev tensor shape/dtype mismatch");
+    }
+  }
+  if (t_toks == 0) {
+    std::vector<array> out = {
+        zeros(s_streams, streams_in.dtype()),
+        zeros(s_hidden, streams_in.dtype()),
+        zeros(s_mix4, float32),
+        zeros(s_mix4, float32),
+        zeros(s_comb, float32),
+    };
+    if (capture_aux) {
+      out.push_back(zeros(s_hidden, streams_in.dtype()));
+    }
+    return out;
+  }
+
+  auto s = default_stream(Device::gpu);
+  auto as_f32 = [&](const array& a) {
+    return (a.dtype() == float32)
+        ? contiguous_if_needed(a)
+        : contiguous_if_needed(astype(a, float32, s));
+  };
+  std::vector<array> prim_inputs = {
+      contiguous_if_needed(streams_in),
+      as_f32(pre_in),
+      as_f32(fn),
+      as_f32(scale),
+      as_f32(base),
+      contiguous_if_needed(ln_weight),
+  };
+  if (has_prev) {
+    prim_inputs.push_back(contiguous_if_needed(*prev_x));
+    prim_inputs.push_back(as_f32(*prev_post));
+    prim_inputs.push_back(as_f32(*prev_comb));
+  }
+  std::vector<Shape> out_shapes = {s_streams, s_hidden, s_mix4, s_mix4, s_comb};
+  std::vector<Dtype> out_dtypes = {
+      streams_in.dtype(), streams_in.dtype(), float32, float32, float32};
+  if (capture_aux) {
+    out_shapes.push_back(s_hidden);
+    out_dtypes.push_back(streams_in.dtype());
+  }
+  auto prim = std::make_shared<DSV41HcFusedPrimitive>(
+      s, has_prev, hc_eps, norm_eps, iters, capture_aux);
+  return array::make_arrays(
+      out_shapes, out_dtypes, std::move(prim), std::move(prim_inputs));
+}
+
+std::vector<array> dsv41_hc_expand_fn(
+    const array& prev_x,
+    const array& streams_in,
+    const array& prev_post,
+    const array& prev_comb,
+    bool capture_aux) {
+  if (streams_in.ndim() < 2 || streams_in.shape(-2) != 4 || streams_in.shape(-1) <= 0) {
+    throw std::invalid_argument(
+        "dsv41_hc_expand: streams_in must be [..., 4, H]");
+  }
+  dsv41_kernel_suffix(streams_in.dtype());
+  const int h_dim = static_cast<int>(streams_in.shape(-1));
+  const int t_toks = static_cast<int>(streams_in.size() / (4 * h_dim));
+  if (prev_x.dtype() != streams_in.dtype() || prev_x.shape(-1) != h_dim ||
+      prev_x.size() != t_toks * h_dim || prev_post.size() != t_toks * 4 ||
+      prev_comb.size() != t_toks * 16) {
+    throw std::invalid_argument("dsv41_hc_expand: input shape or dtype mismatch");
+  }
+  Shape s_streams = streams_in.shape();
+  Shape s_aux(streams_in.shape().begin(), streams_in.shape().end() - 2);
+  s_aux.push_back(h_dim);
+  if (t_toks == 0) {
+    std::vector<array> out = {zeros(s_streams, streams_in.dtype())};
+    if (capture_aux) {
+      out.push_back(zeros(s_aux, streams_in.dtype()));
+    }
+    return out;
+  }
+  auto s = default_stream(Device::gpu);
+  auto as_f32 = [&](const array& a) {
+    return (a.dtype() == float32)
+        ? contiguous_if_needed(a)
+        : contiguous_if_needed(astype(a, float32, s));
+  };
+  std::vector<array> prim_inputs = {
+      contiguous_if_needed(prev_x),
+      contiguous_if_needed(streams_in),
+      as_f32(prev_post),
+      as_f32(prev_comb),
+  };
+  std::vector<Shape> out_shapes = {s_streams};
+  std::vector<Dtype> out_dtypes = {streams_in.dtype()};
+  if (capture_aux) {
+    out_shapes.push_back(s_aux);
+    out_dtypes.push_back(streams_in.dtype());
+  }
+  auto prim = std::make_shared<DSV41HcExpandPrimitive>(s, capture_aux);
+  return array::make_arrays(
+      out_shapes, out_dtypes, std::move(prim), std::move(prim_inputs));
+}
+
+std::pair<array, array> dsv41_router_gate_topk_fn(
+    const array& x,
+    const array& weight,
+    const array& bias,
+    const array* bias_vl,
+    const array* input_ids,
+    int top_k,
+    int image_token_id,
+    int score_func,
+    float gate_temp,
+    bool norm_topk_prob,
+    float route_scale) {
+  if (x.ndim() != 2 || weight.ndim() != 2 ||
+      x.shape(1) <= 0 || (x.shape(1) % 8) != 0 ||
+      weight.shape(1) != x.shape(1)) {
+    throw std::invalid_argument(
+        "dsv41_router_gate_topk: x must be [T, H], weight [E, H] with H > 0 and H % 8 == 0");
+  }
+  dsv41_kernel_suffix(x.dtype());
+  dsv41_kernel_suffix(weight.dtype(), true);
+  const int t_toks = static_cast<int>(x.shape(0));
+  const int e_dim = static_cast<int>(weight.shape(0));
+  if (e_dim <= 0 || e_dim > 512 || top_k <= 0 || top_k > 8 || top_k > e_dim) {
+    throw std::invalid_argument(
+        "dsv41_router_gate_topk: E must be in 1..512 and top_k in 1..min(8, E)");
+  }
+  if (score_func < 0 || score_func > 2) {
+    throw std::invalid_argument(
+        "dsv41_router_gate_topk: score_func must be 0 (sigmoid), 1 (softmax), or 2 (softplus_sqrt)");
+  }
+  if (bias.ndim() != 1 || bias.shape(0) != e_dim) {
+    throw std::invalid_argument("dsv41_router_gate_topk: bias must be [E]");
+  }
+  const bool use_vl =
+      bias_vl != nullptr && input_ids != nullptr && image_token_id >= 0;
+  if (use_vl) {
+    if (bias_vl->ndim() != 1 || bias_vl->shape(0) != e_dim ||
+        input_ids->size() != t_toks) {
+      throw std::invalid_argument(
+          "dsv41_router_gate_topk: bias_vl/input_ids shape mismatch");
+    }
+  }
+  if (t_toks == 0) {
+    return {zeros({0, top_k}, int32), zeros({0, top_k}, float32)};
+  }
+  auto s = default_stream(Device::gpu);
+  auto as_f32 = [&](const array& a) {
+    return (a.dtype() == float32)
+        ? contiguous_if_needed(a)
+        : contiguous_if_needed(astype(a, float32, s));
+  };
+  std::vector<array> prim_inputs = {
+      contiguous_if_needed(x),
+      contiguous_if_needed(weight),
+      as_f32(bias),
+  };
+  if (use_vl) {
+    prim_inputs.push_back(as_f32(*bias_vl));
+    const array ids_i32 = (input_ids->dtype() == int32)
+        ? contiguous_if_needed(*input_ids)
+        : contiguous_if_needed(astype(*input_ids, int32, s));
+    prim_inputs.push_back(ids_i32);
+  }
+  auto prim = std::make_shared<DSV41RouterGateTopkPrimitive>(
+      s, top_k, image_token_id, score_func, gate_temp,
+      norm_topk_prob, route_scale, use_vl);
+  auto outputs = array::make_arrays(
+      {Shape{t_toks, top_k}, Shape{t_toks, top_k}},
+      {int32, float32},
+      std::move(prim),
+      std::move(prim_inputs));
+  return {outputs[0], outputs[1]};
+}
+
+array dsv41_markov_top2_argmax_fn(
+    const array& base_logits,
+    const array& m_emb,
+    const array& markov_weight,
+    int vocab_offset,
+    int valid_cols) {
+  if (base_logits.ndim() != 2 || m_emb.ndim() != 2 || markov_weight.ndim() != 2 ||
+      base_logits.shape(0) != m_emb.shape(0) ||
+      m_emb.shape(1) != markov_weight.shape(1)) {
+    throw std::invalid_argument(
+        "dsv41_markov_top2_argmax: expected [B, V], [B, R], [V_w, R]");
+  }
+  dsv41_kernel_suffix(base_logits.dtype(), true);
+  dsv41_kernel_suffix(m_emb.dtype(), true);
+  dsv41_kernel_suffix(markov_weight.dtype(), true);
+  const int b = static_cast<int>(base_logits.shape(0));
+  const int v_stride = static_cast<int>(base_logits.shape(1));
+  const int v_eff =
+      (valid_cols < 0) ? v_stride : std::min(std::max(valid_cols, 0), v_stride);
+  const int r_dim = static_cast<int>(m_emb.shape(1));
+  if (markov_weight.shape(0) < v_eff) {
+    throw std::invalid_argument(
+        "dsv41_markov_top2_argmax: markov_weight rows < valid_cols");
+  }
+  if (b == 0) {
+    return zeros({0, 3}, int32);
+  }
+  auto s = default_stream(Device::gpu);
+  if (r_dim <= 0 || r_dim > 256 || (r_dim % 8) != 0 ||
+      m_emb.dtype() != markov_weight.dtype() || v_eff == 0) {
+    array emb = (m_emb.dtype() == float32) ? m_emb : astype(m_emb, float32, s);
+    array mw = (markov_weight.dtype() == float32)
+        ? markov_weight
+        : astype(markov_weight, float32, s);
+    if (mw.shape(0) > v_eff) {
+      mw = slice(mw, {0, 0}, {v_eff, r_dim}, s);
+    }
+    array bias = matmul(emb, transpose(mw, s), s);
+    array bl = (base_logits.dtype() == float32)
+        ? base_logits
+        : astype(base_logits, float32, s);
+    if (v_eff < v_stride) {
+      bl = slice(bl, {0, 0}, {b, v_eff}, s);
+    }
+    return dsv41_top2_argmax_fn(add(bl, bias, s), vocab_offset, v_eff);
+  }
+  auto prim = std::make_shared<DSV41MarkovTop2ArgmaxPrimitive>(
+      s, v_eff, vocab_offset);
+  return array(
+      {b, 3},
+      int32,
+      std::move(prim),
+      {contiguous_if_needed(base_logits),
+       contiguous_if_needed(m_emb),
+       contiguous_if_needed(markov_weight)});
 }
