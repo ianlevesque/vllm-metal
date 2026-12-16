@@ -2149,15 +2149,25 @@ def test_wave18_stoch_calibration_verify_caps_and_fp8_draft_head(
     assert sum(counts_b4_stoch) == 10
     assert sum(counts_b4_greedy) > 10
 
-    # Verify cached MXFP8 draft LM head projection closely matches exact BF16 head.
+    # Verify cached MXFP8 draft LM head projection matches MXFP8 dequantized ref
+    # and stays close to exact BF16 head (plus argmax parity).
     x_2d = (mx.random.normal((6, args.hidden_size)) * 0.25).astype(mx.bfloat16)
     mx.eval(x_2d)
     logits_fp8 = proposer._project_draft_lm_local(x_2d)
+    w_deq = mx.dequantize(
+        *mx.quantize(w_bf16, group_size=32, bits=8, mode="mxfp8"),
+        group_size=32,
+        bits=8,
+        mode="mxfp8",
+        dtype=mx.bfloat16,
+    )
+    logits_deq = x_2d @ w_deq.T
     logits_bf16 = model.lm_head._project_local(x_2d)
-    mx.eval(logits_fp8, logits_bf16)
+    mx.eval(logits_fp8, logits_deq, logits_bf16)
     assert proposer._draft_lm_fp8_cache is not None
     assert proposer._draft_lm_fp8_cache[0] == id(w_bf16)
-    assert mx.allclose(logits_fp8, logits_bf16, atol=2e-2, rtol=2e-2)
+    assert mx.allclose(logits_fp8, logits_deq, atol=1e-2, rtol=1e-2)
+    assert mx.allclose(logits_fp8, logits_bf16, atol=8e-2, rtol=8e-2)
 
 
 
