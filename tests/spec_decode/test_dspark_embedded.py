@@ -1049,6 +1049,7 @@ def test_dspark_fused_mtp_kv_proj_ingest_matches_unfused() -> None:
     kv_cfg.kv_cache_layout = "LBNHC"
     runtime = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
     runtime.initialize_from_config(kv_cfg)
+    runtime.storage._raw.zero_()
     proposer.bind_dsv41_cache(runtime.storage, kv_cache_config=kv_cfg, max_model_len=256)
 
     bt = _alloc_tables(runtime, 0, 16)
@@ -1091,11 +1092,16 @@ def test_dspark_fused_mtp_kv_proj_ingest_matches_unfused() -> None:
     proposer._floors.clear()
     runtime2 = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
     runtime2.initialize_from_config(kv_cfg)
+    runtime2.storage._raw.zero_()
     proposer.bind_dsv41_cache(runtime2.storage, kv_cache_config=kv_cfg, max_model_len=256)
     try:
         proposer._ingest_committed(ctx)
         mx.eval(*proposer.mtp_views)
-        for v_fused, v_unfused in zip(fused_views, proposer.mtp_views, strict=True):
+        for m, (v_fused, v_unfused) in enumerate(
+            zip(fused_views, proposer.mtp_views, strict=True)
+        ):
+            blk = bt[proposer._group_by_layer[m]][0]
+            assert int(mx.sum(mx.abs(v_fused[blk, :6].astype(mx.int32))).item()) > 0
             assert mx.array_equal(v_fused, v_unfused)
     finally:
         model.mtp._kv_proj_fused = saved_fused
