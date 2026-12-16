@@ -2239,50 +2239,50 @@ def test_dsv41_swiglu_split_and_paged_moe_shared_experts_parity() -> None:
 def test_dsv41_router_gate_topk_wide_and_sub_256_dims() -> None:
     ops = get_ops()
     mx.random.seed(1801)
-    num_experts = 384
     top_k = 6
-    for h_dim in (64, 136, 512):
-        weight = (mx.random.normal((num_experts, h_dim)) * 0.05).astype(mx.bfloat16)
-        bias = (mx.random.normal((num_experts,)) * 0.02).astype(mx.float32)
-        bias_vl = (mx.random.normal((num_experts,)) * 0.02).astype(mx.float32)
-        mx.eval(weight, bias, bias_vl)
-        for t_toks in (1, 4, 7, 13, 20):
-            x = (mx.random.normal((t_toks, h_dim)) * 0.25).astype(mx.bfloat16)
-            input_ids = mx.array([60 if i % 2 == 0 else 5 for i in range(t_toks)], dtype=mx.int32)
-            mx.eval(x, input_ids)
-            logits_ref = x.astype(mx.float32) @ weight.astype(mx.float32).T
-            mx.eval(logits_ref)
-            for score_func in (0, 2):
-                chosen, weights = ops.dsv41_router_gate_topk(
-                    x,
-                    weight,
-                    bias,
-                    bias_vl=bias_vl,
-                    input_ids=input_ids,
-                    top_k=top_k,
-                    image_token_id=60,
-                    score_func=score_func,
-                    gate_temp=1.0,
-                    norm_topk_prob=True,
-                    route_scale=1.5,
-                )
-                mx.eval(chosen, weights)
-                assert chosen.shape == (t_toks, top_k)
-                assert weights.shape == (t_toks, top_k)
+    for num_experts in (384, 15):
+        for h_dim in (64, 136, 512, 5120):
+            weight = (mx.random.normal((num_experts, h_dim)) * 0.05).astype(mx.bfloat16)
+            bias = (mx.random.normal((num_experts,)) * 0.02).astype(mx.float32)
+            bias_vl = (mx.random.normal((num_experts,)) * 0.02).astype(mx.float32)
+            mx.eval(weight, bias, bias_vl)
+            for t_toks in (1, 4, 7, 13, 20):
+                x = (mx.random.normal((t_toks, h_dim)) * 0.25).astype(mx.bfloat16)
+                input_ids = mx.array([60 if i % 2 == 0 else 5 for i in range(t_toks)], dtype=mx.int32)
+                mx.eval(x, input_ids)
+                logits_ref = x.astype(mx.float32) @ weight.astype(mx.float32).T
+                mx.eval(logits_ref)
+                for score_func in (0, 2):
+                    chosen, weights = ops.dsv41_router_gate_topk(
+                        x,
+                        weight,
+                        bias,
+                        bias_vl=bias_vl,
+                        input_ids=input_ids,
+                        top_k=top_k,
+                        image_token_id=60,
+                        score_func=score_func,
+                        gate_temp=1.0,
+                        norm_topk_prob=True,
+                        route_scale=1.5,
+                    )
+                    mx.eval(chosen, weights)
+                    assert chosen.shape == (t_toks, top_k)
+                    assert weights.shape == (t_toks, top_k)
 
-                logits_np = np.asarray(logits_ref, dtype=np.float32)
-                bias_np = np.asarray(bias, dtype=np.float32)
-                bias_vl_np = np.asarray(bias_vl, dtype=np.float32)
-                if score_func == 0:
-                    raw = 1.0 / (1.0 + np.exp(-logits_np))
-                else:
-                    raw = np.sqrt(np.log1p(np.exp(np.clip(logits_np, -40.0, 40.0))))
-                for row in range(t_toks):
-                    b_row = bias_vl_np if (row % 2 == 0) else bias_np
-                    order = np.argsort(-(raw[row] + b_row), kind="stable")[:top_k]
-                    assert chosen[row].tolist() == order.tolist()
-                    exp_w = (raw[row, order] / (np.sum(raw[row, order]) + 1e-20)) * 1.5
-                    np.testing.assert_allclose(np.asarray(weights[row]), exp_w, atol=1e-4, rtol=1e-4)
+                    logits_np = np.asarray(logits_ref, dtype=np.float32)
+                    bias_np = np.asarray(bias, dtype=np.float32)
+                    bias_vl_np = np.asarray(bias_vl, dtype=np.float32)
+                    if score_func == 0:
+                        raw = 1.0 / (1.0 + np.exp(-logits_np))
+                    else:
+                        raw = np.sqrt(np.log1p(np.exp(np.clip(logits_np, -40.0, 40.0))))
+                    for row in range(t_toks):
+                        b_row = bias_vl_np if (row % 2 == 0) else bias_np
+                        order = np.argsort(-(raw[row] + b_row), kind="stable")[:top_k]
+                        assert chosen[row].tolist() == order.tolist()
+                        exp_w = (raw[row, order] / (np.sum(raw[row, order]) + 1e-20)) * 1.5
+                        np.testing.assert_allclose(np.asarray(weights[row]), exp_w, atol=1e-4, rtol=1e-4)
 
 
 def test_dsv41_stoch_verify_exact_mass_and_edge_cases() -> None:

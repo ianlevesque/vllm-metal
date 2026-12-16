@@ -1534,7 +1534,9 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
       return;
     }
 
-    const int bm = (t_toks <= 4) ? 4 : ((t_toks <= 8) ? 8 : 16);
+    const int bm = (t_toks <= 4) ? 4 : ((t_toks <= 16) ? 8 : 16);
+    const int split_k = (h_dim >= 2048) ? 8 : ((h_dim >= 512) ? 2 : 1);
+    const int k_chunk = (((h_dim + split_k - 1) / split_k) + 7) & ~7;
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string k_gemm_name = "dsv41_router_gemm_" +
@@ -1546,7 +1548,7 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
     auto* k_topk = d.get_kernel("dsv41_router_topk", lib, "dsv41_router_topk", {});
 
     auto& enc = metal::get_command_encoder(s);
-    array logits = make_dsv41_temp(enc, {t_toks, e_dim}, float32);
+    array logits = make_dsv41_temp(enc, {split_k, t_toks, e_dim}, float32);
 
     enc.set_compute_pipeline_state(k_gemm);
     enc.set_output_array(logits, 0);
@@ -1555,8 +1557,9 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
     enc.set_bytes(t_toks, 3);
     enc.set_bytes(e_dim, 4);
     enc.set_bytes(h_dim, 5);
+    enc.set_bytes(k_chunk, 6);
     enc.dispatch_threadgroups(
-        MTL::Size::Make((e_dim + 7) / 8, (t_toks + bm - 1) / bm, 1),
+        MTL::Size::Make((e_dim + 15) / 16, (t_toks + bm - 1) / bm, split_k),
         MTL::Size::Make(256, 1, 1));
 
     const int norm_topk_i = norm_topk_prob_ ? 1 : 0;
@@ -1577,6 +1580,7 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
     enc.set_bytes(norm_topk_i, 12);
     enc.set_bytes(route_scale_, 13);
     enc.set_bytes(use_vl_i, 14);
+    enc.set_bytes(split_k, 15);
     enc.dispatch_threadgroups(
         MTL::Size::Make(1, t_toks, 1),
         MTL::Size::Make(32, 1, 1));
