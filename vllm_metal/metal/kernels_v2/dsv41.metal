@@ -3262,6 +3262,117 @@ instantiate_dsv41_router_gemm_bms(half, float);
   }
 }
 
+template <int E_FIXED, int TOPK_FIXED>
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+dsv41_router_topk_fast_sig_sk8(
+    device int *chosen [[buffer(0)]],
+    device float *weights [[buffer(1)]],
+    const device float *logits [[buffer(2)]],
+    const device float *bias [[buffer(3)]],
+    const device float *bias_vl [[buffer(4)]],
+    const device int *input_ids [[buffer(5)]],
+    constant int &T_toks [[buffer(6)]],
+    constant int &image_token_id [[buffer(7)]],
+    constant float &gate_temp [[buffer(8)]],
+    constant int &norm_topk [[buffer(9)]],
+    constant float &route_scale [[buffer(10)]],
+    constant int &use_vl [[buffer(11)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int m = int(tg_pos.y) * 8 + int(sg);
+  if (m >= T_toks) {
+    return;
+  }
+  bool tok_vl = (use_vl != 0);
+  if (tok_vl) {
+    const int tid_val = input_ids[m];
+    tok_vl = (tid_val >= image_token_id) && (tid_val < image_token_id + 5);
+  }
+  const int64_t l_base = int64_t(m) * E_FIXED;
+  const int64_t slice_stride = int64_t(T_toks) * E_FIXED;
+  constexpr int SLOTS = E_FIXED / 32;
+  float raw_s[SLOTS];
+  float biased_s[SLOTS];
+
+#pragma clang loop unroll(full)
+  for (int s = 0; s < SLOTS; ++s) {
+    const int e = s * 32 + int(lane);
+    float lsum_k = 0.0f;
+#pragma clang loop unroll(full)
+    for (int sk = 0; sk < 8; ++sk) {
+      lsum_k += logits[int64_t(sk) * slice_stride + l_base + e];
+    }
+    const float lv = lsum_k / gate_temp;
+    const float sc = 1.0f / (1.0f + metal::exp(-lv));
+    const float b = tok_vl ? bias_vl[e] : bias[e];
+    raw_s[s] = sc;
+    biased_s[s] = sc + b;
+  }
+
+  int picked_idx[TOPK_FIXED];
+  float picked_raw[TOPK_FIXED];
+#pragma clang loop unroll(full)
+  for (int k = 0; k < TOPK_FIXED; ++k) {
+    float local_best = -INFINITY;
+    uint local_idx = 0xFFFFFFFFu;
+#pragma clang loop unroll(full)
+    for (int s = 0; s < SLOTS; ++s) {
+      const float v = biased_s[s];
+      if (v > local_best) {
+        local_best = v;
+        local_idx = uint(s * 32 + int(lane));
+      }
+    }
+    const float g_max = simd_max(local_best);
+    const uint win_idx =
+        simd_min((local_best == g_max) ? local_idx : 0xFFFFFFFFu);
+    float my_raw = 0.0f;
+#pragma clang loop unroll(full)
+    for (int s = 0; s < SLOTS; ++s) {
+      if (uint(s * 32 + int(lane)) == win_idx) {
+        my_raw = raw_s[s];
+        biased_s[s] = -INFINITY;
+      }
+    }
+    const float win_raw = simd_sum(my_raw);
+    if (lane == 0u) {
+      picked_idx[k] = int(win_idx);
+      picked_raw[k] = win_raw;
+    }
+  }
+  if (lane == 0u) {
+    float denom = 1.0f;
+    if (norm_topk != 0 && TOPK_FIXED > 1) {
+      float ssum = 0.0f;
+#pragma clang loop unroll(full)
+      for (int k = 0; k < TOPK_FIXED; ++k) {
+        ssum += picked_raw[k];
+      }
+      denom = ssum + 1e-20f;
+    }
+    const int64_t o_base = int64_t(m) * TOPK_FIXED;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < TOPK_FIXED; ++k) {
+      chosen[o_base + k] = picked_idx[k];
+      weights[o_base + k] = (picked_raw[k] / denom) * route_scale;
+    }
+  }
+}
+
+template [[host_name("dsv41_router_topk_fast_sig_sk8_384_6")]]
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<384, 6>(
+    device int *, device float *, const device float *, const device float *,
+    const device float *, const device int *, constant int &, constant int &,
+    constant float &, constant int &, constant float &, constant int &,
+    uint3, uint, uint);
+template [[host_name("dsv41_router_topk_fast_sig_sk8_128_3")]]
+[[kernel]] void dsv41_router_topk_fast_sig_sk8<128, 3>(
+    device int *, device float *, const device float *, const device float *,
+    const device float *, const device int *, constant int &, constant int &,
+    constant float &, constant int &, constant float &, constant int &,
+    uint3, uint, uint);
+
 // ---------------------------------------------------------------------------
 // 11. Fused Markov Bias GEMV + Base Logits Add + Rowwise Top-2 Argmax
 // ---------------------------------------------------------------------------

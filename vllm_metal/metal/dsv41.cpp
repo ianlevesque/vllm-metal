@@ -1534,7 +1534,7 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
       return;
     }
 
-    const int bm = (t_toks <= 4) ? 4 : ((t_toks <= 16) ? 8 : 16);
+    const int bm = (t_toks <= 4) ? 4 : ((t_toks <= 8) ? 8 : 16);
     const int split_k = (h_dim >= 2048) ? 8 : ((h_dim >= 512) ? 2 : 1);
     const int k_chunk = (((h_dim + split_k - 1) / split_k) + 7) & ~7;
     auto s = stream();
@@ -1545,7 +1545,6 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
         "_bm" + std::to_string(bm);
     auto* lib = d.get_library("paged_mla_kern");
     auto* k_gemm = d.get_kernel(k_gemm_name, lib, k_gemm_name, {});
-    auto* k_topk = d.get_kernel("dsv41_router_topk", lib, "dsv41_router_topk", {});
 
     auto& enc = metal::get_command_encoder(s);
     array logits = make_dsv41_temp(enc, {split_k, t_toks, e_dim}, float32);
@@ -1564,26 +1563,53 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
 
     const int norm_topk_i = norm_topk_prob_ ? 1 : 0;
     const int use_vl_i = use_vl_ ? 1 : 0;
-    enc.set_compute_pipeline_state(k_topk);
-    enc.set_output_array(outputs[0], 0);
-    enc.set_output_array(outputs[1], 1);
-    enc.set_input_array(logits, 2);
-    enc.set_input_array(bias, 3);
-    enc.set_input_array(bias_vl, 4);
-    enc.set_input_array(input_ids, 5);
-    enc.set_bytes(t_toks, 6);
-    enc.set_bytes(e_dim, 7);
-    enc.set_bytes(top_k_, 8);
-    enc.set_bytes(image_token_id_, 9);
-    enc.set_bytes(score_func_, 10);
-    enc.set_bytes(gate_temp_, 11);
-    enc.set_bytes(norm_topk_i, 12);
-    enc.set_bytes(route_scale_, 13);
-    enc.set_bytes(use_vl_i, 14);
-    enc.set_bytes(split_k, 15);
-    enc.dispatch_threadgroups(
-        MTL::Size::Make(1, t_toks, 1),
-        MTL::Size::Make(32, 1, 1));
+    const bool use_fast_sig_sk8 = (score_func_ == 0) && (split_k == 8) &&
+        ((e_dim == 384 && top_k_ == 6) || (e_dim == 128 && top_k_ == 3));
+    if (use_fast_sig_sk8) {
+      const std::string k_fast_name = (e_dim == 384)
+          ? "dsv41_router_topk_fast_sig_sk8_384_6"
+          : "dsv41_router_topk_fast_sig_sk8_128_3";
+      auto* k_topk_fast = d.get_kernel(k_fast_name, lib, k_fast_name, {});
+      enc.set_compute_pipeline_state(k_topk_fast);
+      enc.set_output_array(outputs[0], 0);
+      enc.set_output_array(outputs[1], 1);
+      enc.set_input_array(logits, 2);
+      enc.set_input_array(bias, 3);
+      enc.set_input_array(bias_vl, 4);
+      enc.set_input_array(input_ids, 5);
+      enc.set_bytes(t_toks, 6);
+      enc.set_bytes(image_token_id_, 7);
+      enc.set_bytes(gate_temp_, 8);
+      enc.set_bytes(norm_topk_i, 9);
+      enc.set_bytes(route_scale_, 10);
+      enc.set_bytes(use_vl_i, 11);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(1, (t_toks + 7) / 8, 1),
+          MTL::Size::Make(256, 1, 1));
+    } else {
+      auto* k_topk =
+          d.get_kernel("dsv41_router_topk", lib, "dsv41_router_topk", {});
+      enc.set_compute_pipeline_state(k_topk);
+      enc.set_output_array(outputs[0], 0);
+      enc.set_output_array(outputs[1], 1);
+      enc.set_input_array(logits, 2);
+      enc.set_input_array(bias, 3);
+      enc.set_input_array(bias_vl, 4);
+      enc.set_input_array(input_ids, 5);
+      enc.set_bytes(t_toks, 6);
+      enc.set_bytes(e_dim, 7);
+      enc.set_bytes(top_k_, 8);
+      enc.set_bytes(image_token_id_, 9);
+      enc.set_bytes(score_func_, 10);
+      enc.set_bytes(gate_temp_, 11);
+      enc.set_bytes(norm_topk_i, 12);
+      enc.set_bytes(route_scale_, 13);
+      enc.set_bytes(use_vl_i, 14);
+      enc.set_bytes(split_k, 15);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(1, t_toks, 1),
+          MTL::Size::Make(32, 1, 1));
+    }
   }
 
   const char* name() const override { return "DSV41RouterGateTopk"; }

@@ -597,11 +597,14 @@ class _PagedTextModel(nn.Module):
             if captured_aux:
                 full_aux: list[mx.array] = []
                 for aux_arr in captured_aux:
-                    buf = mx.zeros(
-                        (batch, length, args.hidden_size), dtype=aux_arr.dtype
-                    )
-                    buf[:, keep_idx_mx, :] = aux_arr
-                    full_aux.append(buf)
+                    if int(aux_arr.shape[1]) == length:
+                        full_aux.append(aux_arr)
+                    else:
+                        buf = mx.zeros(
+                            (batch, length, args.hidden_size), dtype=aux_arr.dtype
+                        )
+                        buf[:, keep_idx_mx, :] = aux_arr
+                        full_aux.append(buf)
                 captured_aux = full_aux
         inner._last_dspark_aux = captured_aux
         return out

@@ -790,14 +790,21 @@ class TestDSparkEmbeddedProposer:
         proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
         assert proposer.online_irls is False
         assert ctrl.use_block_verification is True
-        # probs: j=0 -> 0.50 (survival=0.50); j=1 -> 0.30 (survival=0.15 < 0.20 -> cut!);
-        # even if j=2 has prob=0.99 it cannot enter after dead-row survival < 0.20.
-        counts = proposer._allocate_adaptive_counts(
+        # With c1_scale=1.8 and row_cost=0.038, greedy effective_dead_rows_tau is ~0.1135:
+        # j=1 survival 0.10 < 0.1135 is pruned even greedily, while 0.15 is pruned stochastically (< 0.20).
+        counts_low = proposer._allocate_adaptive_counts(
+            ["r0"],
+            np.array([[0.50, 0.20, 0.99, 0.99]], dtype=np.float64),
+            [4],
+        )
+        assert counts_low[0] <= 1
+        counts_stoch = proposer._allocate_adaptive_counts(
             ["r0"],
             np.array([[0.50, 0.30, 0.99, 0.99]], dtype=np.float64),
             [4],
+            stochastic=True,
         )
-        assert counts[0] <= 1
+        assert counts_stoch[0] <= 1
 
         # By default (VLLM_METAL_DSPARK_ONLINE_IRLS="0"), online IRLS is frozen at the
         # offline-calibrated 1214 warm prior even on greedy steps so long/mixed runs do
@@ -1440,10 +1447,16 @@ def test_wave10_zero_copy_mixed_draft_verify_and_metal_step_cost(
     sampled_zero = ctrl.verify_greedy(logits[:, :4, :], reqs, segs_zero)  # type: ignore[arg-type]
     assert [len(x) for x in sampled_zero] == [1, 1, 1, 1]
 
-    # Verify Metal step cost has no artificial CUDA-graph tile-padding jump at m=4 -> m=5 (B=4).
-    c7 = _step_cost_factor(7, num_reqs=4, row_cost=0.02, k_draft=5, c1_scale=2.0)
-    c8 = _step_cost_factor(8, num_reqs=4, row_cost=0.02, k_draft=5, c1_scale=2.0)
-    c9 = _step_cost_factor(9, num_reqs=4, row_cost=0.02, k_draft=5, c1_scale=2.0)
+    # Verify pure linear step cost mode when tile_cost_share=0.0 has no padding jump at m=4 -> m=5 (B=4).
+    c7 = _step_cost_factor(
+        7, num_reqs=4, row_cost=0.02, k_draft=5, c1_scale=2.0, tile_cost_share=0.0
+    )
+    c8 = _step_cost_factor(
+        8, num_reqs=4, row_cost=0.02, k_draft=5, c1_scale=2.0, tile_cost_share=0.0
+    )
+    c9 = _step_cost_factor(
+        9, num_reqs=4, row_cost=0.02, k_draft=5, c1_scale=2.0, tile_cost_share=0.0
+    )
     assert c8 - c7 == pytest.approx(c9 - c8, rel=1e-12, abs=1e-12)
 
 
@@ -1453,12 +1466,18 @@ def test_wave12_c2_scale_b4_dead_tau_and_async_propose(
     from vllm_metal.v1.spec_decode.dspark_embedded import _step_cost_factor
 
     # Verify c2_scale applies strictly to num_reqs in {2, 3} while leaving c1 and BS>=4 untouched.
-    assert _step_cost_factor(6, num_reqs=2, row_cost=0.013, k_draft=5, c1_scale=3.45, c2_scale=4.04) == pytest.approx(
-        1.0 + 6.0 * (0.013 * 4.04), rel=1e-12
-    )
-    assert _step_cost_factor(8, num_reqs=3, row_cost=0.013, k_draft=5, c1_scale=3.45, c2_scale=4.04) == pytest.approx(
-        1.0 + 8.0 * (0.013 * 4.04), rel=1e-12
-    )
+    assert _step_cost_factor(
+        6, num_reqs=2, row_cost=0.013, k_draft=5, c1_scale=3.45, c2_scale=4.04
+    ) == pytest.approx(1.0 + 6.0 * (0.013 * 4.04), rel=1e-12)
+    assert _step_cost_factor(
+        8,
+        num_reqs=3,
+        row_cost=0.013,
+        k_draft=5,
+        c1_scale=3.45,
+        c2_scale=4.04,
+        tile_cost_share=0.0,
+    ) == pytest.approx(1.0 + 8.0 * (0.013 * 4.04), rel=1e-12)
     assert _step_cost_factor(4, num_reqs=1, row_cost=0.013, k_draft=5, c1_scale=3.45, c2_scale=4.04) == pytest.approx(
         1.0 + 4.0 * (0.013 * 3.45), rel=1e-12
     )
@@ -2168,6 +2187,72 @@ def test_wave18_stoch_calibration_verify_caps_and_fp8_draft_head(
     assert proposer._draft_lm_fp8_cache[0] == id(w_bf16)
     assert mx.allclose(logits_fp8, logits_deq, atol=1e-2, rtol=1e-2)
     assert mx.allclose(logits_fp8, logits_bf16, atol=8e-2, rtol=8e-2)
+
+
+def test_wave20_tile_cost_share_and_greedy_effective_dead_rows_tau(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_metal.v1.spec_decode.dspark_embedded import _step_cost_factor
+
+    # Default tile_cost_share=0.30 weights unpadded vs active-request-wave padded rows.
+    # For B=4, total_rows=13 has padded_rows=16 -> eff_rows = 0.7 * 13 + 0.3 * 16 = 13.9.
+    eff_rc = 0.034 * 0.45
+    got_13 = _step_cost_factor(13, num_reqs=4, row_cost=0.034, k_draft=5, c4_scale=0.45)
+    assert got_13 == pytest.approx(1.0 + eff_rc * (0.7 * 13.0 + 0.3 * 16.0), rel=1e-12)
+    got_16 = _step_cost_factor(16, num_reqs=4, row_cost=0.034, k_draft=5, c4_scale=0.45)
+    assert got_16 == pytest.approx(1.0 + eff_rc * 16.0, rel=1e-12)
+
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=2001)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_ROW_COST", "0.034")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_SCALE", "0.45")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_STOCH_SCALE", "0.78")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", "0.12")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4", "0.10")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4_STOCH", "0.16")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4", "16")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4_STOCH", "13")
+
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    assert proposer.tile_cost_share == pytest.approx(0.30)
+
+    # Greedy eff_rc = 0.034 * 0.45 = 0.0153 -> effective_dead_rows_tau = 0.0306 / 1.0459 ~= 0.0293.
+    # s = [0.65, 0.3575, 0.068, 0.0612] stays >= 0.0293 greedily but is pruned < 0.16 stochastically.
+    p_row = [0.65, 0.55, 0.19, 0.90, 0.05]
+    counts_greedy = proposer._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"],
+        np.array([p_row] * 4, dtype=np.float64),
+        [5, 5, 5, 5],
+        stochastic=False,
+    )
+    counts_stoch = proposer._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"],
+        np.array([p_row] * 4, dtype=np.float64),
+        [5, 5, 5, 5],
+        stochastic=True,
+    )
+    assert sum(counts_greedy) > sum(counts_stoch)
+    assert all(c >= 3 for c in counts_greedy) and 4 + sum(counts_greedy) <= 16
+    assert 4 + sum(counts_stoch) <= 13
 
 
 

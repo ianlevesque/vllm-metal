@@ -125,7 +125,7 @@ _HIGH_ROW_COST_KNEE = 16
 _CALIBRATED_HIGH_ROW_COST_SCALE = 0.65
 _WIDE_ROW_COST_KNEE = 32
 _CALIBRATED_WIDE_ROW_COST_SCALE = 0.50
-_CALIBRATED_TILE_COST_SHARE = 0.0
+_CALIBRATED_TILE_COST_SHARE = 0.30
 _DEFAULT_DEAD_ROWS_TAU = 0.20
 _EXPLORE_AFTER_IDLE_STEPS = 32
 _COPY_MIN_MATCH = 4
@@ -378,6 +378,7 @@ def _step_cost_factor(
     c1_scale: float = _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE,
     c2_scale: float = 0.0,
     c4_scale: float = 0.0,
+    tile_cost_share: float = _CALIBRATED_TILE_COST_SHARE,
 ) -> float:
     """Piecewise verification step cost model ported from ``spark_ds41``."""
     r = float(total_rows)
@@ -417,13 +418,13 @@ def _step_cost_factor(
             + _CALIBRATED_WIDE_ROW_COST_SCALE * x3
         )
 
-    if _CALIBRATED_TILE_COST_SHARE == 0.0:
+    if tile_cost_share <= 0.0:
         return 1.0 + eff_rc * _piecewise(r)
 
     draft_rows = max(total_rows - num_reqs, 0)
     padded_rows = num_reqs + ((draft_rows + num_reqs - 1) // num_reqs) * num_reqs
-    eff_rows = (1.0 - _CALIBRATED_TILE_COST_SHARE) * _piecewise(r) + (
-        _CALIBRATED_TILE_COST_SHARE * _piecewise(float(padded_rows))
+    eff_rows = (1.0 - tile_cost_share) * _piecewise(r) + (
+        tile_cost_share * _piecewise(float(padded_rows))
     )
     return 1.0 + eff_rc * eff_rows
 
@@ -629,6 +630,12 @@ class DSparkEmbeddedProposer:
         )
         self.c4_stoch_scale = float(
             os.environ.get("VLLM_METAL_ADAPTIVE_C4_STOCH_SCALE", "0.0")
+        )
+        self.tile_cost_share = float(
+            os.environ.get(
+                "VLLM_METAL_ADAPTIVE_TILE_COST_SHARE",
+                str(_CALIBRATED_TILE_COST_SHARE),
+            )
         )
         self.dead_rows_tau = float(
             os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", str(_DEFAULT_DEAD_ROWS_TAU))
@@ -987,10 +994,47 @@ class DSparkEmbeddedProposer:
             dead_tau = dead_tau_b4
         else:
             dead_tau = float(getattr(self, "dead_rows_tau", _DEFAULT_DEAD_ROWS_TAU))
+        c1_stoch_scale = float(getattr(self, "c1_stoch_scale", 0.0))
+        c1_scale = (
+            c1_stoch_scale
+            if (stochastic and b == 1 and c1_stoch_scale > 0.0)
+            else getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
+        )
+        c2_scale = (
+            float(getattr(self, "c2_stoch_scale", 0.0))
+            if (stochastic and b >= 2)
+            else float(getattr(self, "c2_scale", 0.0))
+        )
+        c4_scale = (
+            float(getattr(self, "c4_stoch_scale", 0.0))
+            if (stochastic and b >= 2)
+            else float(getattr(self, "c4_scale", 0.0))
+        )
+        online_cost = getattr(self, "_online_cost", None)
+        eff_row_cost = (
+            online_cost.row_cost(b) if online_cost is not None else self.row_cost
+        )
+        if b <= 1:
+            eff_rc = eff_row_cost * c1_scale
+        elif 2 <= b <= 3 and c2_scale > 0.0:
+            eff_rc = eff_row_cost * c2_scale
+        elif b >= 4 and c4_scale > 0.0:
+            eff_rc = eff_row_cost * c4_scale
+        else:
+            req_scale = (
+                1.0 + _SMALL_BATCH_L2_ROW_COST_BONUS / float(b)
+                if b < _SMALL_BATCH_COALESCE_REQS
+                else 1.0
+            )
+            eff_rc = eff_row_cost * req_scale
+
         if stochastic and b >= 4:
             dead_tau = max(
                 dead_tau, float(getattr(self, "dead_rows_tau_b4_stoch", 0.20))
             )
+        elif not stochastic and dead_tau > 0.0 and eff_rc > 0.0:
+            dead_tau = min(dead_tau, (2.0 * eff_rc) / (1.0 + 3.0 * eff_rc))
+
         candidates: list[tuple[float, int]] = []
         for idx, (limit, p_row) in enumerate(zip(limits, probs, strict=True)):
             s = 1.0
@@ -1013,25 +1057,8 @@ class DSparkEmbeddedProposer:
             total_avail = min(total_avail, eff_max_verify_b4 - b)
         elif 2 <= b <= 3 and max_verify_b2 > b:
             total_avail = min(total_avail, max_verify_b2 - b)
-        c1_stoch_scale = float(getattr(self, "c1_stoch_scale", 0.0))
-        c1_scale = (
-            c1_stoch_scale
-            if (stochastic and b == 1 and c1_stoch_scale > 0.0)
-            else getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
-        )
-        c2_scale = (
-            float(getattr(self, "c2_stoch_scale", 0.0))
-            if (stochastic and b >= 2)
-            else float(getattr(self, "c2_scale", 0.0))
-        )
-        c4_scale = (
-            float(getattr(self, "c4_stoch_scale", 0.0))
-            if (stochastic and b >= 2)
-            else float(getattr(self, "c4_scale", 0.0))
-        )
-        online_cost = getattr(self, "_online_cost", None)
-        eff_row_cost = (
-            online_cost.row_cost(b) if online_cost is not None else self.row_cost
+        tile_cost_share = float(
+            getattr(self, "tile_cost_share", _CALIBRATED_TILE_COST_SHARE)
         )
         best_m = 0
         best_util = float(b) / _step_cost_factor(
@@ -1042,6 +1069,7 @@ class DSparkEmbeddedProposer:
             c1_scale=c1_scale,
             c2_scale=c2_scale,
             c4_scale=c4_scale,
+            tile_cost_share=tile_cost_share,
         )
         cum_gain = float(b)
         for m in range(1, total_avail + 1):
@@ -1054,6 +1082,7 @@ class DSparkEmbeddedProposer:
                 c1_scale=c1_scale,
                 c2_scale=c2_scale,
                 c4_scale=c4_scale,
+                tile_cost_share=tile_cost_share,
             )
             if util > best_util:
                 best_util = util
