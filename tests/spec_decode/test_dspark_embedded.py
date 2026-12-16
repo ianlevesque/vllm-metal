@@ -2357,7 +2357,7 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
         )
 
         async_calls: list[int] = []
-        sync_calls: list[int] = []
+        sync_calls: list[tuple[mx.array, ...]] = []
         orig_async_eval = mx.async_eval
         orig_eval = mx.eval
 
@@ -2366,7 +2366,7 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
             return orig_async_eval(*arrs)
 
         def _spy_eval(*arrs: mx.array):
-            sync_calls.append(len(arrs))
+            sync_calls.append(arrs)
             return orig_eval(*arrs)
 
         monkeypatch.setattr(mx, "async_eval", _spy_async_eval)
@@ -2376,8 +2376,9 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
         assert len(out2.draft_token_ids[0]) == 3
         assert async_calls == []
         assert len(sync_calls) == 1
-        assert sync_calls[0] == 3 + len(proposer.mtp_views or ())
-        assert sync_calls[0] < len(runtime.storage.buffers)
+        assert len(sync_calls[0]) == 3 + len(proposer.mtp_views or ())
+        target_storage_ids = {id(buf) for buf in runtime.storage.buffers}
+        assert all(id(arr) not in target_storage_ids for arr in sync_calls[0])
         assert proposer._defer_ingest_flush is False
     finally:
         runtime.release_kv_memory()

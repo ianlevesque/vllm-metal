@@ -2416,9 +2416,10 @@ def test_wave21_bank_free_gu_ktiled_dn_tg256_and_comp_r2_memo() -> None:
     # 2. Verify ratio=2 per-forward entry_pos/entry_slots memo reuses identical tensors across kv_sources
     # and stays isolated when decode starts at an odd position after even history population.
     args = _make_tiny_args(with_engram=False)
-    args.compress_ratios = (0, 2, 2, 2, 1, 1)
-    args.kv_source_layer_ids = (1, 2, 4)
-    args.index_source_layer_ids = (1, 2, 4)
+    args.compress_ratios = (0, 2, 2, 2, 2, 2)
+    args.kv_source_layer_ids = (1, 2)
+    args.index_source_layer_ids = (1, 2)
+    args.candidate_source_layer_id = 2
     args.index_topk = 16
     paged = Model(args)
     _init_weights(paged, seed=2122)
