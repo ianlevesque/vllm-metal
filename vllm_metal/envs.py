@@ -339,11 +339,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_DSV41_CUSTOM_MOE": _bool("VLLM_METAL_DSV41_CUSTOM_MOE", True),
     # Max idle-engine burst coalescing window in milliseconds (0 disables).
     "VLLM_METAL_IDLE_BURST_COALESCE_MS": _float(
-        "VLLM_METAL_IDLE_BURST_COALESCE_MS", 12.0
+        "VLLM_METAL_IDLE_BURST_COALESCE_MS", 12.0, minimum=0.0, maximum=1000.0
     ),
     # Quiet gap inside an open burst window before flushing pending requests.
     "VLLM_METAL_IDLE_BURST_QUIET_MS": _float(
-        "VLLM_METAL_IDLE_BURST_QUIET_MS", 0.5
+        "VLLM_METAL_IDLE_BURST_QUIET_MS", 0.5, minimum=0.0, maximum=1000.0
     ),
 }
 

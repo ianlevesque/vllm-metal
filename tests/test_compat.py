@@ -1511,8 +1511,8 @@ class TestIdleBurstCoalescer:
                 await self.engine_core.add_request_async(request)
 
         monkeypatch.setattr(async_llm_mod, "AsyncLLM", _StubAsyncLLM)
-        monkeypatch.setenv("VLLM_METAL_IDLE_BURST_COALESCE_MS", "25")
-        monkeypatch.setenv("VLLM_METAL_IDLE_BURST_QUIET_MS", "2")
+        monkeypatch.setenv("VLLM_METAL_IDLE_BURST_COALESCE_MS", "50")
+        monkeypatch.setenv("VLLM_METAL_IDLE_BURST_QUIET_MS", "10")
         compat.ensure_vllm_idle_burst_coalescer_patch()
 
         async def _scenario() -> None:
@@ -1523,8 +1523,8 @@ class TestIdleBurstCoalescer:
                 asyncio.create_task(llm._add_request(r, None, None, 0, None))
                 for r in reqs
             ]
-            # Wait briefly so coroutines register with output_processor inside coalescing window.
-            await asyncio.sleep(0.0002)
+            # Yield one loop tick so tasks register with output_processor inside the 10ms quiet window.
+            await asyncio.sleep(0)
             assert llm.output_processor.active == ["r0", "r1", "r2", "r3"]
             assert llm.engine_core.added == []
             await asyncio.gather(*tasks)

@@ -1187,9 +1187,10 @@ class TestDSV41FusedKernels:
         mx.random.seed(29)
         ops = get_ops()
         t_tok, k_in, n_mid, d_out, num_exp, top_k = 10, 64, 64, 64, 4, 2
-        x = (mx.random.normal((t_tok, k_in)) * 0.25).astype(mx.bfloat16)
         # Inject > 65504 BF16 activation alongside exact-zero weights to verify no FP16 INF*0=NaN.
-        x_np = np.asarray(x).copy()
+        x_np = np.asarray(
+            (mx.random.normal((t_tok, k_in)) * 0.25).astype(mx.float32)
+        ).copy()
         x_np[0, 0] = np.float32(80000.0)
         x = mx.array(x_np).astype(mx.bfloat16)
 
@@ -1217,6 +1218,6 @@ class TestDSV41FusedKernels:
         )
         got = ops.dsv41_moe_combine(exp_out, scores, p_to_out)
         mx.eval(got)
-        got_np = np.asarray(got)
+        got_np = np.asarray(got.astype(mx.float32))
         assert np.all(np.isfinite(got_np))
         np.testing.assert_allclose(got_np, 0.0, atol=1e-6)

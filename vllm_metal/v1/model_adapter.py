@@ -330,6 +330,7 @@ class ModelAdapter(Protocol):
         cache: Any | None = None,
         collect_hidden_states: bool = False,
         logits_indices: mx.array | None = None,
+        greedy_tokens_only: bool = False,
         aux_capture: AuxHiddenStateCapture | None = None,
     ) -> TargetModelForwardOutput:
         """Run the target text model and optionally retain target hidden states.
@@ -353,6 +354,18 @@ class ModelAdapter(Protocol):
         logits_indices: mx.array | None = None,
     ) -> mx.array:
         """Apply ``model``'s output head; needs ``supports_selective_logits``."""
+
+    def supports_vocab_parallel_greedy(self, model: Any) -> bool:
+        """Whether *model* exposes an exact unscaled vocab-parallel greedy head."""
+
+    def project_greedy_tokens(
+        self,
+        model: Any,
+        hidden_states: mx.array,
+        *,
+        logits_indices: mx.array | None = None,
+    ) -> mx.array:
+        """Apply *model*'s ``project_greedy_tokens`` head to final or selected rows."""
 
     def target_input_embeddings(self, model: Any, input_ids: mx.array) -> mx.array:
         """Return target/backbone-dim token embeddings for ``input_ids``."""

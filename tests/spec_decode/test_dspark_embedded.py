@@ -729,14 +729,14 @@ class TestDSparkEmbeddedProposer:
     def test_vocab_parallel_greedy_fast_path_and_sampling(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from vllm_metal.v1.model_adapter import ModelAdapter
+        from vllm_metal.v1.model_adapter import DefaultModelAdapter
         from vllm_metal.v1.model_runner import MetalModelRunner, _PagedForwardState
 
         runner = MetalModelRunner.__new__(MetalModelRunner)
         runner.tp = SimpleNamespace(size=2, rank=1)  # type: ignore[assignment]
         runner._selective_logits_supported = True
         runner._vocab_size = 64
-        runner._model_adapter = ModelAdapter()
+        runner._model_adapter = DefaultModelAdapter()
         runner._paged_request_seq_lens = {"r0": 10, "r1": 10}
         runner._request_states = {
             "p0": SimpleNamespace(prompt_len=4, token_ids=[1, 2, 3, 4], generated_tokens=0, mrope_position_delta=None),
