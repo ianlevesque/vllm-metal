@@ -2131,12 +2131,15 @@ def test_wave13_moe_gu_tg256_mv_and_compressor_trivial_topk() -> None:
         runtime.exit_compacted_decoder()
         runtime._even_proj_by_req.clear()
         comp = l1._inner_ref.compressor
-        saved_views = [v.astype(mx.uint8) for v in runtime.full_views]
+        mx.eval(runtime.full_views[runtime._full_view_idx[1]])
+        saved_np = [np.asarray(v).copy() for v in runtime.full_views]
         shared_fused: dict[str, object] = {}
         l1._compress_and_write_full(x_in[0], shared_fused)
-        fused_full = runtime.full_views[runtime._full_view_idx[1]]
+        fused_raw = runtime.full_views[runtime._full_view_idx[1]]
+        mx.eval(fused_raw)
+        fused_np = np.asarray(fused_raw).copy()
 
-        runtime.full_views = [v.astype(mx.uint8) for v in saved_views]
+        runtime.full_views = [mx.array(a) for a in saved_np]
         runtime._even_proj_by_req.clear()
         orig_kv_call = comp.kv_proj
         orig_gate_call = comp.gate_proj
@@ -2144,23 +2147,23 @@ def test_wave13_moe_gu_tg256_mv_and_compressor_trivial_topk() -> None:
         comp.gate_proj = lambda t, _m=orig_gate_call: _m(t)
         shared_unfused: dict[str, object] = {}
         l1._compress_and_write_full(x_in[0], shared_unfused)
-        unfused_full = runtime.full_views[runtime._full_view_idx[1]]
-        mx.eval(fused_full, unfused_full)
-        assert mx.array_equal(fused_full, unfused_full)
+        unfused_raw = runtime.full_views[runtime._full_view_idx[1]]
+        mx.eval(unfused_raw)
+        assert np.array_equal(fused_np, np.asarray(unfused_raw))
         comp.kv_proj = orig_kv_call
         comp.gate_proj = orig_gate_call
 
         # Replacing weight invalidates _comp_kv_gate_cache (negate rather than scale since kv_norm is scale-invariant).
         comp.kv_proj.weight = -comp.kv_proj.weight
-        runtime.full_views = [v.astype(mx.uint8) for v in saved_views]
+        runtime.full_views = [mx.array(a) for a in saved_np]
         runtime._even_proj_by_req.clear()
         shared_updated: dict[str, object] = {}
         l1._compress_and_write_full(x_in[0], shared_updated)
-        updated_full = runtime.full_views[runtime._full_view_idx[1]]
-        mx.eval(updated_full)
+        updated_raw = runtime.full_views[runtime._full_view_idx[1]]
+        mx.eval(updated_raw)
         assert l1._comp_kv_gate_cache is not None
         assert l1._comp_kv_gate_cache[0][0] == id(comp.kv_proj.weight)
-        assert not mx.array_equal(updated_full, fused_full)
+        assert not np.array_equal(np.asarray(updated_raw), fused_np)
     finally:
         clear_context()
         runtime.release_kv_memory()

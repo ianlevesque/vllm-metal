@@ -1515,6 +1515,7 @@ def test_wave12_c2_scale_b4_dead_tau_and_async_propose(
 def test_wave13_markov_readout_multibatch_unsharded_and_sharded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import mlx.nn as nn
     from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
 
     args = _make_tiny_args(with_mtp=True)
