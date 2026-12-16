@@ -2236,8 +2236,8 @@ def test_wave20_tile_cost_share_and_greedy_effective_dead_rows_tau(
     assert proposer.tile_cost_share == pytest.approx(0.30)
 
     # Greedy eff_rc = 0.034 * 0.45 = 0.0153 -> effective_dead_rows_tau = 0.0306 / 1.0459 ~= 0.0293.
-    # s = [0.65, 0.3575, 0.068, 0.0612] stays >= 0.0293 greedily but is pruned < 0.16 stochastically.
-    p_row = [0.65, 0.55, 0.19, 0.90, 0.05]
+    # s = [0.65, 0.3575, 0.143, 0.1287] stays >= 0.0293 greedily (completing wave m=12) but < 0.16 stochastically.
+    p_row = [0.65, 0.55, 0.40, 0.90, 0.05]
     counts_greedy = proposer._allocate_adaptive_counts(
         ["r0", "r1", "r2", "r3"],
         np.array([p_row] * 4, dtype=np.float64),
