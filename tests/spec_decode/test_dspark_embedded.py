@@ -734,6 +734,8 @@ class TestDSparkEmbeddedProposer:
 
         runner = MetalModelRunner.__new__(MetalModelRunner)
         runner.tp = SimpleNamespace(size=2, rank=1)  # type: ignore[assignment]
+        runner._is_vlm = False
+        runner._multimodal_adapter = None
         runner._selective_logits_supported = True
         runner._vocab_size = 64
         runner._model_adapter = DefaultModelAdapter()
@@ -752,7 +754,7 @@ class TestDSparkEmbeddedProposer:
             def project_greedy_tokens(self, h: mx.array) -> mx.array:
                 return mx.arange(h.shape[1], dtype=mx.int32)[None, :] + 7
 
-        runner._forward_model = SimpleNamespace(
+        runner.model = SimpleNamespace(
             lm_head=_Head(),
             args=SimpleNamespace(tie_word_embeddings=False),
         )
