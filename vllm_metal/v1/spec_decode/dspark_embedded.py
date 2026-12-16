@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Sequence
+from functools import partial
+import os
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
@@ -127,7 +128,7 @@ _ONLINE_COST_MAX_RC = 0.50
 class _OnlineAcceptanceEstimator:
     """Margin-augmented damped IRLS estimator for conditional draft acceptance."""
 
-    REFIT_INTERVAL = 25
+    REFIT_INTERVAL = 100
     DAMPING_OBSERVATIONS = 50.0
     L2 = 1e-3
     INFO_RETENTION = 0.75
@@ -445,6 +446,31 @@ class _OnlineStepCostModel:
         return max(self.min_row_cost, min(self.max_row_cost, float(s / a)))
 
 
+@partial(mx.compile, shapeless=True)
+def _compiled_resolve_top2_tp2_core(
+    v1_0: mx.array,
+    v1_1: mx.array,
+    g0: mx.array,
+    g1: mx.array,
+    v2_0: mx.array,
+    v2_1: mx.array,
+    vocab_size: int,
+    margin_cap: float,
+) -> tuple[mx.array, mx.array]:
+    """Resolve TP=2 global winner ID and top1-top2 margin in a fused kernel."""
+    top1_val = mx.maximum(v1_0, v1_1)
+    sentinel = vocab_size + 1
+    c0 = mx.where(v1_0 == top1_val, g0, sentinel)
+    c1 = mx.where(v1_1 == top1_val, g1, sentinel)
+    winner = mx.minimum(c0, c1).astype(mx.int32)
+    winner = mx.where(winner <= vocab_size, winner, g0)
+    other0 = mx.where(g0 == winner, -float("inf"), v1_0)
+    other1 = mx.where(g1 == winner, -float("inf"), v1_1)
+    top2_val = mx.maximum(mx.maximum(other0, other1), mx.maximum(v2_0, v2_1))
+    margin = mx.minimum(mx.maximum(top1_val - top2_val, 0.0), margin_cap)
+    return winner, margin
+
+
 def _resolve_sharded_top2_margin(
     gathered: mx.array,
     *,
@@ -452,6 +478,18 @@ def _resolve_sharded_top2_margin(
     margin_cap: float = _MARGIN_CAP,
 ) -> tuple[mx.array, mx.array]:
     """Resolve global winner ID and clipped top1-top2 margin from per-rank top2 records."""
+    if int(gathered.shape[0]) == 2:
+        return _compiled_resolve_top2_tp2_core(
+            gathered[0, :, 0].view(mx.float32),
+            gathered[1, :, 0].view(mx.float32),
+            gathered[0, :, 1],
+            gathered[1, :, 1],
+            gathered[0, :, 2].view(mx.float32),
+            gathered[1, :, 2].view(mx.float32),
+            vocab_size,
+            margin_cap,
+        )
+
     v1_all = gathered[:, :, 0].view(mx.float32)
     gids_all = gathered[:, :, 1]
     v2_all = gathered[:, :, 2].view(mx.float32)
@@ -627,6 +665,22 @@ class DSparkEmbeddedProposer:
         self.mtp_views = storage.views(
             [storage.tensors[name][:, 0] for name in self.layer_names]
         )
+        if (
+            self.mtp_views
+            and int(self.mtp.args.head_dim) == 512
+            and callable(getattr(get_ops(), "dsv41_paged_mtp_draft_mla", None))
+        ):
+            num_groups = len(kv_cache_config.kv_cache_groups)
+            for b_warm in (1, 2, 4):
+                warm_out = self._run_draft(
+                    [0] * b_warm,
+                    [1] * b_warm,
+                    [((0,),) * num_groups] * b_warm,
+                    n_draft=self.num_draft_tokens,
+                    replay_starts=[0] * b_warm,
+                )
+                mx.eval(*(arr for arr in warm_out if arr is not None))
+            self._bt_decode_cache.clear()
 
     def release_requests(self, req_ids: set[str]) -> None:
         self._bt_decode_cache.clear()
@@ -671,6 +725,14 @@ class DSparkEmbeddedProposer:
             return_logits=False,
         )
         mx.eval(main_x, *kv_projs, draft_tokens, conf_logits)
+        lm_head = getattr(self.target_model, "lm_head", None)
+        project_greedy = getattr(lm_head, "project_greedy_tokens", None)
+        if callable(project_greedy):
+            greedy_outs = [
+                project_greedy(mx.zeros((1, m, hidden), dtype=self.dtype))
+                for m in (1, 4, 8, 16, 24)
+            ]
+            mx.eval(*greedy_outs)
 
     def _observe_verified_step(self, ctx: ProposeContext) -> None:
         if not self.adaptive_verification:
@@ -1102,7 +1164,7 @@ class DSparkEmbeddedProposer:
         ops = get_ops()
         assert self.mtp_views is not None
         fused_kv = getattr(self.mtp, "_kv_proj_fused", None)
-        if fused_kv is not None and int(main_x.shape[0]) == 1:
+        if fused_kv is not None:
             kv_cat = mx.quantized_matmul(
                 main_x,
                 fused_kv.weight,
@@ -1111,7 +1173,9 @@ class DSparkEmbeddedProposer:
                 group_size=fused_kv.group_size,
                 bits=fused_kv.bits,
                 mode=fused_kv.mode,
-            ).astype(self.dtype)
+            )
+            if kv_cat.dtype != self.dtype:
+                kv_cat = kv_cat.astype(self.dtype)
             splits = getattr(
                 self.mtp,
                 "_kv_proj_splits",
@@ -1298,8 +1362,9 @@ class DSparkEmbeddedProposer:
 
             fused_qk = getattr(attn, "_q_a_kv_fused", None)
             if fused_qk is not None:
+                x_2d = x.reshape(b * block_size, -1)
                 qkv = mx.quantized_matmul(
-                    x,
+                    x_2d,
                     fused_qk.weight,
                     fused_qk.scales,
                     transpose=True,
@@ -1307,18 +1372,19 @@ class DSparkEmbeddedProposer:
                     bits=fused_qk.bits,
                     mode=fused_qk.mode,
                 )
-                q_raw = qkv[..., : attn.q_lora_rank]
-                kv_raw = qkv[..., attn.q_lora_rank :]
+                q_raw = qkv[:, : attn.q_lora_rank]
+                kv_raw = qkv[:, attn.q_lora_rank :]
             else:
-                q_raw = attn.q_a_proj(x)
-                kv_raw = attn.kv_proj(x)
+                q_raw = attn.q_a_proj(x).reshape(b * block_size, attn.q_lora_rank)
+                kv_raw = attn.kv_proj(x).reshape(b * block_size, attn.head_dim)
 
             q_res = attn.q_a_norm(q_raw)
             q_flat = attn.q_b_proj(q_res).reshape(
                 b * block_size, attn.num_heads, attn.head_dim
             )
+            q_in = q_flat if q_flat.dtype == self.dtype else q_flat.astype(self.dtype)
             q_roped = ops.dsv41_paged_rope(
-                q_flat.astype(self.dtype),
+                q_in,
                 pos_flat,
                 attn.rope._freqs,
                 scale=1.0,
@@ -1326,18 +1392,32 @@ class DSparkEmbeddedProposer:
                 inverse=False,
             )
 
-            kv_flat = attn.kv_norm(kv_raw).reshape(b * block_size, 1, attn.head_dim)
-            kv_roped = ops.dsv41_paged_rope(
-                kv_flat.astype(self.dtype),
-                pos_flat,
-                attn.rope._freqs,
-                scale=1.0,
-                mscale=float(attn.rope.mscale),
-                inverse=False,
-            ).reshape(b, block_size, attn.head_dim)
-            draft_kv = _fake_quant_fp8(kv_roped, 32).reshape(
-                b * block_size, attn.head_dim
-            ).astype(self.dtype)
+            if attn.head_dim == 512 and hasattr(ops, "dsv41_kv_norm_rope_fake_fp8"):
+                kv_in = kv_raw if kv_raw.dtype == self.dtype else kv_raw.astype(self.dtype)
+                draft_kv = ops.dsv41_kv_norm_rope_fake_fp8(
+                    kv_in,
+                    attn.kv_norm.weight,
+                    pos_flat,
+                    attn.rope._freqs,
+                    float(attn.kv_norm.eps),
+                    1.0,
+                    float(attn.rope.mscale),
+                )
+            else:
+                kv_flat = attn.kv_norm(kv_raw).reshape(b * block_size, 1, attn.head_dim)
+                kv_roped = ops.dsv41_paged_rope(
+                    kv_flat if kv_flat.dtype == self.dtype else kv_flat.astype(self.dtype),
+                    pos_flat,
+                    attn.rope._freqs,
+                    scale=1.0,
+                    mscale=float(attn.rope.mscale),
+                    inverse=False,
+                ).reshape(b, block_size, attn.head_dim)
+                draft_kv = _fake_quant_fp8(kv_roped, 32).reshape(
+                    b * block_size, attn.head_dim
+                )
+                if draft_kv.dtype != self.dtype:
+                    draft_kv = draft_kv.astype(self.dtype)
 
             win_bt = bt_by_group[self._group_by_layer[m]]
             sinks_f32 = getattr(attn, "_sinks_f32", None)

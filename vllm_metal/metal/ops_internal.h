@@ -275,6 +275,11 @@ array dsv41_kv_norm_rope_write_window_fn(
     const array& slot_mapping, const array& query_pos, const array& freqs,
     float eps, float rope_scale = 1.0f, float mscale = 1.0f);
 
+array dsv41_kv_norm_rope_fake_fp8_fn(
+    const array& kv_raw, const array& norm_weight, const array& query_pos,
+    const array& freqs, float eps, float rope_scale = 1.0f,
+    float mscale = 1.0f);
+
 std::tuple<array, array, array> dsv41_moe_group_routes_fn(
     const array& inds, int num_experts);
 

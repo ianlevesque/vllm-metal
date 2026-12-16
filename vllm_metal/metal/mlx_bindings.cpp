@@ -613,6 +613,12 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("eps"), nb::arg("rope_scale") = 1.0f, nb::arg("mscale") = 1.0f,
         "Fused RMSNorm + trailing-64 YarnRoPE + MXFP8 window KV cache write.");
 
+  m.def("dsv41_kv_norm_rope_fake_fp8", &dsv41_kv_norm_rope_fake_fp8_fn,
+        nb::arg("kv_raw"), nb::arg("norm_weight"), nb::arg("query_pos"),
+        nb::arg("freqs"), nb::arg("eps"), nb::arg("rope_scale") = 1.0f,
+        nb::arg("mscale") = 1.0f,
+        "Fused RMSNorm + trailing-64 YarnRoPE + block-32 FP8 round-trip.");
+
   m.def("dsv41_moe_group_routes", &dsv41_moe_group_routes_fn,
         nb::arg("inds"), nb::arg("num_experts"),
         "Deterministic device-side MoE route deduplication into expert chunks <= 4.");

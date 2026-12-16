@@ -1180,3 +1180,51 @@ def test_markov_readout_replicated_vocab_under_tp_skips_all_gather(
     assert got_margins is not None and ref_margins is not None
     assert mx.allclose(got_margins, ref_margins, atol=1e-5, rtol=1e-5)
 
+
+def test_resolve_sharded_top2_margin_tp2_matches_general_solver() -> None:
+    from vllm_metal.v1.spec_decode.dspark_embedded import _resolve_sharded_top2_margin
+
+    # Pack [world=2, B=5, 3] with distinct maxima, exact ties (rank0 wins),
+    # negative scores, -inf empty shard, and margin clamping above margin_cap.
+    v1 = mx.array(
+        [
+            [5.0, 4.0, -3.5, 100.0, 2.0],
+            [2.0, 4.0, -3.5, -float("inf"), 6.0],
+        ],
+        dtype=mx.float32,
+    )
+    gids = mx.array(
+        [
+            [11, 12, 13, 14, 15],
+            [101, 102, 103, 100, 105],
+        ],
+        dtype=mx.int32,
+    )
+    v2 = mx.array(
+        [
+            [3.5, 1.0, -5.0, 10.0, 1.5],
+            [1.0, 3.0, -4.0, -float("inf"), 5.25],
+        ],
+        dtype=mx.float32,
+    )
+    gathered = mx.stack([v1.view(mx.int32), gids, v2.view(mx.int32)], axis=-1)
+
+    got_win, got_margin = _resolve_sharded_top2_margin(
+        gathered, vocab_size=200, margin_cap=64.0
+    )
+
+    # Compare against world>2 path by duplicating rank1 with -inf candidates.
+    inf_row = mx.full((1, 5), -float("inf"), dtype=mx.float32)
+    gid_pad = mx.full((1, 5), 199, dtype=mx.int32)
+    pad_row = mx.stack([inf_row.view(mx.int32), gid_pad, inf_row.view(mx.int32)], axis=-1)
+    gathered_w3 = mx.concatenate([gathered, pad_row], axis=0)
+    ref_win, ref_margin = _resolve_sharded_top2_margin(
+        gathered_w3, vocab_size=200, margin_cap=64.0
+    )
+
+    mx.eval(got_win, got_margin, ref_win, ref_margin)
+    assert mx.array_equal(got_win, ref_win)
+    assert mx.allclose(got_margin, ref_margin, atol=1e-6, rtol=1e-6)
+    assert got_win.tolist() == [11, 12, 13, 14, 105]
+    assert np.allclose(np.asarray(got_margin), [1.5, 0.0, 0.0, 64.0, 0.75], atol=1e-6)
+

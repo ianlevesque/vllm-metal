@@ -562,6 +562,8 @@ class DSV41KvNormRopeWriteWindowPrimitive : public UnaryPrimitive {
     const int block_size = static_cast<int>(window_cache.shape(1));
     const int64_t block_stride = window_cache.strides()[0];
     const int64_t slot_stride = window_cache.strides()[1];
+    const int64_t kv_row_stride = kv_raw.strides()[0];
+    const int64_t kv_col_stride = kv_raw.strides()[1];
 
     auto s = stream();
     auto& d = metal::device(s.device);
@@ -584,6 +586,8 @@ class DSV41KvNormRopeWriteWindowPrimitive : public UnaryPrimitive {
     enc.set_bytes(block_size, 9);
     enc.set_bytes(block_stride, 10);
     enc.set_bytes(slot_stride, 11);
+    enc.set_bytes(kv_row_stride, 12);
+    enc.set_bytes(kv_col_stride, 13);
     enc.dispatch_threadgroups(
         MTL::Size::Make(total_tokens, 1, 1),
         MTL::Size::Make(512, 1, 1));
@@ -593,6 +597,71 @@ class DSV41KvNormRopeWriteWindowPrimitive : public UnaryPrimitive {
 
   bool is_equivalent(const Primitive& other) const override {
     auto* rhs = dynamic_cast<const DSV41KvNormRopeWriteWindowPrimitive*>(&other);
+    return rhs && rhs->eps_ == eps_ && rhs->rope_scale_ == rope_scale_ &&
+        rhs->mscale_ == mscale_;
+  }
+
+ private:
+  float eps_;
+  float rope_scale_;
+  float mscale_;
+};
+
+class DSV41KvNormRopeFakeFp8Primitive : public UnaryPrimitive {
+ public:
+  DSV41KvNormRopeFakeFp8Primitive(
+      Stream stream, float eps, float rope_scale, float mscale)
+      : UnaryPrimitive(stream),
+        eps_(eps),
+        rope_scale_(rope_scale),
+        mscale_(mscale) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("DSV41KvNormRopeFakeFp8 only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    out.set_data(allocator::malloc(out.nbytes()));
+    const array& kv_raw = inputs[0];
+    const array& norm_weight = inputs[1];
+    const array& query_pos = inputs[2];
+    const array& freqs = inputs[3];
+
+    const int total_tokens = static_cast<int>(kv_raw.shape(0));
+    if (total_tokens == 0) {
+      return;
+    }
+    const int64_t kv_row_stride = kv_raw.strides()[0];
+    const int64_t kv_col_stride = kv_raw.strides()[1];
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    const std::string kname =
+        "dsv41_kv_norm_rope_fake_fp8_" + dsv41_kernel_suffix(kv_raw.dtype());
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* kernel = d.get_kernel(kname, lib, kname, {});
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(out, 0);
+    enc.set_input_array(kv_raw, 1);
+    enc.set_input_array(norm_weight, 2);
+    enc.set_input_array(query_pos, 3);
+    enc.set_input_array(freqs, 4);
+    enc.set_bytes(eps_, 5);
+    enc.set_bytes(rope_scale_, 6);
+    enc.set_bytes(mscale_, 7);
+    enc.set_bytes(kv_row_stride, 8);
+    enc.set_bytes(kv_col_stride, 9);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(total_tokens, 1, 1),
+        MTL::Size::Make(512, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41KvNormRopeFakeFp8"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41KvNormRopeFakeFp8Primitive*>(&other);
     return rhs && rhs->eps_ == eps_ && rhs->rope_scale_ == rope_scale_ &&
         rhs->mscale_ == mscale_;
   }
@@ -1981,9 +2050,49 @@ array dsv41_kv_norm_rope_write_window_fn(
       window_cache.shape(),
       window_cache.dtype(),
       std::move(prim),
-      {window_cache, contiguous_if_needed(kv_raw), nw,
+      {window_cache, kv_raw, nw,
        contiguous_if_needed(slot_mapping), contiguous_if_needed(query_pos),
        contiguous_if_needed(freqs)});
+}
+
+array dsv41_kv_norm_rope_fake_fp8_fn(
+    const array& kv_raw,
+    const array& norm_weight,
+    const array& query_pos,
+    const array& freqs,
+    float eps,
+    float rope_scale,
+    float mscale) {
+  if (kv_raw.ndim() != 2 || kv_raw.shape(1) != 512) {
+    throw std::invalid_argument(
+        "dsv41_kv_norm_rope_fake_fp8: kv_raw must be [T, 512]");
+  }
+  dsv41_kernel_suffix(kv_raw.dtype());
+  if (norm_weight.ndim() != 1 || norm_weight.shape(0) != 512) {
+    throw std::invalid_argument(
+        "dsv41_kv_norm_rope_fake_fp8: norm_weight must be [512]");
+  }
+  const int t = static_cast<int>(kv_raw.shape(0));
+  if (query_pos.ndim() != 1 || query_pos.dtype() != int32 ||
+      query_pos.shape(0) != t) {
+    throw std::invalid_argument(
+        "dsv41_kv_norm_rope_fake_fp8: query_pos must be 1-D int32 matching T");
+  }
+  if (freqs.ndim() != 1 || freqs.dtype() != float32 || freqs.shape(0) != 32) {
+    throw std::invalid_argument(
+        "dsv41_kv_norm_rope_fake_fp8: freqs must be [32] float32");
+  }
+  const array nw = (norm_weight.dtype() == kv_raw.dtype())
+      ? contiguous_if_needed(norm_weight)
+      : contiguous_if_needed(
+            astype(norm_weight, kv_raw.dtype(), default_stream(Device::gpu)));
+  auto prim = std::make_shared<DSV41KvNormRopeFakeFp8Primitive>(
+      default_stream(Device::gpu), eps, rope_scale, mscale);
+  return array(
+      kv_raw.shape(),
+      kv_raw.dtype(),
+      std::move(prim),
+      {kv_raw, nw, contiguous_if_needed(query_pos), contiguous_if_needed(freqs)});
 }
 
 std::tuple<array, array, array> dsv41_moe_group_routes_fn(

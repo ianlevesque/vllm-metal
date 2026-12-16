@@ -948,6 +948,8 @@ template <typename T>
     constant int &block_size [[buffer(9)]],
     constant int64_t &block_stride [[buffer(10)]],
     constant int64_t &slot_stride [[buffer(11)]],
+    constant int64_t &kv_row_stride [[buffer(12)]],
+    constant int64_t &kv_col_stride [[buffer(13)]],
     uint tg_id [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -958,7 +960,8 @@ template <typename T>
   }
 
   const uint dim = sg * 32u + lane;
-  const float x_val = float(kv_raw[int64_t(tok) * 512 + dim]);
+  const float x_val = float(
+      kv_raw[int64_t(tok) * kv_row_stride + int64_t(dim) * kv_col_stride]);
 
   threadgroup float sh_ss[16];
   threadgroup float sh_inv_rms;
@@ -1015,13 +1018,94 @@ template [[host_name("dsv41_kv_norm_rope_write_window_bfloat16_t")]]
     device uint8_t *, const device bfloat16_t *, const device bfloat16_t *,
     const device int *, const device int *, const device float *,
     constant float &, constant float &, constant float &, constant int &,
-    constant int64_t &, constant int64_t &, uint, uint, uint);
+    constant int64_t &, constant int64_t &, constant int64_t &,
+    constant int64_t &, uint, uint, uint);
 template [[host_name("dsv41_kv_norm_rope_write_window_half")]]
 [[kernel]] void dsv41_kv_norm_rope_write_window<half>(
     device uint8_t *, const device half *, const device half *,
     const device int *, const device int *, const device float *,
     constant float &, constant float &, constant float &, constant int &,
-    constant int64_t &, constant int64_t &, uint, uint, uint);
+    constant int64_t &, constant int64_t &, constant int64_t &,
+    constant int64_t &, uint, uint, uint);
+
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(512)]] void dsv41_kv_norm_rope_fake_fp8(
+    device T *out [[buffer(0)]],
+    const device T *kv_raw [[buffer(1)]],
+    const device T *norm_weight [[buffer(2)]],
+    const device int *query_pos [[buffer(3)]],
+    const device float *freqs [[buffer(4)]],
+    constant float &eps [[buffer(5)]],
+    constant float &rope_scale [[buffer(6)]],
+    constant float &mscale [[buffer(7)]],
+    constant int64_t &kv_row_stride [[buffer(8)]],
+    constant int64_t &kv_col_stride [[buffer(9)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int tok = int(tg_id);
+  const uint dim = sg * 32u + lane;
+  const float x_val = float(
+      kv_raw[int64_t(tok) * kv_row_stride + int64_t(dim) * kv_col_stride]);
+
+  threadgroup float sh_ss[16];
+  threadgroup float sh_inv_rms;
+  const float ss_sg = simd_sum(x_val * x_val);
+  if (lane == 0u) {
+    sh_ss[sg] = ss_sg;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const float v = (lane < 16u) ? sh_ss[lane] : 0.0f;
+    const float total_ss = simd_sum(v);
+    if (lane == 0u) {
+      sh_inv_rms = metal::precise::rsqrt(total_ss / 512.0f + eps);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Match MLX rms_norm + trailing-64 YarnRoPE + block-32 FP8 round-trip.
+  float val = float(norm_weight[dim] * T(x_val * sh_inv_rms));
+  if (sg >= 14u) {
+    const float partner = simd_shuffle_xor(val, 1u);
+    const bool is_odd = (lane & 1u) != 0u;
+    const int pair = int((sg - 14u) * 16u + (lane >> 1));
+    float re = 0.0f;
+    float ro = 0.0f;
+    dsv41_yarn_rope_pair(
+        is_odd ? partner : val,
+        is_odd ? val : partner,
+        query_pos[tok],
+        freqs[pair],
+        rope_scale,
+        mscale,
+        false,
+        re,
+        ro);
+    val = float(T(is_odd ? ro : re));
+  }
+
+  const float amax = max(simd_max(fabs(val)), 1e-4f);
+  const float exp_f = ceil(log2(amax / 448.0f));
+  const float scale = exp2(exp_f);
+  const uint8_t fp8 =
+      dsv41_encode_fp8_e4m3(clamp(val / scale, -448.0f, 448.0f));
+  out[int64_t(tok) * 512 + dim] =
+      T(dsv41_decode_fp8_ue8m0(fp8, 127u) * scale);
+}
+
+template [[host_name("dsv41_kv_norm_rope_fake_fp8_bfloat16_t")]]
+[[kernel]] void dsv41_kv_norm_rope_fake_fp8<bfloat16_t>(
+    device bfloat16_t *, const device bfloat16_t *, const device bfloat16_t *,
+    const device int *, const device float *, constant float &,
+    constant float &, constant float &, constant int64_t &,
+    constant int64_t &, uint, uint, uint);
+template [[host_name("dsv41_kv_norm_rope_fake_fp8_half")]]
+[[kernel]] void dsv41_kv_norm_rope_fake_fp8<half>(
+    device half *, const device half *, const device half *,
+    const device int *, const device float *, constant float &,
+    constant float &, constant float &, constant int64_t &,
+    constant int64_t &, uint, uint, uint);
 
 // ---------------------------------------------------------------------------
 // 6. Expert-Deduplicated MXFP4 MoE (MAX_M = 4, zero-barrier, compact [P, N])

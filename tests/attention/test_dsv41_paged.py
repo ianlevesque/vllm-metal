@@ -1550,3 +1550,48 @@ class TestDSV41FusedKernels:
                 atol=1e-3,
                 rtol=1e-3,
             )
+
+    def test_wave7_strided_kv_norm_rope_write_window_and_fake_fp8_parity(self) -> None:
+        from mlx_lm.models.deepseek_v41.layers import _fake_quant_fp8
+
+        ops = get_ops()
+        mx.random.seed(67)
+        rope = YarnRoPE(64, traditional=True, base=10000.0, scaling_factor=16.0, mscale=1.0)
+        for dt in (mx.bfloat16, mx.float16):
+            for n_rows in (1, 6, 10):
+                qkv = (mx.random.normal((n_rows, 1792)) * 0.4).astype(dt)
+                kv_strided = qkv[:, 1280:]
+                kv_contig = mx.contiguous(kv_strided)
+                nw = mx.random.uniform(0.5, 1.5, shape=(512,)).astype(dt)
+                slots = mx.arange(n_rows, dtype=mx.int32)
+                pos = mx.arange(n_rows, dtype=mx.int32) + 5
+                eps = 1e-6
+
+                win_strided = mx.zeros((2, 16, 528), dtype=mx.uint8)
+                win_contig = mx.zeros((2, 16, 528), dtype=mx.uint8)
+                win_strided = ops.dsv41_kv_norm_rope_write_window(
+                    kv_strided, nw, win_strided, slots, pos, rope._freqs, eps, 1.0, float(rope.mscale)
+                )
+                win_contig = ops.dsv41_kv_norm_rope_write_window(
+                    kv_contig, nw, win_contig, slots, pos, rope._freqs, eps, 1.0, float(rope.mscale)
+                )
+
+                got_fp8 = ops.dsv41_kv_norm_rope_fake_fp8(
+                    kv_strided, nw, pos, rope._freqs, eps, 1.0, float(rope.mscale)
+                )
+                normed = mx.fast.rms_norm(kv_contig, nw, eps)
+                tail_kv = rope(
+                    normed[..., -64:].astype(mx.float32)[:, None, None, :],
+                    offset=pos,
+                    scale=1.0,
+                    inverse=False,
+                )[:, 0, 0, :].astype(dt)
+                kv_roped = mx.concatenate([normed[..., :-64], tail_kv], axis=-1)
+                ref_fp8 = _fake_quant_fp8(kv_roped, 32).astype(dt)
+
+                mx.eval(win_strided, win_contig, got_fp8, ref_fp8)
+                assert np.array_equal(np.asarray(win_strided), np.asarray(win_contig))
+                assert np.array_equal(
+                    np.asarray(got_fp8.astype(mx.float32)),
+                    np.asarray(ref_fp8.astype(mx.float32)),
+                )

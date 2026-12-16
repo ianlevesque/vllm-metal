@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import functools
 import math
+import os
 from typing import Any
 
 import mlx.core as mx
@@ -207,6 +208,14 @@ class _PagedTextModel(nn.Module):
         dict.update(self, inner)
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "runtime", runtime)
+        raw_layers = os.environ.get("VLLM_METAL_DSV41_ASYNC_EVAL_LAYERS", "2,12,24").strip()
+        if raw_layers.lower() in ("", "off", "none"):
+            async_layers: frozenset[int] = frozenset()
+        else:
+            async_layers = frozenset(
+                int(tok.strip()) for tok in raw_layers.split(",") if tok.strip()
+            )
+        object.__setattr__(self, "_decode_async_layers", async_layers)
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -419,7 +428,7 @@ class _PagedTextModel(nn.Module):
                     if (
                         int(streams.shape[1]) <= 80
                         and not ced_skip_all
-                        and layer.layer_idx == 2
+                        and layer.layer_idx in self._decode_async_layers
                     ):
                         mx.async_eval(streams, pre_mix, h_ffn, ffn_post, ffn_comb)
                     elif int(streams.shape[1]) >= 1024 and (layer.layer_idx & 7) == 7:
@@ -804,8 +813,9 @@ class _PagedAttention(nn.Module):
 
         q_residual = attn.q_a_norm(q_raw)
         q = attn.q_b_proj(q_residual).reshape(t_count, self._num_heads, self._head_dim)
+        q_in = q if q.dtype == runtime_dtype else q.astype(runtime_dtype)
         q = ops.dsv41_paged_rope(
-            q.astype(runtime_dtype),
+            q_in,
             query_pos,
             rope_freqs,
             scale=rope_scale,
@@ -816,8 +826,9 @@ class _PagedAttention(nn.Module):
         win_group = runtime._groups[self._win_name]
         win_slot_mapping, win_block_tables = runtime._group_meta(win_group)
         win_view = runtime.window_views[self.layer_id]
+        kv_in = kv_raw if kv_raw.dtype == runtime_dtype else kv_raw.astype(runtime_dtype)
         updated_win = ops.dsv41_kv_norm_rope_write_window(
-            kv_raw.astype(runtime_dtype),
+            kv_in,
             attn.kv_norm.weight,
             win_view,
             win_slot_mapping,
