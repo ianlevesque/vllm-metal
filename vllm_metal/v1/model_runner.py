@@ -14,6 +14,7 @@ Key contracts:
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
+import os
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
 from unittest.mock import NonCallableMock
 
@@ -2648,7 +2649,8 @@ class MetalModelRunner:
             self._draft_token_ids = None
         else:
             use_async_propose = (
-                not isinstance(self._drafter, NonCallableMock)
+                os.environ.get("VLLM_METAL_ASYNC_PROPOSE", "0") == "1"
+                and not isinstance(self._drafter, NonCallableMock)
                 and "propose" not in getattr(self._drafter, "__dict__", {})
                 and callable(getattr(self._drafter, "propose_async", None))
             )
