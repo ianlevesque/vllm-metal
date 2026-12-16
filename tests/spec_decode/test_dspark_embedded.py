@@ -788,6 +788,7 @@ class TestDSparkEmbeddedProposer:
         )
         monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", "0.20")
         proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+        assert proposer.online_irls is False
         assert ctrl.use_block_verification is True
         # probs: j=0 -> 0.50 (survival=0.50); j=1 -> 0.30 (survival=0.15 < 0.20 -> cut!);
         # even if j=2 has prob=0.99 it cannot enter after dead-row survival < 0.20.
@@ -798,17 +799,54 @@ class TestDSparkEmbeddedProposer:
         )
         assert counts[0] <= 1
 
-        # IRLS ignores stochastic proposals (temperature > 0) so the warm
-        # greedy calibration is not corrupted during temperature=1.0 serving.
-        proposer._last_proposed["r_stoch"] = (
+        # By default (VLLM_METAL_DSPARK_ONLINE_IRLS="0"), online IRLS is frozen at the
+        # offline-calibrated 1214 warm prior even on greedy steps so long/mixed runs do
+        # not degrade mid-serve.
+        n_before_default = float(np.sum(proposer._estimator._n))
+        slope_before = proposer._estimator.slope
+        intercept_before = proposer._estimator.intercept.copy()
+        proposer._last_proposed["r_default_greedy"] = (
+            np.ones((4,), dtype=np.float64),
+            2,
+            False,
+        )
+        seg_dg = SimpleNamespace(req_id="r_default_greedy")
+        req_dg = SimpleNamespace(sampling_params=SamplingParams(temperature=0.0))
+        proposer._observe_verified_step(
+            ProposeContext(
+                target_hidden_states=None,
+                target_aux_hidden_states=(),
+                decode_reqs=[("r_default_greedy", req_dg)],  # type: ignore[list-item]
+                decode_segments=(seg_dg,),  # type: ignore[arg-type]
+                decode_token_ids=([1, 2, 3],),
+                prefill_reqs=(),
+                prefill_token_ids=(),
+                prefill_result_modes=(),
+                request_states={"r_default_greedy": req_dg},  # type: ignore[dict-item]
+                cu_seqlens=[0, 3],
+                num_decode_segments=1,
+                num_speculative_tokens=4,
+                finished_req_ids=set(),
+            )
+        )
+        assert float(np.sum(proposer._estimator._n)) == n_before_default
+        assert proposer._estimator.slope == slope_before
+        np.testing.assert_array_equal(proposer._estimator.intercept, intercept_before)
+
+        # When VLLM_METAL_DSPARK_ONLINE_IRLS="1" is enabled, IRLS still ignores
+        # stochastic proposals (temperature > 0) and updates only on greedy steps.
+        monkeypatch.setenv("VLLM_METAL_DSPARK_ONLINE_IRLS", "1")
+        proposer_irls = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+        assert proposer_irls.online_irls is True
+        proposer_irls._last_proposed["r_stoch"] = (
             np.ones((4,), dtype=np.float64),
             2,
             False,
         )
         seg_s = SimpleNamespace(req_id="r_stoch")
         req_s = SimpleNamespace(sampling_params=SamplingParams(temperature=0.8))
-        n_before = float(np.sum(proposer._estimator._n))
-        proposer._observe_verified_step(
+        n_before = float(np.sum(proposer_irls._estimator._n))
+        proposer_irls._observe_verified_step(
             ProposeContext(
                 target_hidden_states=None,
                 target_aux_hidden_states=(),
@@ -825,16 +863,16 @@ class TestDSparkEmbeddedProposer:
                 finished_req_ids=set(),
             )
         )
-        assert float(np.sum(proposer._estimator._n)) == n_before
+        assert float(np.sum(proposer_irls._estimator._n)) == n_before
 
-        proposer._last_proposed["r_greedy"] = (
+        proposer_irls._last_proposed["r_greedy"] = (
             np.ones((4,), dtype=np.float64),
             2,
             False,
         )
         seg_g = SimpleNamespace(req_id="r_greedy")
         req_g = SimpleNamespace(sampling_params=SamplingParams(temperature=0.0))
-        proposer._observe_verified_step(
+        proposer_irls._observe_verified_step(
             ProposeContext(
                 target_hidden_states=None,
                 target_aux_hidden_states=(),
@@ -851,7 +889,7 @@ class TestDSparkEmbeddedProposer:
                 finished_req_ids=set(),
             )
         )
-        assert float(np.sum(proposer._estimator._n)) == n_before + 2.0
+        assert float(np.sum(proposer_irls._estimator._n)) == n_before + 2.0
 
     def test_vocab_parallel_greedy_fast_path_and_sampling(
         self, monkeypatch: pytest.MonkeyPatch

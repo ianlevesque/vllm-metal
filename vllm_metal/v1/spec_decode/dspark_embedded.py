@@ -583,6 +583,12 @@ class DSparkEmbeddedProposer:
         self.max_verify_rows_b4 = int(
             os.environ.get("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4", "0")
         )
+        self.online_irls = (
+            os.environ.get("VLLM_METAL_DSPARK_ONLINE_IRLS", "0") == "1"
+        )
+        self.copy_min_match = int(
+            os.environ.get("VLLM_METAL_DSPARK_COPY_MIN_MATCH", str(_COPY_MIN_MATCH))
+        )
         sharding_group = getattr(mtp, "sharding_group", None)
         is_distributed = sharding_group is not None and sharding_group.size() > 1
         use_online = (
@@ -613,7 +619,7 @@ class DSparkEmbeddedProposer:
         self._valid_ends: dict[str, int] = {}
         self._floors: dict[str, int] = {}
         self._estimator = _OnlineAcceptanceEstimator(self.num_draft_tokens)
-        self._copy_drafter = _CopyDrafter(min_match=_COPY_MIN_MATCH)
+        self._copy_drafter = _CopyDrafter(min_match=self.copy_min_match)
         self._last_proposed: dict[str, tuple[np.ndarray | None, int, bool]] = {}
         self._idle_zero_steps: dict[str, int] = {}
         self._cached_noise_vec: mx.array | None = None
@@ -865,7 +871,7 @@ class DSparkEmbeddedProposer:
             accepted = max(0, len(sampled) - 1)
             if was_copy:
                 self._copy_drafter.observe(req_id, accepted, drafted_len)
-            elif feats_row is not None:
+            elif feats_row is not None and getattr(self, "online_irls", False):
                 req_state = req_by_id.get(req_id)
                 temp = (
                     float(getattr(req_state.sampling_params, "temperature", 0.0) or 0.0)

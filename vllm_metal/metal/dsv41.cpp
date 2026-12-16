@@ -715,15 +715,13 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
       int num_experts,
       bool write_indirect = false,
       int gu_tiles_x = 0,
-      int dn_tiles_x = 0,
-      int chunk_size = 4)
+      int dn_tiles_x = 0)
       : Primitive(stream),
         p_(p),
         num_experts_(num_experts),
         write_indirect_(write_indirect),
         gu_tiles_x_(gu_tiles_x),
-        dn_tiles_x_(dn_tiles_x),
-        chunk_size_(chunk_size) {}
+        dn_tiles_x_(dn_tiles_x) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("DSV41MoeGroupRoutes only supports GPU");
@@ -759,7 +757,6 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
     enc.set_bytes(gu_tiles_x_, 7);
     enc.set_bytes(dn_tiles_x_, 8);
     enc.set_bytes(write_indirect_i, 9);
-    enc.set_bytes(chunk_size_, 10);
     enc.dispatch_threadgroups(
         MTL::Size::Make(1, 1, 1),
         MTL::Size::Make(512, 1, 1));
@@ -772,8 +769,7 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
     return rhs && rhs->p_ == p_ && rhs->num_experts_ == num_experts_ &&
         rhs->write_indirect_ == write_indirect_ &&
         rhs->gu_tiles_x_ == gu_tiles_x_ &&
-        rhs->dn_tiles_x_ == dn_tiles_x_ &&
-        rhs->chunk_size_ == chunk_size_;
+        rhs->dn_tiles_x_ == dn_tiles_x_;
   }
 
  private:
@@ -782,7 +778,6 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
   bool write_indirect_;
   int gu_tiles_x_;
   int dn_tiles_x_;
-  int chunk_size_;
 };
 
 class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
@@ -812,11 +807,9 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
     if (p == 0 || x.shape(0) == 0) {
       return;
     }
-    const int chunk_width = static_cast<int>(chunk_pairs.shape(0) / p);
     const int k = static_cast<int>(x.shape(1));
     const int n = static_cast<int>(gate_w.shape(1));
-    const bool use_tg256 =
-        (chunk_width == 8) || (static_cast<int>(x.shape(0)) >= 2);
+    const bool use_tg256 = static_cast<int>(x.shape(0)) >= 2;
 
     auto s = stream();
     auto& d = metal::device(s.device);
@@ -842,9 +835,6 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
     enc.set_bytes(n, 9);
     enc.set_bytes(top_k_, 10);
     enc.set_bytes(limit_, 11);
-    if (use_tg256) {
-      enc.set_bytes(chunk_width, 12);
-    }
 
     const int threads = use_tg256 ? 256 : 64;
     if (has_indirect_) {
@@ -896,11 +886,9 @@ class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
     if (p == 0) {
       return;
     }
-    const int chunk_width = static_cast<int>(chunk_pairs.shape(0) / p);
     const int k = static_cast<int>(inter.shape(1));
     const int n = static_cast<int>(down_w.shape(1));
     const bool use_tg256 =
-        (chunk_width == 8) ||
         (kernel_threads_ == 256) ||
         (kernel_threads_ == 0 && p >= 12 && k <= 1152 && (k % 128) == 0);
 
@@ -924,9 +912,6 @@ class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
     enc.set_input_array(chunk_pairs, 5);
     enc.set_bytes(k, 6);
     enc.set_bytes(n, 7);
-    if (use_tg256) {
-      enc.set_bytes(chunk_width, 8);
-    }
 
     const int threads = use_tg256 ? 256 : 64;
     if (has_indirect_) {
@@ -2177,8 +2162,7 @@ std::tuple<array, array, array> dsv41_moe_group_routes_fn(
 }
 
 std::tuple<array, array, array, array> dsv41_moe_group_routes_indirect_fn(
-    const array& inds, int num_experts, int gu_tiles_x, int dn_tiles_x,
-    int chunk_size) {
+    const array& inds, int num_experts, int gu_tiles_x, int dn_tiles_x) {
   if (inds.ndim() != 2 || (inds.dtype() != uint32 && inds.dtype() != int32)) {
     throw std::invalid_argument(
         "dsv41_moe_group_routes_indirect: inds must be 2-D [T, top_k] uint32 or int32");
@@ -2190,10 +2174,6 @@ std::tuple<array, array, array, array> dsv41_moe_group_routes_indirect_fn(
   if (gu_tiles_x < 0 || dn_tiles_x < 0) {
     throw std::invalid_argument(
         "dsv41_moe_group_routes_indirect: tile counts must be non-negative");
-  }
-  if (chunk_size != 4 && chunk_size != 8) {
-    throw std::invalid_argument(
-        "dsv41_moe_group_routes_indirect: chunk_size must be 4 or 8");
   }
   const int p = static_cast<int>(inds.shape(0) * inds.shape(1));
   if (p > 512) {
@@ -2215,9 +2195,9 @@ std::tuple<array, array, array, array> dsv41_moe_group_routes_indirect_fn(
       ? contiguous_if_needed(inds)
       : contiguous_if_needed(astype(inds, uint32, s));
   auto prim = std::make_shared<DSV41MoeGroupRoutesPrimitive>(
-      s, p, num_experts, true, gu_tiles_x, dn_tiles_x, chunk_size);
+      s, p, num_experts, true, gu_tiles_x, dn_tiles_x);
   auto outputs = array::make_arrays(
-      {Shape{p}, Shape{p * chunk_size}, Shape{p}, Shape{6}},
+      {Shape{p}, Shape{p * 4}, Shape{p}, Shape{6}},
       {int32, int32, int32, uint32},
       std::move(prim),
       {inds_u32});
@@ -2254,19 +2234,11 @@ array dsv41_mxfp4_moe_gate_up_swiglu_fn(
         "dsv41_mxfp4_moe_gate_up_swiglu: weight/scale shapes or dtypes mismatch");
   }
   const int p = static_cast<int>(chunk_expert.shape(0));
-  const bool valid_pairs = (p == 0 && chunk_pairs.shape(0) == 0) ||
-      (p > 0 && (chunk_pairs.shape(0) == p * 4 || chunk_pairs.shape(0) == p * 8));
   if (chunk_expert.ndim() != 1 || chunk_expert.dtype() != int32 ||
       chunk_pairs.ndim() != 1 || chunk_pairs.dtype() != int32 ||
-      !valid_pairs || top_k <= 0) {
+      chunk_pairs.shape(0) != p * 4 || top_k <= 0) {
     throw std::invalid_argument(
         "dsv41_mxfp4_moe_gate_up_swiglu: invalid routing metadata");
-  }
-  const int chunk_width =
-      (p > 0) ? static_cast<int>(chunk_pairs.shape(0) / p) : 4;
-  if (chunk_width == 8 && x.shape(0) < 2) {
-    throw std::invalid_argument(
-        "dsv41_mxfp4_moe_gate_up_swiglu: chunk_size=8 requires T >= 2 (tg256)");
   }
   const bool has_indirect = indirect_args != nullptr;
   if (has_indirect &&
@@ -2318,26 +2290,18 @@ array dsv41_mxfp4_moe_down_fn(
   }
   const int p = static_cast<int>(chunk_expert.shape(0));
   const int k = static_cast<int>(inter.shape(1));
-  const bool valid_pairs = (p == 0 && chunk_pairs.shape(0) == 0) ||
-      (p > 0 && (chunk_pairs.shape(0) == p * 4 || chunk_pairs.shape(0) == p * 8));
-  if (chunk_expert.ndim() != 1 || chunk_expert.dtype() != int32 ||
-      chunk_pairs.ndim() != 1 || chunk_pairs.dtype() != int32 ||
-      !valid_pairs || inter.shape(0) != p) {
-    throw std::invalid_argument(
-        "dsv41_mxfp4_moe_down: invalid chunk shapes");
-  }
-  const int chunk_width =
-      (p > 0) ? static_cast<int>(chunk_pairs.shape(0) / p) : 4;
-  if (chunk_width == 8 && (kernel_threads == 64 || k > 1152 || (k % 128) != 0)) {
-    throw std::invalid_argument(
-        "dsv41_mxfp4_moe_down: chunk_size=8 requires tg256 (K <= 1152 and K % 128 == 0)");
-  }
   if (kernel_threads == 256 && (k > 1152 || (k % 128) != 0)) {
     throw std::invalid_argument(
         "dsv41_mxfp4_moe_down: kernel_threads=256 requires K <= 1152 and K % 128 == 0");
   }
   const int num_experts = static_cast<int>(down_w.shape(0));
   const int n = static_cast<int>(down_w.shape(1));
+  if (chunk_expert.ndim() != 1 || chunk_expert.dtype() != int32 ||
+      chunk_pairs.ndim() != 1 || chunk_pairs.dtype() != int32 ||
+      chunk_pairs.shape(0) != p * 4 || inter.shape(0) != p) {
+    throw std::invalid_argument(
+        "dsv41_mxfp4_moe_down: invalid chunk shapes");
+  }
   if (down_w.ndim() != 3 || down_w.dtype() != uint32 ||
       down_w.shape(2) != k / 8 ||
       down_s.ndim() != 3 || down_s.dtype() != uint8 ||

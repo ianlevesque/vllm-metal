@@ -284,8 +284,7 @@ std::tuple<array, array, array> dsv41_moe_group_routes_fn(
     const array& inds, int num_experts);
 
 std::tuple<array, array, array, array> dsv41_moe_group_routes_indirect_fn(
-    const array& inds, int num_experts, int gu_tiles_x, int dn_tiles_x,
-    int chunk_size = 4);
+    const array& inds, int num_experts, int gu_tiles_x, int dn_tiles_x);
 
 array dsv41_mxfp4_moe_gate_up_swiglu_fn(
     const array& x, const array& gate_w, const array& gate_s,

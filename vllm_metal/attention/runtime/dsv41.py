@@ -804,10 +804,9 @@ class _PagedMoE(nn.Module):
         use_dn_256 = use_256 and self._dn_256_ok
         dn_tiles_x = self._dn_tiles_256 if use_dn_256 else self._dn_tiles_64
         dn_threads = 256 if use_dn_256 else 64
-        chunk_size = 8 if (use_256 and use_dn_256) else 4
 
         c_exp, c_pairs, p_to_out, indirect_args = ops.dsv41_moe_group_routes_indirect(
-            indices, self._num_experts, gu_tiles_x, dn_tiles_x, chunk_size
+            indices, self._num_experts, gu_tiles_x, dn_tiles_x
         )
         inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
             flat,
