@@ -2167,3 +2167,62 @@ def test_wave13_moe_gu_tg256_mv_and_compressor_trivial_topk() -> None:
     finally:
         clear_context()
         runtime.release_kv_memory()
+
+
+def test_dsv41_swiglu_split_and_paged_moe_shared_experts_parity() -> None:
+    from mlx_lm.models.deepseek_v41.layers import (
+        DeepseekV41SwiGLU,
+        MoE,
+        fuse_quantized_projections,
+    )
+
+    from vllm_metal.attention.runtime.dsv41 import _PagedMoE
+
+    ops = get_ops()
+    mx.random.seed(1701)
+
+    for dt in (mx.bfloat16, mx.float16, mx.float32):
+        for lim in (10.0, 0.0):
+            act = DeepseekV41SwiGLU(lim)
+            gu = (mx.random.normal((5, 2304)) * 1.5).astype(dt)
+            mx.eval(gu)
+            got = ops.dsv41_swiglu_split(gu, lim)
+            ref = act(gu[:, 1152:], gu[:, :1152]).astype(dt)
+            mx.eval(got, ref)
+            assert got.dtype == dt
+            assert got.shape == (5, 1152)
+            atol = 1e-5 if dt == mx.float32 else 2e-2
+            rtol = 1e-5 if dt == mx.float32 else 2e-2
+            assert mx.allclose(got, ref, atol=atol, rtol=rtol), (
+                f"dsv41_swiglu_split mismatch dt={dt} lim={lim}"
+            )
+
+    args = _make_tiny_args()
+    ref_moe = MoE(args)
+    rng = np.random.default_rng(1702)
+    for name, p in tree_flatten(ref_moe.parameters()):
+        if isinstance(p, mx.array):
+            arr = (rng.normal(0.0, 0.05, size=p.shape)).astype(np.float32)
+            p_new = mx.array(arr, dtype=p.dtype)
+            ref_moe.update({name: p_new})  # type: ignore[arg-type]
+    mx.eval(ref_moe.parameters())
+    nn.quantize(ref_moe.shared_experts, group_size=32, bits=8, mode="mxfp8")
+    mx.eval(ref_moe.parameters())
+
+    paged_moe = MoE(args)
+    paged_moe.update(ref_moe.parameters())
+    nn.quantize(paged_moe.shared_experts, group_size=32, bits=8, mode="mxfp8")
+    mx.eval(paged_moe.parameters())
+    fuse_quantized_projections(SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(self_attn=SimpleNamespace(), mlp=paged_moe)])))
+    assert paged_moe.shared_experts._gate_up_fused is not None
+    wrapped = _PagedMoE(paged_moe)
+
+    x_small = (mx.random.normal((1, 4, args.hidden_size)) * 0.25).astype(mx.bfloat16)
+    x_large = (mx.random.normal((1, 85, args.hidden_size)) * 0.25).astype(mx.bfloat16)
+    mx.eval(x_small, x_large)
+
+    for x_test in (x_small, x_large):
+        y_ref = ref_moe(x_test)
+        y_got = wrapped(x_test)
+        mx.eval(y_ref, y_got)
+        assert mx.allclose(y_got, y_ref, atol=2e-2, rtol=2e-2)

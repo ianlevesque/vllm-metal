@@ -637,6 +637,9 @@ class DSparkEmbeddedProposer:
         )
         self.max_draft_b2 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B2", "0"))
         self.max_draft_b4 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0"))
+        self.max_draft_b4_stoch = int(
+            os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4_STOCH", "0")
+        )
         self.max_verify_rows_b4 = int(
             os.environ.get("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4", "0")
         )
@@ -1105,8 +1108,18 @@ class DSparkEmbeddedProposer:
                 mx.async_eval(*pending_views, *self.storage.buffers)
             return None
 
-        if self.max_draft_b4 > 0 and len(req_ids) >= 4:
-            limits = [min(lim, self.max_draft_b4) for lim in limits]
+        any_stoch_req = any(
+            float(getattr(s.sampling_params, "temperature", 0.0) or 0.0) >= 0.05
+            for s in states
+        )
+        max_b4_stoch = int(getattr(self, "max_draft_b4_stoch", 0))
+        eff_max_b4 = (
+            max_b4_stoch
+            if (any_stoch_req and max_b4_stoch > 0)
+            else self.max_draft_b4
+        )
+        if eff_max_b4 > 0 and len(req_ids) >= 4:
+            limits = [min(lim, eff_max_b4) for lim in limits]
         elif self.max_draft_b2 > 0 and len(req_ids) >= 2:
             limits = [min(lim, self.max_draft_b2) for lim in limits]
 

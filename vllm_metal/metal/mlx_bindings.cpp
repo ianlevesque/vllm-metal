@@ -706,4 +706,8 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("valid_cols") = -1, nb::arg("bias") = nb::none(),
         "Rowwise [top1_f32_bits, vocab_offset + top1_idx, top2_f32_bits] int32 reduction.");
 
+  m.def("dsv41_swiglu_split", &dsv41_swiglu_split_fn,
+        nb::arg("gu"), nb::arg("limit") = 0.0f,
+        "Fused last-dim split + clamped SiLU(gate) * up in input dtype.");
+
 }

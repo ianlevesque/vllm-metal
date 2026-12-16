@@ -341,3 +341,5 @@ array dsv41_top2_argmax_fn(
     int vocab_offset = 0,
     int valid_cols = -1,
     const array* bias = nullptr);
+
+array dsv41_swiglu_split_fn(const array& gu, float limit = 0.0f);

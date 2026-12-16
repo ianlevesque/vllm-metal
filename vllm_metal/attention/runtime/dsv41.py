@@ -761,6 +761,46 @@ class _PagedMoE(nn.Module):
             )
         return self._gate(flat, input_ids=input_ids)
 
+    def _run_shared_experts(self, flat: mx.array) -> mx.array:
+        sh = self._shared_experts
+        f = getattr(sh, "_gate_up_fused", None)
+        if (
+            f is not None
+            and hasattr(self._ops, "dsv41_swiglu_split")
+            and flat.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        ):
+            gu = mx.quantized_matmul(
+                flat,
+                f.weight,
+                f.scales,
+                transpose=True,
+                group_size=f.group_size,
+                bits=f.bits,
+                mode=f.mode,
+            )
+            sh_limit = float(getattr(getattr(sh, "activation", None), "limit", self._limit))
+            inter = self._ops.dsv41_swiglu_split(gu, sh_limit)
+            if inter.dtype != flat.dtype:
+                inter = inter.astype(flat.dtype)
+            dn = getattr(sh, "down_proj", None)
+            if (
+                isinstance(dn, nn.QuantizedLinear)
+                and ("biases" not in dn)
+                and ("bias" not in dn)
+                and getattr(dn, "global_scale", None) is None
+            ):
+                return mx.quantized_matmul(
+                    inter,
+                    dn.weight,
+                    dn.scales,
+                    transpose=True,
+                    group_size=dn.group_size,
+                    bits=dn.bits,
+                    mode=dn.mode,
+                )
+            return sh.down_proj(inter)
+        return sh(flat)
+
     def __call__(
         self, x: mx.array, input_ids: mx.array | None = None
     ) -> mx.array:
@@ -787,7 +827,7 @@ class _PagedMoE(nn.Module):
         ):
             indices, weights = self._route_gate(flat, input_ids)
             routed = self._switch_mlp(flat, indices)
-            shared_out = self._shared_experts(flat)
+            shared_out = self._run_shared_experts(flat)
             out = (
                 self._l_mod._moe_combine_with_shared(routed, weights, shared_out)
                 .reshape(shape)
@@ -829,7 +869,7 @@ class _PagedMoE(nn.Module):
             indirect_args=indirect_args,
             kernel_threads=dn_threads,
         )
-        shared_out = self._shared_experts(flat)
+        shared_out = self._run_shared_experts(flat)
         out = ops.dsv41_moe_combine(
             expert_out,
             weights,

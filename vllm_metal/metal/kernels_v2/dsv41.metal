@@ -3395,3 +3395,43 @@ instantiate_dsv41_markov_gemv_top2_part(float, float);
     }
   }
 }
+
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(256)]] void dsv41_swiglu_split(
+    device T *out [[buffer(0)]],
+    const device T *gu [[buffer(1)]],
+    constant int &total_out [[buffer(2)]],
+    constant int &half_dim [[buffer(3)]],
+    constant float &limit [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+  const int idx = int(gid);
+  if (idx >= total_out) {
+    return;
+  }
+  const int row = idx / half_dim;
+  const int col = idx - row * half_dim;
+  const int64_t base = int64_t(row) * (half_dim * 2) + col;
+  float g = float(gu[base]);
+  float u = float(gu[base + half_dim]);
+  if (limit > 0.0f) {
+    g = min(g, limit);
+    u = clamp(u, -limit, limit);
+  }
+  const float sig = (g >= 0.0f)
+      ? (1.0f / (1.0f + metal::exp(-g)))
+      : (metal::exp(g) / (1.0f + metal::exp(g)));
+  out[idx] = T((g * sig) * u);
+}
+
+template [[host_name("dsv41_swiglu_split_bfloat16_t")]]
+[[kernel]] void dsv41_swiglu_split<bfloat16_t>(
+    device bfloat16_t *, const device bfloat16_t *, constant int &,
+    constant int &, constant float &, uint);
+template [[host_name("dsv41_swiglu_split_half")]]
+[[kernel]] void dsv41_swiglu_split<half>(
+    device half *, const device half *, constant int &,
+    constant int &, constant float &, uint);
+template [[host_name("dsv41_swiglu_split_float")]]
+[[kernel]] void dsv41_swiglu_split<float>(
+    device float *, const device float *, constant int &,
+    constant int &, constant float &, uint);

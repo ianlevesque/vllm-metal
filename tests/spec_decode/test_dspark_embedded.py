@@ -1938,6 +1938,132 @@ def test_wave16_greedy_logit_bonus_and_stochastic_scale_overrides(
     assert counts_tuned_b4 == [2, 2, 2, 2]
 
 
+def test_wave17_max_draft_b4_stoch_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_metal.v1.spec_decode.proposer import ProposeContext
+    from vllm_metal.v1.spec_decode.runtime import (
+        PagedDecodeSegment,
+        SpeculativeDecodeController,
+    )
+
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=1703)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_ROW_COST", "0.034")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_SCALE", "0.54")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_STOCH_SCALE", "0.90")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "4")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_MAX_DRAFT_B4_STOCH", "3")
+
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    assert proposer.max_draft_b4 == 4
+    assert proposer.max_draft_b4_stoch == 3
+    proposer.storage = SimpleNamespace(buffers=())
+    proposer.mtp_views = ()
+    proposer._group_by_layer = (0,) * len(proposer.mtp.layers)
+    proposer._block_size = 16
+
+    seen_n_draft: list[int] = []
+
+    def fake_run_draft(
+        anchors,
+        end_positions,
+        block_ids_list,
+        *,
+        n_draft: int,
+        replay_starts=None,
+    ):
+        del end_positions, block_ids_list, replay_starts
+        seen_n_draft.append(int(n_draft))
+        b = len(anchors)
+        return (
+            mx.ones((b, n_draft), dtype=mx.int32),
+            mx.full((b, n_draft), 4.0, dtype=mx.float32),
+            mx.full((b, n_draft), 4.0, dtype=mx.float32),
+        )
+
+    monkeypatch.setattr(proposer, "_run_draft", fake_run_draft)
+    monkeypatch.setattr(proposer, "_ingest_committed", lambda _ctx: None)
+    monkeypatch.setattr(proposer, "_observe_verified_step", lambda _ctx: None)
+
+    for rid in ("r0", "r1", "r2", "r3"):
+        proposer._valid_ends[rid] = 5
+
+    def make_ctx(temp: float) -> ProposeContext:
+        decode_reqs = []
+        decode_segments = []
+        req_states = {}
+        for idx, rid in enumerate(("r0", "r1", "r2", "r3")):
+            state = SimpleNamespace(
+                token_ids=[1, 2, 3, 4, 5, 6],
+                generated_tokens=1,
+                block_ids=((idx,),),
+                decoder_floor=0,
+                sampling_params=SamplingParams(
+                    temperature=temp,
+                    top_p=0.95,
+                    max_tokens=128,
+                ),
+            )
+            decode_reqs.append((rid, state))
+            req_states[rid] = state
+            decode_segments.append(
+                PagedDecodeSegment(
+                    req_id=rid,
+                    input_token_ids=(6,),
+                    start_row=idx,
+                    num_query_tokens=1,
+                    draft_token_ids=(),
+                    cache_start_pos=5,
+                    block_ids=((idx,),),
+                )
+            )
+        return ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=(),
+            decode_reqs=decode_reqs,
+            decode_segments=decode_segments,
+            decode_token_ids=[[6]] * 4,
+            prefill_reqs=[],
+            prefill_token_ids=[],
+            prefill_result_modes=[],
+            request_states=req_states,
+            cu_seqlens=[0, 1, 2, 3, 4],
+            num_decode_segments=4,
+            num_speculative_tokens=5,
+            finished_req_ids=set(),
+        )
+
+    out_greedy = proposer.propose(make_ctx(0.0))
+    out_stoch = proposer.propose(make_ctx(1.0))
+    assert seen_n_draft == [4, 3]
+    assert out_greedy is not None and all(
+        1 <= len(toks) <= 4 for toks in out_greedy.draft_token_ids
+    )
+    assert out_stoch is not None and all(
+        1 <= len(toks) <= 3 for toks in out_stoch.draft_token_ids
+    )
+
+
 
 
 

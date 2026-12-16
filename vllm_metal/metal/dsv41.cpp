@@ -2,6 +2,7 @@
 // MLX Metal primitives for DeepSeek-V4.1 quantized hybrid paged KV & sparse MLA.
 #include "ops_internal.h"
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -1688,6 +1689,54 @@ class DSV41MarkovTop2ArgmaxPrimitive : public UnaryPrimitive {
   int vocab_offset_;
 };
 
+class DSV41SwigluSplitPrimitive : public UnaryPrimitive {
+ public:
+  DSV41SwigluSplitPrimitive(Stream stream, int half_dim, float limit)
+      : UnaryPrimitive(stream), half_dim_(half_dim), limit_(limit) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("dsv41_swiglu_split only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    out.set_data(allocator::malloc(out.nbytes()));
+    const int total_out = static_cast<int>(out.size());
+    if (total_out == 0 || half_dim_ <= 0) {
+      return;
+    }
+    const array& gu = inputs[0];
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    const std::string kname =
+        "dsv41_swiglu_split_" + dsv41_kernel_suffix(gu.dtype(), true);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* kernel = d.get_kernel(kname, lib, kname, {});
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(out, 0);
+    enc.set_input_array(gu, 1);
+    enc.set_bytes(total_out, 2);
+    enc.set_bytes(half_dim_, 3);
+    enc.set_bytes(limit_, 4);
+    const int tgs = (total_out + 255) / 256;
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(tgs, 1, 1),
+        MTL::Size::Make(256, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41SwigluSplit"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41SwigluSplitPrimitive*>(&other);
+    return rhs && rhs->half_dim_ == half_dim_ && rhs->limit_ == limit_;
+  }
+
+ private:
+  int half_dim_;
+  float limit_;
+};
+
 }  // namespace
 
 array dsv41_write_window_cache_fn(
@@ -2891,4 +2940,31 @@ array dsv41_markov_top2_argmax_fn(
       {contiguous_if_needed(base_logits),
        contiguous_if_needed(m_emb),
        contiguous_if_needed(markov_weight)});
+}
+
+array dsv41_swiglu_split_fn(const array& gu, float limit) {
+  if (gu.ndim() < 1 || (gu.shape(-1) % 2) != 0) {
+    throw std::invalid_argument(
+        "dsv41_swiglu_split: expected tensor with even last dimension");
+  }
+  dsv41_kernel_suffix(gu.dtype(), true);
+  Shape out_shape = gu.shape();
+  const int full_dim = out_shape.back();
+  const int half_dim = full_dim / 2;
+  out_shape.back() = half_dim;
+  if (gu.size() == 0) {
+    return zeros(out_shape, gu.dtype());
+  }
+  if (out_shape.back() > 0 &&
+      (gu.size() / 2) > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw std::invalid_argument(
+        "dsv41_swiglu_split: output element count exceeds int32 grid limit");
+  }
+  auto s = default_stream(Device::gpu);
+  auto prim = std::make_shared<DSV41SwigluSplitPrimitive>(s, half_dim, limit);
+  return array(
+      std::move(out_shape),
+      gu.dtype(),
+      std::move(prim),
+      {contiguous_if_needed(gu)});
 }
