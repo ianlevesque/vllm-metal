@@ -1213,8 +1213,12 @@ class DSV41PagedIndexerScoresMmaPrimitive : public UnaryPrimitive {
 
 class DSV41Top2ArgmaxPrimitive : public UnaryPrimitive {
  public:
-  DSV41Top2ArgmaxPrimitive(Stream stream, int v_eff, int vocab_offset)
-      : UnaryPrimitive(stream), v_eff_(v_eff), vocab_offset_(vocab_offset) {}
+  DSV41Top2ArgmaxPrimitive(
+      Stream stream, int v_eff, int vocab_offset, bool has_bias)
+      : UnaryPrimitive(stream),
+        v_eff_(v_eff),
+        vocab_offset_(vocab_offset),
+        has_bias_(has_bias) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("DSV41Top2Argmax only supports GPU");
@@ -1224,10 +1228,34 @@ class DSV41Top2ArgmaxPrimitive : public UnaryPrimitive {
     out.set_data(allocator::malloc(out.nbytes()));
     const array& logits = inputs[0];
     const int b = static_cast<int>(logits.shape(0));
-    const int v_stride = static_cast<int>(logits.shape(1));
     if (b == 0) {
       return;
     }
+    const int64_t v_row_stride_64 = logits.strides(0);
+    const int64_t v_col_stride_64 = logits.strides(1);
+    const int v_row_stride = static_cast<int>(v_row_stride_64);
+    const int v_col_stride = static_cast<int>(v_col_stride_64);
+    bool use_vec8 = (v_col_stride_64 == 1) && (v_row_stride_64 >= 0) &&
+        ((logits.offset() & 15) == 0) &&
+        (((v_row_stride_64 * static_cast<int64_t>(logits.itemsize())) & 15) ==
+         0);
+
+    const array& bias = has_bias_ ? inputs[1] : logits;
+    int bias_row_stride = 0;
+    int bias_col_stride = 0;
+    if (has_bias_) {
+      const int64_t b_row_stride_64 = bias.strides(0);
+      const int64_t b_col_stride_64 = bias.strides(1);
+      bias_row_stride = static_cast<int>(b_row_stride_64);
+      bias_col_stride = static_cast<int>(b_col_stride_64);
+      const bool bias_vec8_ok = (b_col_stride_64 == 1) &&
+          (b_row_stride_64 >= 0) && ((bias.offset() & 15) == 0) &&
+          (((b_row_stride_64 * static_cast<int64_t>(bias.itemsize())) & 15) ==
+           0);
+      use_vec8 = use_vec8 && bias_vec8_ok;
+    }
+    const int has_bias_i = has_bias_ ? 1 : 0;
+    const int use_vec8_i = use_vec8 ? 1 : 0;
 
     auto s = stream();
     auto& d = metal::device(s.device);
@@ -1240,9 +1268,15 @@ class DSV41Top2ArgmaxPrimitive : public UnaryPrimitive {
     enc.set_compute_pipeline_state(kernel);
     enc.set_output_array(out, 0);
     enc.set_input_array(logits, 1);
-    enc.set_bytes(v_stride, 2);
-    enc.set_bytes(v_eff_, 3);
-    enc.set_bytes(vocab_offset_, 4);
+    enc.set_input_array(bias, 2);
+    enc.set_bytes(bias_row_stride, 3);
+    enc.set_bytes(bias_col_stride, 4);
+    enc.set_bytes(has_bias_i, 5);
+    enc.set_bytes(v_row_stride, 6);
+    enc.set_bytes(v_col_stride, 7);
+    enc.set_bytes(v_eff_, 8);
+    enc.set_bytes(vocab_offset_, 9);
+    enc.set_bytes(use_vec8_i, 10);
     enc.dispatch_threadgroups(
         MTL::Size::Make(b, 1, 1),
         MTL::Size::Make(256, 1, 1));
@@ -1252,12 +1286,14 @@ class DSV41Top2ArgmaxPrimitive : public UnaryPrimitive {
 
   bool is_equivalent(const Primitive& other) const override {
     auto* rhs = dynamic_cast<const DSV41Top2ArgmaxPrimitive*>(&other);
-    return rhs && rhs->v_eff_ == v_eff_ && rhs->vocab_offset_ == vocab_offset_;
+    return rhs && rhs->v_eff_ == v_eff_ && rhs->vocab_offset_ == vocab_offset_ &&
+        rhs->has_bias_ == has_bias_;
   }
 
  private:
   int v_eff_;
   int vocab_offset_;
+  bool has_bias_;
 };
 
 static array make_dsv41_temp(
@@ -2534,7 +2570,7 @@ array dsv41_paged_indexer_scores_mma_fn(
 }
 
 array dsv41_top2_argmax_fn(
-    const array& logits, int vocab_offset, int valid_cols) {
+    const array& logits, int vocab_offset, int valid_cols, const array* bias) {
   if (logits.ndim() != 2) {
     throw std::invalid_argument("dsv41_top2_argmax: logits must be 2-D [B, V]");
   }
@@ -2546,13 +2582,28 @@ array dsv41_top2_argmax_fn(
   if (b == 0) {
     return zeros({0, 3}, int32);
   }
+  auto s = default_stream(Device::gpu);
+  std::vector<array> prim_inputs{logits};
+  bool has_bias = false;
+  if (bias != nullptr) {
+    if (bias->ndim() != 2 || bias->shape(0) != logits.shape(0) ||
+        bias->shape(1) < v_eff) {
+      throw std::invalid_argument(
+          "dsv41_top2_argmax: bias must be 2-D [B, >=valid_cols]");
+    }
+    dsv41_kernel_suffix(bias->dtype(), true);
+    array bias_arr =
+        (bias->dtype() == logits.dtype()) ? *bias : astype(*bias, logits.dtype(), s);
+    prim_inputs.push_back(std::move(bias_arr));
+    has_bias = true;
+  }
   auto prim = std::make_shared<DSV41Top2ArgmaxPrimitive>(
-      default_stream(Device::gpu), v_eff, vocab_offset);
+      s, v_eff, vocab_offset, has_bias);
   return array(
       {b, 3},
       int32,
       std::move(prim),
-      {contiguous_if_needed(logits)});
+      std::move(prim_inputs));
 }
 
 std::vector<array> dsv41_hc_fused_fn(

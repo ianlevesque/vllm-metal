@@ -387,6 +387,7 @@ class MetalModelRunner:
     _expert_store: "ExpertStore | None" = None
     tp: "TensorParallelGroup | None" = None
     _aux_capture: "TargetAuxCapture | None" = None
+    _lockstep_verify_step: int = 0
 
     def __init__(self, vllm_config: VllmConfig):
         """Initialize model runner.
@@ -538,6 +539,7 @@ class MetalModelRunner:
         # Whether the adapter can run projection-free intermediate forwards
         # for the loaded model; resolved once in load_model().
         self._intermediate_forward_supported = False
+        self._lockstep_verify_step = 0
 
     @property
     def is_mla(self) -> bool:
@@ -2217,8 +2219,32 @@ class MetalModelRunner:
             )
             for pr in prefill_reqs
         )
-        skip_rank1_sampling = (
+        lockstep_step_seed: int | None = None
+        lockstep_tp_spec_verify = (
             self.tp is not None
+            and self.tp.size > 1
+            and greedy_token_ids is None
+            and has_scheduled_drafts
+            and not prefill_reqs
+            and grammar_output is None
+            and not scheduler_output.has_structured_output_requests
+            and not needs_rank1_sampling
+            and bool(decode_reqs)
+            and all(
+                self._spec_decode_controller.can_verify_request(req[0], req[1])
+                and getattr(req[1], "generator", None) is None
+                for req in decode_reqs
+            )
+        )
+        if lockstep_tp_spec_verify:
+            step_idx = int(getattr(self, "_lockstep_verify_step", 0))
+            self._lockstep_verify_step = step_idx + 1
+            base_seed = int(getattr(getattr(self, "model_config", None), "seed", 0) or 0)
+            lockstep_step_seed = (base_seed * 1000003 + step_idx) & 0xFFFFFFFF
+
+        skip_rank1_sampling = (
+            not lockstep_tp_spec_verify
+            and self.tp is not None
             and self.tp.size > 1
             and self.tp.rank != 0
             and grammar_output is None
@@ -2276,10 +2302,16 @@ class MetalModelRunner:
                     or self._spec_decode_controller.can_verify_request(req[0], req[1])
                 ]
                 if spec_items:
+                    verify_kwargs = (
+                        {"step_seed": lockstep_step_seed}
+                        if lockstep_step_seed is not None
+                        else {}
+                    )
                     spec_token_ids = self._spec_decode_controller.verify_greedy(
                         logits,
                         [req for _, req, _ in spec_items],
                         [segment for _, _, segment in spec_items],
+                        **verify_kwargs,
                     )
                     for (decode_index, _, _), sampled_ids in zip(
                         spec_items,
@@ -2365,6 +2397,7 @@ class MetalModelRunner:
             self.tp is not None
             and self.tp.size > 1
             and greedy_token_ids is None
+            and not lockstep_tp_spec_verify
             and (decode_token_ids or prefill_result.token_ids)
         ):
             self._broadcast_sampled_tokens(

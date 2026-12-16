@@ -2468,31 +2468,100 @@ template <typename T>
 [[kernel, max_total_threads_per_threadgroup(256)]] void dsv41_top2_argmax(
     device int *out [[buffer(0)]],
     const device T *logits [[buffer(1)]],
-    constant int &V_stride [[buffer(2)]],
-    constant int &V_eff [[buffer(3)]],
-    constant int &vocab_offset [[buffer(4)]],
+    const device T *bias [[buffer(2)]],
+    constant int &bias_row_stride [[buffer(3)]],
+    constant int &bias_col_stride [[buffer(4)]],
+    constant int &has_bias [[buffer(5)]],
+    constant int &V_row_stride [[buffer(6)]],
+    constant int &V_col_stride [[buffer(7)]],
+    constant int &V_eff [[buffer(8)]],
+    constant int &vocab_offset [[buffer(9)]],
+    constant int &use_vec8 [[buffer(10)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   const int row = int(tg_pos.x);
-  const device T *row_ptr = logits + int64_t(row) * V_stride;
+  const device T *row_ptr = logits + int64_t(row) * int64_t(V_row_stride);
+  const device T *bias_ptr =
+      (has_bias != 0) ? (bias + int64_t(row) * int64_t(bias_row_stride)) : row_ptr;
 
   float v1 = -INFINITY;
   int i1 = 0x7FFFFFFF;
   float v2 = -INFINITY;
   int i2 = 0x7FFFFFFF;
 
-  for (int col = int(tid); col < V_eff; col += 256) {
-    const float v = float(row_ptr[col]);
-    if (v > v1 || (v == v1 && col < i1)) {
-      v2 = v1;
-      i2 = i1;
-      v1 = v;
-      i1 = col;
-    } else if (v > v2 || (v == v2 && col < i2)) {
-      v2 = v;
-      i2 = col;
+  if (use_vec8 != 0) {
+    const int vec_limit = V_eff & ~7;
+    for (int col = int(tid) * 8; col < vec_limit; col += 256 * 8) {
+      const Vec8<T> lv = *reinterpret_cast<const device Vec8<T> *>(row_ptr + col);
+      Vec8<T> bv;
+      if (has_bias != 0) {
+        bv = *reinterpret_cast<const device Vec8<T> *>(bias_ptr + col);
+      }
+      float vals[8];
+      vals[0] = float(lv.x[0]);
+      vals[1] = float(lv.x[1]);
+      vals[2] = float(lv.x[2]);
+      vals[3] = float(lv.x[3]);
+      vals[4] = float(lv.y[0]);
+      vals[5] = float(lv.y[1]);
+      vals[6] = float(lv.y[2]);
+      vals[7] = float(lv.y[3]);
+      if (has_bias != 0) {
+        vals[0] += float(bv.x[0]);
+        vals[1] += float(bv.x[1]);
+        vals[2] += float(bv.x[2]);
+        vals[3] += float(bv.x[3]);
+        vals[4] += float(bv.y[0]);
+        vals[5] += float(bv.y[1]);
+        vals[6] += float(bv.y[2]);
+        vals[7] += float(bv.y[3]);
+      }
+#pragma clang loop unroll(full)
+      for (int j = 0; j < 8; ++j) {
+        const float v = vals[j];
+        const int c = col + j;
+        if (v > v1 || (v == v1 && c < i1)) {
+          v2 = v1;
+          i2 = i1;
+          v1 = v;
+          i1 = c;
+        } else if (v > v2 || (v == v2 && c < i2)) {
+          v2 = v;
+          i2 = c;
+        }
+      }
+    }
+    for (int col = vec_limit + int(tid); col < V_eff; col += 256) {
+      const float v = (has_bias != 0)
+          ? (float(row_ptr[col]) + float(bias_ptr[col]))
+          : float(row_ptr[col]);
+      if (v > v1 || (v == v1 && col < i1)) {
+        v2 = v1;
+        i2 = i1;
+        v1 = v;
+        i1 = col;
+      } else if (v > v2 || (v == v2 && col < i2)) {
+        v2 = v;
+        i2 = col;
+      }
+    }
+  } else {
+    for (int col = int(tid); col < V_eff; col += 256) {
+      const float v = (has_bias != 0)
+          ? (float(row_ptr[int64_t(col) * V_col_stride]) +
+             float(bias_ptr[int64_t(col) * bias_col_stride]))
+          : float(row_ptr[int64_t(col) * V_col_stride]);
+      if (v > v1 || (v == v1 && col < i1)) {
+        v2 = v1;
+        i2 = i1;
+        v1 = v;
+        i1 = col;
+      } else if (v > v2 || (v == v2 && col < i2)) {
+        v2 = v;
+        i2 = col;
+      }
     }
   }
 
@@ -2539,16 +2608,22 @@ template <typename T>
 
 template [[host_name("dsv41_top2_argmax_bfloat16_t")]]
 [[kernel]] void dsv41_top2_argmax<bfloat16_t>(
-    device int *, const device bfloat16_t *, constant int &, constant int &,
-    constant int &, uint3, uint, uint, uint);
+    device int *, const device bfloat16_t *, const device bfloat16_t *,
+    constant int &, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant int &,
+    uint3, uint, uint, uint);
 template [[host_name("dsv41_top2_argmax_half")]]
 [[kernel]] void dsv41_top2_argmax<half>(
-    device int *, const device half *, constant int &, constant int &,
-    constant int &, uint3, uint, uint, uint);
+    device int *, const device half *, const device half *,
+    constant int &, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant int &,
+    uint3, uint, uint, uint);
 template [[host_name("dsv41_top2_argmax_float")]]
 [[kernel]] void dsv41_top2_argmax<float>(
-    device int *, const device float *, constant int &, constant int &,
-    constant int &, uint3, uint, uint, uint);
+    device int *, const device float *, const device float *,
+    constant int &, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant int &,
+    uint3, uint, uint, uint);
 
 // ---------------------------------------------------------------------------
 // 9. Fused 2-Stage Split-K HyperConnection + Collapse + RMSNorm & Expand

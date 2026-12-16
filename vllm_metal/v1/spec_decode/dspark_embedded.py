@@ -905,6 +905,8 @@ class DSparkEmbeddedProposer:
         req_ids: Sequence[str],
         probs: np.ndarray,
         limits: Sequence[int],
+        *,
+        stochastic: bool = False,
     ) -> list[int]:
         """Choose per-request draft lengths maximizing expected tok/step-time."""
         b = len(req_ids)
@@ -915,6 +917,8 @@ class DSparkEmbeddedProposer:
             dead_tau = dead_tau_b4
         else:
             dead_tau = float(getattr(self, "dead_rows_tau", _DEFAULT_DEAD_ROWS_TAU))
+        if stochastic and b >= 4:
+            dead_tau = max(dead_tau, 0.20)
         candidates: list[tuple[float, int]] = []
         for idx, (limit, p_row) in enumerate(zip(limits, probs, strict=True)):
             s = 1.0
@@ -930,8 +934,8 @@ class DSparkEmbeddedProposer:
         if b >= 4 and max_verify_b4 > b:
             total_avail = min(total_avail, max_verify_b4 - b)
         c1_scale = getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
-        c2_scale = float(getattr(self, "c2_scale", 0.0))
-        c4_scale = float(getattr(self, "c4_scale", 0.0))
+        c2_scale = 0.0 if (stochastic and b >= 2) else float(getattr(self, "c2_scale", 0.0))
+        c4_scale = 0.0 if (stochastic and b >= 2) else float(getattr(self, "c4_scale", 0.0))
         online_cost = getattr(self, "_online_cost", None)
         eff_row_cost = (
             online_cost.row_cost(b) if online_cost is not None else self.row_cost
@@ -1086,6 +1090,10 @@ class DSparkEmbeddedProposer:
             toks_host: list[list[int]] = []
             feats_np: np.ndarray | None = None
             is_copy = [True] * len(req_ids)
+            stochastic = any(
+                float(getattr(s.sampling_params, "temperature", 0.0) or 0.0) >= 0.05
+                for s in states
+            )
             for idx, (c_toks, c_rate) in enumerate(
                 zip(copy_proposals, copy_rates, strict=True)
             ):
@@ -1121,6 +1129,7 @@ class DSparkEmbeddedProposer:
                     conf_f32,
                     margins_f32,
                     *pending_views,
+                    *self.storage.buffers,
                 )
                 margins_np = np.asarray(margins_f32, dtype=np.float64)
             else:
@@ -1128,17 +1137,20 @@ class DSparkEmbeddedProposer:
                     draft_tokens,
                     conf_f32,
                     *pending_views,
+                    *self.storage.buffers,
                 )
                 margins_np = None
 
             toks_host = draft_tokens.tolist()  # type: ignore[assignment]
             raw_conf_np = np.asarray(conf_f32, dtype=np.float64)
             is_copy = [False] * len(req_ids)
+            stochastic = False
             if self.adaptive_verification:
                 temps = [
                     float(getattr(s.sampling_params, "temperature", 0.0) or 0.0)
                     for s in states
                 ]
+                stochastic = any(t >= 0.05 for t in temps)
                 feats_np = self._estimator.build_features(
                     raw_conf_np, margins_np, temperatures=temps
                 )
@@ -1169,7 +1181,9 @@ class DSparkEmbeddedProposer:
         out_req_ids: list[str] = []
         out_drafts: list[list[int]] = []
         if self.adaptive_verification:
-            chosen_counts = self._allocate_adaptive_counts(req_ids, probs_np, limits)
+            chosen_counts = self._allocate_adaptive_counts(
+                req_ids, probs_np, limits, stochastic=stochastic
+            )
             for idx, (req_id, keep, row_toks) in enumerate(
                 zip(req_ids, chosen_counts, toks_host, strict=True)
             ):
@@ -1767,7 +1781,6 @@ class DSparkEmbeddedProposer:
                 can_fuse_markov
                 and base_local.dtype in (mx.bfloat16, mx.float16, mx.float32)
             )
-            base_local = base_local.astype(mx.float32)
             for i in range(n_draft):
                 m_emb = mtp.markov_head.embed_tokens(prev)
                 markov_embeds.append(m_emb[:, None, :])
@@ -1777,13 +1790,15 @@ class DSparkEmbeddedProposer:
                         m_emb.astype(markov_head_lin.weight.dtype)
                         @ markov_head_lin.weight.T
                     )
-                    step_local = base_local[i] + bias_local.astype(mx.float32)
                 else:
-                    step_local = base_local[i] + mtp.markov_head.bias(
-                        m_emb
-                    ).astype(mx.float32)
+                    bias_local = mtp.markov_head.bias(m_emb)
+                if bias_local.dtype != base_local.dtype:
+                    bias_local = bias_local.astype(base_local.dtype)
                 top2_loc = ops.dsv41_top2_argmax(
-                    step_local, vocab_offset=offset, valid_cols=valid_cols
+                    base_local[i],
+                    vocab_offset=offset,
+                    valid_cols=valid_cols,
+                    bias=bias_local,
                 )
                 gathered = mx.distributed.all_gather(top2_loc, group=group).reshape(
                     world, b, 3
@@ -1813,7 +1828,6 @@ class DSparkEmbeddedProposer:
                 and base_logits.dtype in (mx.bfloat16, mx.float16, mx.float32)
                 and int(markov_head_lin.weight.shape[0]) >= vocab_size
             )
-            base_logits = base_logits.astype(mx.float32)
             for i in range(n_draft):
                 m_emb = mtp.markov_head.embed_tokens(prev)
                 markov_embeds.append(m_emb[:, None, :])
@@ -1825,13 +1839,15 @@ class DSparkEmbeddedProposer:
                         else markov_head_lin.weight[:vocab_size]
                     )
                     bias_local = m_emb.astype(mw.dtype) @ mw.T
-                    step_logits = base_logits[i] + bias_local.astype(mx.float32)
                 else:
-                    step_logits = base_logits[i] + mtp.markov_head.bias(
-                        m_emb
-                    ).astype(mx.float32)
+                    bias_local = mtp.markov_head.bias(m_emb)
+                if bias_local.dtype != base_logits.dtype:
+                    bias_local = bias_local.astype(base_logits.dtype)
                 top2 = ops.dsv41_top2_argmax(
-                    step_logits, vocab_offset=0, valid_cols=vocab_size
+                    base_logits[i],
+                    vocab_offset=0,
+                    valid_cols=vocab_size,
+                    bias=bias_local,
                 )
                 top1_val = top2[:, 0].view(mx.float32)
                 prev = top2[:, 1]

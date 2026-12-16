@@ -1735,5 +1735,131 @@ def test_wave14_c4_scale_and_max_draft_b4(
     assert counts_tuned == [3, 3, 3, 3]
 
 
+def test_wave15_top2_bias_stochastic_guard_and_lockstep_verify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_metal.metal import get_ops
+    from vllm_metal.v1.spec_decode.runtime import PagedDecodeSegment
+
+    ops = get_ops()
+
+    # 1. ops.dsv41_top2_argmax(..., bias=...) bit-exact parity on V=64640 (sliced + aligned) and V=131.
+    mx.random.seed(1501)
+    for dt in (mx.bfloat16, mx.float16, mx.float32):
+        base_all = (mx.random.normal((3, 2, 64640)) * 2.0).astype(dt)
+        bias_v = (mx.random.normal((2, 64640)) * 0.5).astype(dt)
+        mx.eval(base_all, bias_v)
+        base_slice = base_all[2]
+        got = ops.dsv41_top2_argmax(
+            base_slice, vocab_offset=64640, valid_cols=64640, bias=bias_v
+        )
+        ref = ops.dsv41_top2_argmax(
+            base_slice.astype(mx.float32) + bias_v.astype(mx.float32),
+            vocab_offset=64640,
+            valid_cols=64640,
+        )
+        mx.eval(got, ref)
+        assert mx.array_equal(got, ref), f"top2_argmax bias mismatch on V=64640 dtype={dt}"
+
+        base_unaligned = (mx.random.normal((3, 131)) * 2.0).astype(dt)
+        bias_unaligned = (mx.random.normal((3, 131)) * 0.5).astype(dt)
+        mx.eval(base_unaligned, bias_unaligned)
+        got_u = ops.dsv41_top2_argmax(
+            base_unaligned, vocab_offset=100, valid_cols=129, bias=bias_unaligned
+        )
+        ref_u = ops.dsv41_top2_argmax(
+            base_unaligned.astype(mx.float32) + bias_unaligned.astype(mx.float32),
+            vocab_offset=100,
+            valid_cols=129,
+        )
+        mx.eval(got_u, ref_u)
+        assert mx.array_equal(got_u, ref_u), f"top2_argmax bias mismatch on V=131 dtype={dt}"
+
+    # 2. Stochastic guard in _allocate_adaptive_counts disables coalesced c4_scale and enforces dead_tau >= 0.20 at B >= 4.
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=1502)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_ROW_COST", "0.034")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C1_SCALE", "1.32")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C2_SCALE", "1.38")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C4_SCALE", "0.52")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", "0.12")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4", "0.11")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0")
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+
+    # pos 0: 0.70, pos 1: 0.27 (s=0.189 in [0.11, 0.20) -> cut at pos1 only when stochastic dead_tau >= 0.20).
+    p_row = [0.70, 0.27, 0.90, 0.90, 0.90]
+    counts_greedy = proposer._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"],
+        np.array([p_row] * 4, dtype=np.float64),
+        [5, 5, 5, 5],
+        stochastic=False,
+    )
+    counts_stoch = proposer._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"],
+        np.array([p_row] * 4, dtype=np.float64),
+        [5, 5, 5, 5],
+        stochastic=True,
+    )
+    assert all(c >= 2 for c in counts_greedy)
+    assert counts_stoch == [1, 1, 1, 1]
+
+    # 3. Lockstep deterministic verify_greedy(..., step_seed=12345) across two simulated ranks.
+    stoch_ctrl = SpeculativeDecodeController(allow_stochastic=True, use_block_verification=True)
+    logits = mx.array(
+        [[[1.2, 0.9, 0.4, -0.5, 0.1]] * 6], dtype=mx.bfloat16
+    )
+    state = SimpleNamespace(
+        sampling_params=SimpleNamespace(
+            temperature=1.0,
+            top_k=0,
+            top_p=0.95,
+            frequency_penalty=0.0,
+            presence_penalty=0.0,
+            repetition_penalty=1.0,
+            num_logprobs=None,
+            allowed_token_ids=None,
+            bad_words_token_ids=None,
+            logit_bias=None,
+            min_tokens=0,
+        ),
+        generated_tokens=4,
+        generator=None,
+    )
+    seg = PagedDecodeSegment(
+        req_id="r0",
+        input_token_ids=(0, 1, 2, 3, 4, 0),
+        start_row=0,
+        num_query_tokens=6,
+        draft_token_ids=(1, 2, 3, 4, 0),
+        cache_start_pos=4,
+        block_ids=((0,),),
+    )
+    out_r0 = stoch_ctrl.verify_greedy(logits, [("r0", state)], (seg,), step_seed=12345)
+    out_r1 = stoch_ctrl.verify_greedy(logits, [("r0", state)], (seg,), step_seed=12345)
+    assert out_r0 == out_r1
+    assert 1 <= len(out_r0[0]) <= 6
+
+
+
 
 

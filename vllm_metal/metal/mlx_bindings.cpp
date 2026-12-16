@@ -694,9 +694,16 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("query_pos"), nb::arg("ratio"), nb::arg("max_entries"),
         "Simdgroup MMA tiled indexer scoring over padded FP4 queries and paged keys.");
 
-  m.def("dsv41_top2_argmax", &dsv41_top2_argmax_fn,
+  m.def("dsv41_top2_argmax",
+        [](const array& logits,
+           int vocab_offset,
+           int valid_cols,
+           const std::optional<array>& bias) {
+          return dsv41_top2_argmax_fn(
+              logits, vocab_offset, valid_cols, bias ? &(*bias) : nullptr);
+        },
         nb::arg("logits"), nb::arg("vocab_offset") = 0,
-        nb::arg("valid_cols") = -1,
+        nb::arg("valid_cols") = -1, nb::arg("bias") = nb::none(),
         "Rowwise [top1_f32_bits, vocab_offset + top1_idx, top2_f32_bits] int32 reduction.");
 
 }

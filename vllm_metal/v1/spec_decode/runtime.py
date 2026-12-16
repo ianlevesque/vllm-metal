@@ -312,6 +312,8 @@ class SpeculativeDecodeController:
         logits: mx.array,
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        step_seed: int | None = None,
     ) -> list[list[int]]:
         """Verify scheduled draft tokens with greedy target logits."""
         if len(decode_reqs) != len(decode_segments):
@@ -466,9 +468,22 @@ class SpeculativeDecodeController:
         )
 
         if not has_seeded:
+            if step_seed is not None:
+                keys = mx.random.split(
+                    mx.random.key(int(step_seed) & 0xFFFFFFFF), 3
+                )
+                bonus_key, res_key, unif_key = keys[0], keys[1], keys[2]
+            else:
+                bonus_key = None
+                res_key = None
+                unif_key = None
             n_draft_rows = len(draft_row_offsets)
             bonus_logits = filtered[mx.array(bonus_row_offsets, dtype=mx.int32)]
-            bonus_draws_mx = mx.random.categorical(bonus_logits)
+            bonus_draws_mx = (
+                mx.random.categorical(bonus_logits, key=bonus_key)
+                if bonus_key is not None
+                else mx.random.categorical(bonus_logits)
+            )
             if n_draft_rows > 0:
                 draft_idx_arr = mx.array(draft_row_offsets, dtype=mx.int32)
                 draft_tok_arr = mx.array(draft_tok_flat, dtype=mx.int32)
@@ -483,9 +498,27 @@ class SpeculativeDecodeController:
                 res_sum_mx = mx.maximum(1.0 - p_accept_mx, 0.0)
                 res_logits = filtered_draft
                 res_logits[mx.arange(n_draft_rows, dtype=mx.int32), draft_tok_arr] = -1e9
-                res_draws_mx = mx.random.categorical(res_logits)
+                res_draws_mx = (
+                    mx.random.categorical(res_logits, key=res_key)
+                    if res_key is not None
+                    else mx.random.categorical(res_logits)
+                )
 
-                mx.eval(p_accept_mx, res_sum_mx, res_draws_mx, bonus_draws_mx)
+                if unif_key is not None:
+                    unif_draws_mx = mx.random.uniform(
+                        shape=(n_draft_rows,), dtype=mx.float32, key=unif_key
+                    )
+                    mx.eval(
+                        p_accept_mx,
+                        res_sum_mx,
+                        res_draws_mx,
+                        bonus_draws_mx,
+                        unif_draws_mx,
+                    )
+                    unif_draws_host: list[float] | None = unif_draws_mx.tolist()  # type: ignore[assignment]
+                else:
+                    mx.eval(p_accept_mx, res_sum_mx, res_draws_mx, bonus_draws_mx)
+                    unif_draws_host = None
                 p_accept_host = p_accept_mx.tolist()
                 res_sum_host = res_sum_mx.tolist()
                 res_draws_host = res_draws_mx.tolist()
@@ -494,6 +527,7 @@ class SpeculativeDecodeController:
                 p_accept_host = []
                 res_sum_host = []
                 res_draws_host = []
+                unif_draws_host = None
             bonus_draws_host = bonus_draws_mx.tolist()
 
             for s_pos, (idx, _, d_base) in enumerate(seg_row_spans):
@@ -501,7 +535,11 @@ class SpeculativeDecodeController:
                 k_draft = len(segment.draft_token_ids)
                 if self.use_block_verification:
                     p_slice = [float(p_accept_host[d_base + j]) for j in range(k_draft)]
-                    draws = [_rand_uniform(None) for _ in range(k_draft)]
+                    draws = (
+                        [float(unif_draws_host[d_base + j]) for j in range(k_draft)]
+                        if unif_draws_host is not None
+                        else [_rand_uniform(None) for _ in range(k_draft)]
+                    )
                     accepted_len = _block_accept_length(p_slice, draws)
                     output_ids = list(segment.draft_token_ids[:accepted_len])
                     if accepted_len == k_draft:
@@ -522,7 +560,12 @@ class SpeculativeDecodeController:
                 rejected = False
                 for j, draft_token_id in enumerate(segment.draft_token_ids):
                     p_accept = float(p_accept_host[d_base + j])
-                    if _rand_uniform(None) < p_accept:
+                    u_draw = (
+                        float(unif_draws_host[d_base + j])
+                        if unif_draws_host is not None
+                        else _rand_uniform(None)
+                    )
+                    if u_draw < p_accept:
                         output_ids.append(draft_token_id)
                         continue
                     if 1.0 - p_accept <= 1e-12 or float(res_sum_host[d_base + j]) <= 1e-12:
