@@ -550,10 +550,15 @@ class MetalPlatform(Platform):
 
         backend = envs.VLLM_METAL_BACKEND
 
-        from vllm_metal.compat import ensure_vllm_bytelevel_tokenizer_patch
+        from vllm_metal.compat import (
+            ensure_vllm_adaptive_verification_patch,
+            ensure_vllm_bytelevel_tokenizer_patch,
+        )
 
-        # Retry after vLLM is fully imported, before serving tokenizers are built.
+        # Retry after vLLM is fully imported, before serving tokenizers and
+        # VllmConfig post-init adaptive verification checks run.
         ensure_vllm_bytelevel_tokenizer_patch()
+        ensure_vllm_adaptive_verification_patch()
 
         # vLLM leaves AuxOutput validation to out-of-tree platforms, and
         # MetalModelRunner produces no auxiliary outputs.

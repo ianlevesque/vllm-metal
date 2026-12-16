@@ -631,3 +631,37 @@ class TestDSparkEmbeddedProposer:
         )
         assert draft_calls == 1
         assert out2 is not None and out2.draft_token_ids == [[30, 31, 32, 33]]
+
+    def test_vllm_config_allows_adaptive_verification_on_dsv41_dspark_without_cudagraphs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vllm.config.compilation import CUDAGraphMode
+        from vllm.config.vllm import VllmConfig
+
+        from vllm_metal.compat import ensure_vllm_adaptive_verification_patch
+        from vllm_metal.platform import MetalPlatform
+
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        monkeypatch.setattr("vllm.platforms.current_platform", MetalPlatform())
+        ensure_vllm_adaptive_verification_patch()
+
+        def _fake_cfg(model_type: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                speculative_config=SimpleNamespace(
+                    enable_adaptive_verification=True,
+                    method="dspark",
+                ),
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(model_type=model_type)
+                ),
+                compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+                lora_config=None,
+                parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+            )
+
+        # Allowed on deepseek_v41 embedded dspark without CUDA graphs.
+        VllmConfig._validate_adaptive_verification(_fake_cfg("deepseek_v41"))  # type: ignore[arg-type]
+
+        # Still rejected for non-dsv41 models without CUDA graphs.
+        with pytest.raises(ValueError, match="Adaptive verification requires full CUDA graphs"):
+            VllmConfig._validate_adaptive_verification(_fake_cfg("qwen3"))  # type: ignore[arg-type]

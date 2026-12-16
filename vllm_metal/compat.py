@@ -104,6 +104,7 @@ def register_model_compat() -> None:
         "Lfm3AudioForConditionalGeneration",
         "vllm_metal.patches.lfm3_audio_registry:Lfm3AudioForConditionalGeneration",
     )
+    ensure_vllm_adaptive_verification_patch()
 
 
 def _register_qwen4_moe_config() -> None:
@@ -502,6 +503,53 @@ def _maybe_load_bytelevel_tokenizers_backend(
         tokenizer_json,
     )
     return tokenizer
+
+
+def ensure_vllm_adaptive_verification_patch() -> None:
+    """Allow adaptive verification for embedded DeepSeek-V4.1 DSpark without CUDA graphs.
+
+    vLLM's stock VllmConfig._validate_adaptive_verification assumes adaptive
+    verification selects pre-captured FULL CUDA graphs. Metal's embedded
+    DSpark proposer executes eagerly in MLX with its own analytical step-cost
+    model and requires no CUDA graphs.
+    """
+    import vllm.platforms as vllm_platforms
+    from vllm.config.vllm import VllmConfig
+
+    from vllm_metal.platform import MetalPlatform
+
+    guard_attr = "_metal_adaptive_guard"
+    current = VllmConfig._validate_adaptive_verification
+    if getattr(current, guard_attr, False):
+        return
+
+    @wraps(current)
+    def _patched_validate_adaptive_verification(self: VllmConfig) -> None:
+        spec = self.speculative_config
+        model_cfg = self.model_config
+        hf_text = getattr(model_cfg, "hf_text_config", None) if model_cfg else None
+        if (
+            spec is not None
+            and spec.enable_adaptive_verification
+            and isinstance(vllm_platforms.current_platform, MetalPlatform)
+            and os.environ.get("VLLM_METAL_BACKEND", "mlx") == "mlx"
+            and spec.method == "dspark"
+            and getattr(hf_text, "model_type", None) == "deepseek_v41"
+        ):
+            if self.lora_config is not None:
+                raise ValueError(
+                    "Adaptive verification is not currently compatible with LoRA"
+                )
+            if self.parallel_config.pipeline_parallel_size > 1:
+                raise ValueError(
+                    "Adaptive verification is not currently compatible with "
+                    "pipeline parallelism (PP > 1)"
+                )
+            return
+        current(self)
+
+    setattr(_patched_validate_adaptive_verification, guard_attr, True)
+    VllmConfig._validate_adaptive_verification = _patched_validate_adaptive_verification  # type: ignore[method-assign]
 
 
 def ensure_vllm_bytelevel_tokenizer_patch() -> None:
