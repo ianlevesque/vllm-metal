@@ -295,6 +295,18 @@ class SpeculativeDecodeController:
 
         return tuple(segments)
 
+    def can_verify_request(
+        self, req_id: str, request_state: _SpecDecodeRequestStateLike
+    ) -> bool:
+        """Whether *request_state* is eligible for ``verify_greedy`` fast verification."""
+        if getattr(request_state.sampling_params, "logprobs", None) is not None:
+            return False
+        try:
+            self._validate_greedy_sampling([(req_id, request_state)])
+        except NotImplementedError:
+            return False
+        return True
+
     def verify_greedy(
         self,
         logits: mx.array,
@@ -402,6 +414,9 @@ class SpeculativeDecodeController:
         seg_row_spans: list[tuple[int, int, int]] = []
         has_seeded = False
         cur_row = 0
+        first_start = decode_segments[stoch_indices[0]].start_row
+        expected_next_row = first_start
+        is_contiguous = True
 
         for idx in stoch_indices:
             _, req_state = decode_reqs[idx]
@@ -411,6 +426,9 @@ class SpeculativeDecodeController:
                 has_seeded = True
             k_draft = len(segment.draft_token_ids)
             n_rows = segment.num_query_tokens
+            if segment.start_row != expected_next_row:
+                is_contiguous = False
+            expected_next_row = segment.start_row + n_rows
             row_slices.append(logits_2d[segment.start_row : segment.start_row + n_rows])
             temp_f = float(sp.temperature)
             tk = int(sp.top_k)
@@ -427,7 +445,18 @@ class SpeculativeDecodeController:
             seg_row_spans.append((idx, cur_row, len(draft_row_offsets) - k_draft))
             cur_row += n_rows
 
-        packed_logits = row_slices[0] if len(row_slices) == 1 else mx.concatenate(row_slices, axis=0)
+        if is_contiguous:
+            packed_logits = (
+                logits_2d
+                if first_start == 0 and cur_row == int(logits_2d.shape[0])
+                else logits_2d[first_start : first_start + cur_row]
+            )
+        else:
+            packed_logits = (
+                row_slices[0]
+                if len(row_slices) == 1
+                else mx.concatenate(row_slices, axis=0)
+            )
         filtered = get_ops().sampling_filter(
             packed_logits,
             mx.array(row_temps, dtype=mx.float32),
@@ -435,31 +464,36 @@ class SpeculativeDecodeController:
             mx.array(row_topp, dtype=mx.float32),
             mx.array(row_minp, dtype=mx.float32),
         )
-        draft_idx_arr = mx.array(draft_row_offsets, dtype=mx.int32)
-        draft_tok_arr = mx.array(draft_tok_flat, dtype=mx.int32)
 
         if not has_seeded:
             n_draft_rows = len(draft_row_offsets)
-            filtered_draft = filtered[draft_idx_arr]
-            lse = mx.logsumexp(filtered_draft, axis=-1)
-            draft_logit = mx.take_along_axis(
-                filtered_draft, draft_tok_arr[:, None], axis=-1
-            )[:, 0]
-            p_accept_mx = mx.where(
-                mx.isfinite(draft_logit), mx.exp(draft_logit - lse), 0.0
-            )
-            res_sum_mx = mx.maximum(1.0 - p_accept_mx, 0.0)
-            res_logits = filtered_draft
-            res_logits[mx.arange(n_draft_rows, dtype=mx.int32), draft_tok_arr] = -1e9
-            res_draws_mx = mx.random.categorical(res_logits)
-
             bonus_logits = filtered[mx.array(bonus_row_offsets, dtype=mx.int32)]
             bonus_draws_mx = mx.random.categorical(bonus_logits)
+            if n_draft_rows > 0:
+                draft_idx_arr = mx.array(draft_row_offsets, dtype=mx.int32)
+                draft_tok_arr = mx.array(draft_tok_flat, dtype=mx.int32)
+                filtered_draft = filtered[draft_idx_arr]
+                lse = mx.logsumexp(filtered_draft, axis=-1)
+                draft_logit = mx.take_along_axis(
+                    filtered_draft, draft_tok_arr[:, None], axis=-1
+                )[:, 0]
+                p_accept_mx = mx.where(
+                    mx.isfinite(draft_logit), mx.exp(draft_logit - lse), 0.0
+                )
+                res_sum_mx = mx.maximum(1.0 - p_accept_mx, 0.0)
+                res_logits = filtered_draft
+                res_logits[mx.arange(n_draft_rows, dtype=mx.int32), draft_tok_arr] = -1e9
+                res_draws_mx = mx.random.categorical(res_logits)
 
-            mx.eval(p_accept_mx, res_sum_mx, res_draws_mx, bonus_draws_mx)
-            p_accept_host = p_accept_mx.tolist()
-            res_sum_host = res_sum_mx.tolist()
-            res_draws_host = res_draws_mx.tolist()
+                mx.eval(p_accept_mx, res_sum_mx, res_draws_mx, bonus_draws_mx)
+                p_accept_host = p_accept_mx.tolist()
+                res_sum_host = res_sum_mx.tolist()
+                res_draws_host = res_draws_mx.tolist()
+            else:
+                mx.eval(bonus_draws_mx)
+                p_accept_host = []
+                res_sum_host = []
+                res_draws_host = []
             bonus_draws_host = bonus_draws_mx.tolist()
 
             for s_pos, (idx, _, d_base) in enumerate(seg_row_spans):
@@ -503,13 +537,20 @@ class SpeculativeDecodeController:
             return sampled_token_ids
 
         probs = mx.softmax(filtered, axis=-1)
-        probs_draft = probs[draft_idx_arr]
-        p_accept_mx = mx.take_along_axis(
-            probs_draft, draft_tok_arr[:, None], axis=-1
-        )[:, 0]
-        vocab_idx = mx.arange(vocab, dtype=mx.int32)
-        mx.eval(probs, p_accept_mx)
-        p_accept_host = p_accept_mx.tolist()
+        if draft_row_offsets:
+            draft_idx_arr = mx.array(draft_row_offsets, dtype=mx.int32)
+            draft_tok_arr = mx.array(draft_tok_flat, dtype=mx.int32)
+            probs_draft = probs[draft_idx_arr]
+            p_accept_mx = mx.take_along_axis(
+                probs_draft, draft_tok_arr[:, None], axis=-1
+            )[:, 0]
+            vocab_idx = mx.arange(vocab, dtype=mx.int32)
+            mx.eval(probs, p_accept_mx)
+            p_accept_host = p_accept_mx.tolist()
+        else:
+            vocab_idx = mx.arange(vocab, dtype=mx.int32)
+            mx.eval(probs)
+            p_accept_host = []
         for s_pos, (idx, r_base, d_base) in enumerate(seg_row_spans):
             _, req_state = decode_reqs[idx]
             segment = decode_segments[idx]

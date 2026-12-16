@@ -798,8 +798,8 @@ class TestDSparkEmbeddedProposer:
         )
         assert counts[0] <= 1
 
-        # IRLS observes both stochastic (temperature=0.8) and greedy (temperature=0.0)
-        # proposals since TP ranks share rank-0 verified decode_token_ids.
+        # IRLS ignores stochastic proposals (temperature > 0) so the warm
+        # greedy calibration is not corrupted during temperature=1.0 serving.
         proposer._last_proposed["r_stoch"] = (
             np.ones((4,), dtype=np.float64),
             2,
@@ -825,7 +825,7 @@ class TestDSparkEmbeddedProposer:
                 finished_req_ids=set(),
             )
         )
-        assert float(np.sum(proposer._estimator._n)) == n_before + 2.0
+        assert float(np.sum(proposer._estimator._n)) == n_before
 
         proposer._last_proposed["r_greedy"] = (
             np.ones((4,), dtype=np.float64),
@@ -851,7 +851,7 @@ class TestDSparkEmbeddedProposer:
                 finished_req_ids=set(),
             )
         )
-        assert float(np.sum(proposer._estimator._n)) == n_before + 4.0
+        assert float(np.sum(proposer._estimator._n)) == n_before + 2.0
 
     def test_vocab_parallel_greedy_fast_path_and_sampling(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1346,5 +1346,66 @@ def test_wave9_temperature_scaled_features_and_tp2_stochastic_irls_lockstep() ->
     np.testing.assert_allclose(rank0.intercept, rank1.intercept, atol=1e-12, rtol=1e-12)
     np.testing.assert_allclose(rank0._n, rank1._n, atol=1e-12, rtol=1e-12)
     assert rank0.intercept[4] < rank0.intercept[0]
+
+
+def test_wave10_zero_copy_mixed_draft_verify_and_metal_step_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.sampling_params import SamplingParams
+
+    from vllm_metal.v1.spec_decode.dspark_embedded import _step_cost_factor
+    from vllm_metal.v1.spec_decode.runtime import (
+        PagedDecodeSegment,
+        SpeculativeDecodeController,
+    )
+
+    ctrl = SpeculativeDecodeController(allow_stochastic=True, use_block_verification=True)
+
+    reqs = [
+        ("r0", SimpleNamespace(sampling_params=SamplingParams(temperature=1.0, top_p=0.95), generated_tokens=5)),
+        ("r1", SimpleNamespace(sampling_params=SamplingParams(temperature=1.0, top_p=0.95), generated_tokens=5)),
+        ("r2", SimpleNamespace(sampling_params=SamplingParams(temperature=1.0, top_p=0.95), generated_tokens=5)),
+        ("r3", SimpleNamespace(sampling_params=SamplingParams(temperature=1.0, top_p=0.95), generated_tokens=5)),
+    ]
+    assert all(ctrl.can_verify_request(rid, st) for rid, st in reqs)
+    assert not ctrl.can_verify_request(
+        "r_lp",
+        SimpleNamespace(sampling_params=SamplingParams(temperature=1.0, logprobs=1), generated_tokens=5),
+    )
+
+    # BS=4 contiguous segments with mixed draft counts k_draft = (3, 0, 2, 0).
+    segs = [
+        PagedDecodeSegment("r0", (1, 10, 11, 12), start_row=0, num_query_tokens=4, draft_token_ids=(10, 11, 12), cache_start_pos=5, block_ids=((0,),)),
+        PagedDecodeSegment("r1", (2,), start_row=4, num_query_tokens=1, draft_token_ids=(), cache_start_pos=5, block_ids=((1,),)),
+        PagedDecodeSegment("r2", (3, 20, 21), start_row=5, num_query_tokens=3, draft_token_ids=(20, 21), cache_start_pos=5, block_ids=((2,),)),
+        PagedDecodeSegment("r3", (4,), start_row=8, num_query_tokens=1, draft_token_ids=(), cache_start_pos=5, block_ids=((3,),)),
+    ]
+    logits = mx.random.normal((1, 9, 32)).astype(mx.bfloat16)
+    mx.eval(logits)
+
+    def _forbid_concat(*_args, **_kwargs):
+        raise AssertionError("contiguous verify_greedy should not call mx.concatenate")
+
+    monkeypatch.setattr(mx, "concatenate", _forbid_concat)
+    sampled = ctrl.verify_greedy(logits, reqs, segs)  # type: ignore[arg-type]
+    assert len(sampled) == 4
+    assert 1 <= len(sampled[0]) <= 4
+    assert len(sampled[1]) == 1
+    assert 1 <= len(sampled[2]) <= 3
+    assert len(sampled[3]) == 1
+
+    # Also verify all-zero-draft stochastic batch (no empty-tensor crash).
+    segs_zero = [
+        PagedDecodeSegment(f"r{i}", (i + 1,), start_row=i, num_query_tokens=1, draft_token_ids=(), cache_start_pos=5, block_ids=((i,),))
+        for i in range(4)
+    ]
+    sampled_zero = ctrl.verify_greedy(logits[:, :4, :], reqs, segs_zero)  # type: ignore[arg-type]
+    assert [len(x) for x in sampled_zero] == [1, 1, 1, 1]
+
+    # Verify Metal step cost has no artificial CUDA-graph tile-padding jump at m=4 -> m=5 (B=4).
+    c7 = _step_cost_factor(7, num_reqs=4, row_cost=0.02, k_draft=5, c1_scale=2.0)
+    c8 = _step_cost_factor(8, num_reqs=4, row_cost=0.02, k_draft=5, c1_scale=2.0)
+    c9 = _step_cost_factor(9, num_reqs=4, row_cost=0.02, k_draft=5, c1_scale=2.0)
+    assert c8 - c7 == pytest.approx(c9 - c8, rel=1e-12, abs=1e-12)
 
 

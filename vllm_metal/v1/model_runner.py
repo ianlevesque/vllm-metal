@@ -2273,6 +2273,7 @@ class MetalModelRunner:
                         zip(decode_reqs, decode_segments, strict=True)
                     )
                     if segment.draft_token_ids
+                    or self._spec_decode_controller.can_verify_request(req[0], req[1])
                 ]
                 if spec_items:
                     spec_token_ids = self._spec_decode_controller.verify_greedy(
@@ -2293,6 +2294,9 @@ class MetalModelRunner:
                         zip(decode_reqs, decode_segments, strict=True)
                     )
                     if not segment.draft_token_ids
+                    and not self._spec_decode_controller.can_verify_request(
+                        req[0], req[1]
+                    )
                 ]
                 if plain_items:
                     plain_logits = mx.stack(

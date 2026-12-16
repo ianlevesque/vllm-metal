@@ -626,6 +626,7 @@ NB_MODULE(_paged_ops, m) {
   m.def("dsv41_moe_group_routes_indirect", &dsv41_moe_group_routes_indirect_fn,
         nb::arg("inds"), nb::arg("num_experts"),
         nb::arg("gu_tiles_x"), nb::arg("dn_tiles_x"),
+        nb::arg("chunk_size") = 4,
         "Deterministic MoE route deduplication returning an indirect dispatch buffer.");
 
   m.def("dsv41_mxfp4_moe_gate_up_swiglu", &dsv41_mxfp4_moe_gate_up_swiglu_fn,

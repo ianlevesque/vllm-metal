@@ -29,6 +29,8 @@ from vllm_metal.attention.runtime.dsv41 import (
     _apply_paged_rope,
 )
 from vllm_metal.metal import get_ops
+from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.spec_decode.proposer import ProposeContext, validate_scheduler_blocks
 
 if TYPE_CHECKING:
@@ -116,7 +118,7 @@ _HIGH_ROW_COST_KNEE = 16
 _CALIBRATED_HIGH_ROW_COST_SCALE = 0.65
 _WIDE_ROW_COST_KNEE = 32
 _CALIBRATED_WIDE_ROW_COST_SCALE = 0.50
-_CALIBRATED_TILE_COST_SHARE = 0.30
+_CALIBRATED_TILE_COST_SHARE = 0.0
 _DEFAULT_DEAD_ROWS_TAU = 0.20
 _EXPLORE_AFTER_IDLE_STEPS = 32
 _COPY_MIN_MATCH = 4
@@ -848,6 +850,7 @@ class DSparkEmbeddedProposer:
                 rows=obs_rows,
                 pure_decode=pure_decode,
             )
+        req_by_id = dict(ctx.decode_reqs)
         observed_dspark = False
         for segment, sampled in zip(
             ctx.decode_segments, ctx.decode_token_ids, strict=True
@@ -863,8 +866,15 @@ class DSparkEmbeddedProposer:
             if was_copy:
                 self._copy_drafter.observe(req_id, accepted, drafted_len)
             elif feats_row is not None:
-                self._estimator.observe(feats_row, accepted, drafted_len)
-                observed_dspark = True
+                req_state = req_by_id.get(req_id)
+                temp = (
+                    float(getattr(req_state.sampling_params, "temperature", 0.0) or 0.0)
+                    if req_state is not None
+                    else 0.0
+                )
+                if temp < GREEDY_TEMPERATURE_EPS:
+                    self._estimator.observe(feats_row, accepted, drafted_len)
+                    observed_dspark = True
         if observed_dspark:
             self._estimator.maybe_refit()
 
