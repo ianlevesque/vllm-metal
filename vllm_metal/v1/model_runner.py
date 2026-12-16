@@ -378,8 +378,8 @@ class MetalModelRunner:
     _kv_connector_driver: KVConnector | None = None
     _kv_step_finished_req_ids: set[str] | None = None
     _expert_store: "ExpertStore | None" = None
-    tp: TensorParallelGroup | None = None
-    _aux_capture: TargetAuxCapture | None = None
+    tp: "TensorParallelGroup | None" = None
+    _aux_capture: "TargetAuxCapture | None" = None
 
     def __init__(self, vllm_config: VllmConfig):
         """Initialize model runner.
