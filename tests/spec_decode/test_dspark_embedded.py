@@ -2258,8 +2258,6 @@ def test_wave20_tile_cost_share_and_greedy_effective_dead_rows_tau(
 def test_wave21_deferred_ingest_flush_single_eval_in_propose(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm.v1.kv_cache_interface import get_kv_cache_config_from_groups, get_kv_cache_groups
-
     args = _make_tiny_args(with_mtp=True)
     model = Model(args)
     _init_weights(model, seed=2123)
@@ -2295,15 +2293,15 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
     proposer.bind_dsv41_cache(runtime.storage, kv_cache_config=kv_cfg, max_model_len=256)
     try:
         bt = _alloc_tables(runtime, 0, 16)
-        st = _req_state(token_ids=[5, 6, 7], block_ids=tuple(tuple(g) for g in bt))
-        aux = tuple(
+        st = _req_state(token_ids=[5, 6, 7, 8], block_ids=tuple(tuple(g) for g in bt))
+        aux_pref = tuple(
             mx.ones((3, args.hidden_size), dtype=mx.bfloat16) * 0.05
             for _ in args.dspark_target_layer_ids
         )
         prefill = SimpleNamespace(req_id="r0", token_ids=[5, 6, 7], start_pos=0)
-        ctx = ProposeContext(
+        ctx_pref = ProposeContext(
             target_hidden_states=None,
-            target_aux_hidden_states=aux,
+            target_aux_hidden_states=aux_pref,
             decode_reqs=[],
             decode_segments=(),
             decode_token_ids=(),
@@ -2321,6 +2319,43 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
             "draft_eligible_requests",
             lambda *a, **k: [("r0", st)],
         )
+        monkeypatch.setenv("VLLM_METAL_DSPARK_TAU", "0.0")
+        # Step 1 warms _cached_noise_vec and _cached_pre_mix[1].
+        out1 = proposer.propose(ctx_pref)
+        assert out1 is not None
+
+        # Step 2 (steady-state decode): verify zero intermediate async_eval calls and
+        # a single mx.eval covering only draft outputs + mtp_views (not all target storage buffers).
+        st.token_ids.append(9)
+        seg = PagedDecodeSegment(
+            req_id="r0",
+            block_ids=tuple(tuple(g) for g in bt),
+            cache_start_pos=3,
+            input_token_ids=[8],
+            draft_token_ids=[],
+            start_row=0,
+            num_query_tokens=1,
+        )
+        aux_dec = tuple(
+            mx.ones((1, args.hidden_size), dtype=mx.bfloat16) * 0.05
+            for _ in args.dspark_target_layer_ids
+        )
+        ctx_dec = ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=aux_dec,
+            decode_reqs=[("r0", st)],  # type: ignore[list-item]
+            decode_segments=(seg,),
+            decode_token_ids=([9],),
+            prefill_reqs=[],
+            prefill_token_ids=[],
+            prefill_result_modes=[],
+            request_states={"r0": st},  # type: ignore[dict-item]
+            cu_seqlens=[0, 1],
+            num_decode_segments=1,
+            num_speculative_tokens=3,
+            finished_req_ids=set(),
+        )
+
         async_calls: list[int] = []
         sync_calls: list[int] = []
         orig_async_eval = mx.async_eval
@@ -2336,14 +2371,12 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
 
         monkeypatch.setattr(mx, "async_eval", _spy_async_eval)
         monkeypatch.setattr(mx, "eval", _spy_eval)
-        monkeypatch.setenv("VLLM_METAL_DSPARK_TAU", "0.0")
-        out = proposer.propose(ctx)
-        assert out is not None
-        assert len(out.draft_token_ids[0]) == 3
-        # Neither _ingest_committed nor _run_draft emits an intermediate mx.async_eval,
-        # and the single mx.eval evaluates only draft outputs + mtp_views (not all target storage buffers).
+        out2 = proposer.propose(ctx_dec)
+        assert out2 is not None
+        assert len(out2.draft_token_ids[0]) == 3
         assert async_calls == []
         assert len(sync_calls) == 1
+        assert sync_calls[0] == 3 + len(proposer.mtp_views or ())
         assert sync_calls[0] < len(runtime.storage.buffers)
         assert proposer._defer_ingest_flush is False
     finally:

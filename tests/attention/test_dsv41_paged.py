@@ -2391,7 +2391,7 @@ def test_wave21_bank_free_gu_ktiled_dn_tg256_and_comp_r2_memo() -> None:
             g_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, gp_f[inds]), None, 10.0)
             u_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, up_f[inds]), -10.0, 10.0)
             inter_ref = nn.silu(g_ref) * u_ref
-            eo_ref = mx.einsum("ten,eonk->teo", inter_ref, dn_f[inds])
+            eo_ref = mx.einsum("ten,teon->teo", inter_ref, dn_f[inds])
             ref = mx.sum(eo_ref * scores[:, :, None], axis=1)
             mx.eval(got, ref)
             np.testing.assert_allclose(
