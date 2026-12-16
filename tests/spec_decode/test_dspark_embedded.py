@@ -2677,3 +2677,209 @@ def test_wave24_prepared_stoch_verify_matches_verify_greedy(
     runner._sample_paged_batch(None)
     assert outputs["r0"] == expected_toks[0]
     assert runner._lockstep_verify_step == 1
+
+
+def test_wave26_propose_async_resolve_parity_rank1_drain_and_block_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_metal.v1.model_runner import MetalModelRunner
+    from vllm_metal.v1.spec_decode.dspark_embedded import _PendingDSparkProposal
+    from vllm_metal.v1.spec_decode.runtime import (
+        SpeculativeDecodeController,
+        cached_state_block_ids,
+    )
+
+    def _build_env(seed: int):
+        args = _make_tiny_args(with_mtp=True)
+        model = Model(args)
+        _init_weights(model, seed=seed)
+        plan = DSV41Plan.from_config(args)
+        ctrl = SpeculativeDecodeController()
+        spec = SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=3,
+            enable_adaptive_verification=True,
+            draft_sample_method="greedy",
+            rejection_sample_method="block",
+        )
+        runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                speculative_config=spec,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            ),
+            model_config=SimpleNamespace(max_model_len=256, dtype="bfloat16"),
+            kv_cache_dtype=mx.bfloat16,
+            _forward_model=model,
+            _spec_decode_controller=ctrl,
+        )
+        prop = DSparkEmbeddedProposer(runner)  # type: ignore[arg-type]
+        specs = plan.cache_layer_configs(16)
+        specs.update(prop.kv_layer_configs(16))
+        cfg = _grouping_config(16, 256)
+        groups = get_kv_cache_groups(cfg, specs)
+        kv_cfg = get_kv_cache_config_from_groups(cfg, groups, num_blocks=64)
+        kv_cfg.kv_cache_layout = "LBNHC"
+        rt = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
+        rt.initialize_from_config(kv_cfg)
+        rt.patch_model(model)
+        prop.bind_dsv41_cache(rt.storage, kv_cache_config=kv_cfg, max_model_len=256)
+        bt = _alloc_tables(rt, 0, 16)
+        return args, rt, prop, bt
+
+    args_sync, rt_sync, prop_sync, bt_sync = _build_env(2601)
+    args_async, rt_async, prop_async, bt_async = _build_env(2601)
+    try:
+        st_sync = _req_state(token_ids=[5, 6, 7, 8], block_ids=[list(g) for g in bt_sync])
+        st_async = _req_state(token_ids=[5, 6, 7, 8], block_ids=[list(g) for g in bt_async])
+
+        # 1. Verify cached_state_block_ids + build_decode_segments cache reuse and invalidation.
+        b_tup_1 = cached_state_block_ids(st_async)
+        b_tup_2 = cached_state_block_ids(st_async)
+        assert b_tup_1 is b_tup_2
+        build_decode_segments = prop_async.controller.build_decode_segments
+        segs = build_decode_segments([("r0", st_async)], {"r0": [1, 2]}, {"r0": 3})
+        assert segs[0].block_ids is b_tup_1
+        assert segs[0].input_token_ids == (8, 1, 2)
+        assert segs[0].cache_start_pos == 3
+        st_async.block_ids[0].append(bt_async[0][-1] + 1)
+        b_tup_3 = cached_state_block_ids(st_async)
+        assert b_tup_3 is not b_tup_1
+        st_async.block_ids[0].pop()
+        st_async._cached_block_ids_entry = None
+
+        aux_pref = tuple(
+            mx.ones((3, args_sync.hidden_size), dtype=mx.bfloat16) * 0.05
+            for _ in args_sync.dspark_target_layer_ids
+        )
+        pref_sync = SimpleNamespace(req_id="r0", token_ids=[5, 6, 7], start_pos=0, block_ids=bt_sync)
+        pref_async = SimpleNamespace(req_id="r0", token_ids=[5, 6, 7], start_pos=0, block_ids=bt_async)
+        for p in (prop_sync, prop_async):
+            monkeypatch.setattr(
+                p.controller,
+                "draft_eligible_requests",
+                lambda *_a, st_map=None, _p=p, **_k: [("r0", st_sync if _p is prop_sync else st_async)],
+            )
+
+        ctx_sync = ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=aux_pref,
+            decode_reqs=[],
+            decode_segments=(),
+            decode_token_ids=(),
+            prefill_reqs=[pref_sync],  # type: ignore[list-item]
+            prefill_token_ids=[8],
+            prefill_result_modes=["final"],
+            request_states={"r0": st_sync},  # type: ignore[dict-item]
+            cu_seqlens=[0, 3],
+            num_decode_segments=0,
+            num_speculative_tokens=3,
+            finished_req_ids=set(),
+        )
+        ctx_async = ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=aux_pref,
+            decode_reqs=[],
+            decode_segments=(),
+            decode_token_ids=(),
+            prefill_reqs=[pref_async],  # type: ignore[list-item]
+            prefill_token_ids=[8],
+            prefill_result_modes=["final"],
+            request_states={"r0": st_async},  # type: ignore[dict-item]
+            cu_seqlens=[0, 3],
+            num_decode_segments=0,
+            num_speculative_tokens=3,
+            finished_req_ids=set(),
+        )
+
+        # 2. propose_async + resolve_proposal parity with synchronous propose().
+        out_sync = prop_sync.propose(ctx_sync)
+        pending = prop_async.propose_async(ctx_async)
+        assert isinstance(pending, _PendingDSparkProposal)
+        assert prop_async._pending_proposal is pending
+        assert "r0" not in prop_async._last_proposed
+        out_async = prop_async.resolve_proposal(pending)
+        assert prop_async._pending_proposal is None
+        assert out_sync == out_async
+
+        # 3. Auto-drain when a second propose_async runs without prior resolve_proposal (Rank 1 pattern).
+        st_async.token_ids.append(9)
+        seg_dec1 = PagedDecodeSegment(
+            req_id="r0",
+            block_ids=tuple(tuple(g) for g in bt_async),
+            cache_start_pos=3,
+            input_token_ids=(8,),
+            draft_token_ids=(),
+            start_row=0,
+            num_query_tokens=1,
+        )
+        aux_dec = tuple(
+            mx.ones((1, args_async.hidden_size), dtype=mx.bfloat16) * 0.05
+            for _ in args_async.dspark_target_layer_ids
+        )
+        ctx_dec1 = ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=aux_dec,
+            decode_reqs=[("r0", st_async)],  # type: ignore[list-item]
+            decode_segments=(seg_dec1,),
+            decode_token_ids=([9],),
+            prefill_reqs=[],
+            prefill_token_ids=[],
+            prefill_result_modes=[],
+            request_states={"r0": st_async},  # type: ignore[dict-item]
+            cu_seqlens=[0, 1],
+            num_decode_segments=1,
+            num_speculative_tokens=3,
+            finished_req_ids=set(),
+        )
+        p1 = prop_async.propose_async(ctx_dec1)
+        assert isinstance(p1, _PendingDSparkProposal)
+
+        observed_prev: list[bool] = []
+        orig_obs = prop_async._observe_verified_step
+
+        def _spy_obs(ctx_arg):
+            observed_prev.append("r0" in prop_async._last_proposed)
+            return orig_obs(ctx_arg)
+
+        monkeypatch.setattr(prop_async, "_observe_verified_step", _spy_obs)
+        st_async.token_ids.append(10)
+        seg_dec2 = PagedDecodeSegment(
+            req_id="r0",
+            block_ids=tuple(tuple(g) for g in bt_async),
+            cache_start_pos=4,
+            input_token_ids=(9,),
+            draft_token_ids=(),
+            start_row=0,
+            num_query_tokens=1,
+        )
+        ctx_dec2 = ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=aux_dec,
+            decode_reqs=[("r0", st_async)],  # type: ignore[list-item]
+            decode_segments=(seg_dec2,),
+            decode_token_ids=([10],),
+            prefill_reqs=[],
+            prefill_token_ids=[],
+            prefill_result_modes=[],
+            request_states={"r0": st_async},  # type: ignore[dict-item]
+            cu_seqlens=[0, 1],
+            num_decode_segments=1,
+            num_speculative_tokens=3,
+            finished_req_ids=set(),
+        )
+        p2 = prop_async.propose_async(ctx_dec2)
+        assert observed_prev == [True]
+        assert isinstance(p2, _PendingDSparkProposal)
+
+        # 4. MetalModelRunner.take_draft_token_ids & __new__ safety.
+        fake_runner = MetalModelRunner.__new__(MetalModelRunner)
+        fake_runner._draft_token_ids = None
+        assert fake_runner.take_draft_token_ids() is None
+        fake_runner._drafter = prop_async  # type: ignore[assignment]
+        fake_runner._pending_draft_proposal = p2
+        taken = fake_runner.take_draft_token_ids()
+        assert taken is not None and taken.req_ids == ["r0"]
+        assert fake_runner.take_draft_token_ids() is None
+    finally:
+        rt_sync.release_kv_memory()
+        rt_async.release_kv_memory()

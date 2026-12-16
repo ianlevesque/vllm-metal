@@ -40,6 +40,21 @@ class _SpecDecodePrefillLike(Protocol):
     start_pos: int
 
 
+def cached_state_block_ids(state: Any) -> tuple[tuple[int, ...], ...]:
+    """Return immutable per-group block tuples, reusing when ``state.block_ids`` is unchanged."""
+    raw = state.block_ids
+    sig = (id(raw), *((id(g), len(g)) for g in raw))
+    cached = getattr(state, "_cached_block_ids_entry", None)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    built = tuple(tuple(g) for g in raw)
+    try:
+        state._cached_block_ids_entry = (sig, built)
+    except AttributeError:
+        pass
+    return built
+
+
 @dataclass(frozen=True, slots=True)
 class PagedDecodeSegment:
     """Logits-row metadata for one paged decode request.
@@ -316,17 +331,19 @@ class SpeculativeDecodeController:
         start_row = 0
 
         for req_id, state in decode_reqs:
-            token_ids = tuple(state.token_ids)
-            block_ids = tuple(tuple(group) for group in state.block_ids)
+            state_token_ids = state.token_ids
+            block_ids = cached_state_block_ids(state)
             draft_token_ids = tuple(spec_tokens.get(req_id, ()))
             if any(token_id < 0 for token_id in draft_token_ids):
                 raise NotImplementedError(
                     "Speculative decode verification on Metal does not support "
                     "invalid draft-token sentinels yet."
                 )
-            last_token = token_ids[-1] if token_ids else 0
+            last_token = int(state_token_ids[-1]) if state_token_ids else 0
             input_token_ids = (last_token, *draft_token_ids)
-            cache_start_pos = paged_request_seq_lens.get(req_id, len(token_ids) - 1)
+            cache_start_pos = paged_request_seq_lens.get(
+                req_id, len(state_token_ids) - 1
+            )
 
             segment = PagedDecodeSegment(
                 req_id=req_id,

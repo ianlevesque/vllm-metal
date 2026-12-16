@@ -1809,7 +1809,7 @@ template [[host_name("dsv41_mxfp4_moe_gate_up_swiglu_tg256_half")]]
     const device int *, const device int *, constant int &, constant int &,
     constant int &, constant float &, uint3, uint, uint, uint);
 
-template <typename T, int MV>
+template <typename T, int MV, bool UNROLL_ROWS>
 inline void dsv41_moe_dn_tg256_body(
     device T *out,
     const device T *inter,
@@ -1854,39 +1854,67 @@ inline void dsv41_moe_dn_tg256_body(
     if (valid_rows > 0) {
       for (int ks = 0; ks < rem; ks += 128) {
         if (ks + int(sub_lane) * 8 < rem) {
-          float xv[MV][8];
+          if (UNROLL_ROWS) {
+            float xv[MV][8];
 #pragma clang loop unroll(full)
-          for (int m = 0; m < MV; ++m) {
-#pragma clang loop unroll(full)
-            for (int i = 0; i < 8; ++i) {
-              xv[m][i] = float(sh_in[m][ks + int(sub_lane) * 8 + i]);
-            }
-          }
-          if (valid_rows == 4) {
-#pragma clang loop unroll(full)
-            for (int r = 0; r < 4; ++r) {
-              const uint32_t dq = dwp[r * w_words];
-              const float dsc = dsv41_decode_ue8m0(dsp[r * s_groups]) * 16384.0f;
-              float w8[8];
-              dsv41_unpack_fp4x8(dq, w8);
-              float dd[MV];
-#pragma clang loop unroll(full)
-              for (int m = 0; m < MV; ++m) {
-                dd[m] = 0.0f;
-              }
+            for (int m = 0; m < MV; ++m) {
 #pragma clang loop unroll(full)
               for (int i = 0; i < 8; ++i) {
+                xv[m][i] = float(sh_in[m][ks + int(sub_lane) * 8 + i]);
+              }
+            }
+            if (valid_rows == 4) {
+#pragma clang loop unroll(full)
+              for (int r = 0; r < 4; ++r) {
+                const uint32_t dq = dwp[r * w_words];
+                const float dsc = dsv41_decode_ue8m0(dsp[r * s_groups]) * 16384.0f;
+                float w8[8];
+                dsv41_unpack_fp4x8(dq, w8);
+                float dd[MV];
 #pragma clang loop unroll(full)
                 for (int m = 0; m < MV; ++m) {
-                  dd[m] = fma(xv[m][i], w8[i], dd[m]);
+                  dd[m] = 0.0f;
+                }
+#pragma clang loop unroll(full)
+                for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+                  for (int m = 0; m < MV; ++m) {
+                    dd[m] = fma(xv[m][i], w8[i], dd[m]);
+                  }
+                }
+#pragma clang loop unroll(full)
+                for (int m = 0; m < MV; ++m) {
+                  da[m][r] = fma(dd[m], dsc, da[m][r]);
                 }
               }
+            } else {
+              for (int r = 0; r < valid_rows; ++r) {
+                const uint32_t dq = dwp[r * w_words];
+                const float dsc = dsv41_decode_ue8m0(dsp[r * s_groups]) * 16384.0f;
+                float w8[8];
+                dsv41_unpack_fp4x8(dq, w8);
+                float dd[MV];
 #pragma clang loop unroll(full)
-              for (int m = 0; m < MV; ++m) {
-                da[m][r] = fma(dd[m], dsc, da[m][r]);
+                for (int m = 0; m < MV; ++m) {
+                  dd[m] = 0.0f;
+                }
+#pragma clang loop unroll(full)
+                for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+                  for (int m = 0; m < MV; ++m) {
+                    dd[m] = fma(xv[m][i], w8[i], dd[m]);
+                  }
+                }
+#pragma clang loop unroll(full)
+                for (int m = 0; m < MV; ++m) {
+                  da[m][r] = fma(dd[m], dsc, da[m][r]);
+                }
               }
             }
           } else {
+            // Skip xv[MV][8] and row unrolling for MV >= 3 so 256-thread TGs stay register-resident.
+            const int lb = ks + int(sub_lane) * 8;
+#pragma clang loop unroll(disable)
             for (int r = 0; r < valid_rows; ++r) {
               const uint32_t dq = dwp[r * w_words];
               const float dsc = dsv41_decode_ue8m0(dsp[r * s_groups]) * 16384.0f;
@@ -1901,7 +1929,7 @@ inline void dsv41_moe_dn_tg256_body(
               for (int i = 0; i < 8; ++i) {
 #pragma clang loop unroll(full)
                 for (int m = 0; m < MV; ++m) {
-                  dd[m] = fma(xv[m][i], w8[i], dd[m]);
+                  dd[m] = fma(float(sh_in[m][lb + i]), w8[i], dd[m]);
                 }
               }
 #pragma clang loop unroll(full)
@@ -1976,22 +2004,22 @@ template <typename T>
   threadgroup T sh_in[4][264];
   switch (n_valid) {
     case 1:
-      dsv41_moe_dn_tg256_body<T, 1>(
+      dsv41_moe_dn_tg256_body<T, 1, true>(
           out, inter, down_w, down_s, exp_id, ps, out_row, valid_rows, K, N,
           tid, sub_lane, sh_in);
       break;
     case 2:
-      dsv41_moe_dn_tg256_body<T, 2>(
+      dsv41_moe_dn_tg256_body<T, 2, true>(
           out, inter, down_w, down_s, exp_id, ps, out_row, valid_rows, K, N,
           tid, sub_lane, sh_in);
       break;
     case 3:
-      dsv41_moe_dn_tg256_body<T, 3>(
+      dsv41_moe_dn_tg256_body<T, 3, false>(
           out, inter, down_w, down_s, exp_id, ps, out_row, valid_rows, K, N,
           tid, sub_lane, sh_in);
       break;
     case 4:
-      dsv41_moe_dn_tg256_body<T, 4>(
+      dsv41_moe_dn_tg256_body<T, 4, false>(
           out, inter, down_w, down_s, exp_id, ps, out_row, valid_rows, K, N,
           tid, sub_lane, sh_in);
       break;

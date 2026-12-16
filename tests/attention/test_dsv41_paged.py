@@ -2707,3 +2707,24 @@ def test_wave24_switchless_kv_bit_parity_and_tp2_moe_down_k576() -> None:
             atol=1e-2,
             rtol=1e-2,
         )
+
+    # 5. Same-expert MV=1..4 (specifically MV=3,4 UNROLL_ROWS=false) parity in moe_down_tg256.
+    for t_same in (1, 2, 3, 4, 8):
+        inter_s = (mx.random.normal((t_same * top_k, n_mid)) * 0.2).astype(mx.bfloat16)
+        inds_s = mx.array([[0, 1, 2, 3]] * t_same, dtype=mx.uint32)
+        c_exp_s, c_pairs_s, _, ind_s = ops.dsv41_moe_group_routes_indirect(
+            inds_s, num_exp, (n_mid + 31) // 32, (n_out + 63) // 64
+        )
+        out_256_s = ops.dsv41_mxfp4_moe_down(
+            inter_s, dn_w, dn_s, c_exp_s, c_pairs_s, indirect_args=ind_s, kernel_threads=256
+        )
+        out_64_s = ops.dsv41_mxfp4_moe_down(
+            inter_s, dn_w, dn_s, c_exp_s, c_pairs_s, kernel_threads=64
+        )
+        mx.eval(out_256_s, out_64_s)
+        np.testing.assert_allclose(
+            np.asarray(out_256_s.astype(mx.float32)),
+            np.asarray(out_64_s.astype(mx.float32)),
+            atol=1e-2,
+            rtol=1e-2,
+        )

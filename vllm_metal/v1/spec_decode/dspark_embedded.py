@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import partial
 import os
 from typing import TYPE_CHECKING, Any
@@ -32,6 +33,7 @@ from vllm_metal.metal import get_ops
 from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.spec_decode.proposer import ProposeContext, validate_scheduler_blocks
+from vllm_metal.v1.spec_decode.runtime import cached_state_block_ids
 
 if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner
@@ -567,6 +569,21 @@ def _resolve_sharded_top2_margin(
     return winner, margin
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingDSparkProposal:
+    """In-flight asynchronous DSpark draft arrays awaiting host materialization."""
+
+    req_ids: tuple[str, ...]
+    states: tuple[Any, ...]
+    limits: tuple[int, ...]
+    copy_proposals: tuple[list[int] | None, ...]
+    copy_rates: tuple[float, ...]
+    draft_tokens: mx.array
+    conf_f32: mx.array
+    margins_f32: mx.array | None
+    pending_views: tuple[mx.array, ...]
+
+
 class DSparkEmbeddedProposer:
     """Paged DSpark MTP drafter backed by the target checkpoint's embedded ``mtp``."""
 
@@ -728,6 +745,8 @@ class DSparkEmbeddedProposer:
         ] = {}
         self._mtp_layer_specs: tuple[Any, ...] | None = None
         self._defer_ingest_flush: bool = False
+        self._pending_proposal: _PendingDSparkProposal | None = None
+        self._ingest_bt_np_cache: dict[int, tuple[tuple[int, ...], np.ndarray]] = {}
 
     def _build_mtp_layer_specs(self) -> tuple[Any, ...]:
         from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchLinear
@@ -890,8 +909,18 @@ class DSparkEmbeddedProposer:
                 mx.eval(*(arr for arr in warm_out if arr is not None))
             self._bt_decode_cache.clear()
 
+    def _drain_pending_proposal(self) -> DraftTokenIds | None:
+        pending = getattr(self, "_pending_proposal", None)
+        if pending is None:
+            return None
+        return self.resolve_proposal(pending)
+
     def release_requests(self, req_ids: set[str]) -> None:
+        self._drain_pending_proposal()
         self._bt_decode_cache.clear()
+        bt_np_cache = getattr(self, "_ingest_bt_np_cache", None)
+        if bt_np_cache is not None:
+            bt_np_cache.clear()
         for req_id in req_ids:
             self._valid_ends.pop(req_id, None)
             self._floors.pop(req_id, None)
@@ -1127,9 +1156,139 @@ class DSparkEmbeddedProposer:
                 self._idle_zero_steps[req_id] = 0
         return counts
 
-    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+    def _select_draft_tokens(
+        self,
+        *,
+        req_ids: Sequence[str],
+        limits: Sequence[int],
+        toks_host: list[list[int]],
+        probs_np: np.ndarray,
+        feats_np: np.ndarray | None,
+        is_copy: Sequence[bool],
+        stochastic: bool,
+    ) -> DraftTokenIds | None:
+        out_req_ids: list[str] = []
+        out_drafts: list[list[int]] = []
+        if self.adaptive_verification:
+            chosen_counts = self._allocate_adaptive_counts(
+                req_ids, probs_np, limits, stochastic=stochastic
+            )
+            for idx, (req_id, keep, row_toks) in enumerate(
+                zip(req_ids, chosen_counts, toks_host, strict=True)
+            ):
+                if keep > 0:
+                    self._last_proposed[req_id] = (
+                        None if (is_copy[idx] or feats_np is None) else feats_np[idx].copy(),
+                        keep,
+                        is_copy[idx],
+                    )
+                    out_req_ids.append(req_id)
+                    out_drafts.append(row_toks[:keep])
+        else:
+            tau = float(envs.VLLM_METAL_DSPARK_TAU)
+            probs_host = probs_np.tolist()
+            for req_id, limit, row_toks, row_probs in zip(
+                req_ids, limits, toks_host, probs_host, strict=True
+            ):
+                keep = 0
+                survival = 1.0
+                for j in range(limit):
+                    survival *= float(row_probs[j])
+                    if j == 0 and tau < 1.0:
+                        keep = 1
+                    elif survival >= tau:
+                        keep = j + 1
+                    else:
+                        break
+                if keep > 0:
+                    out_req_ids.append(req_id)
+                    out_drafts.append(row_toks[:keep])
+
+        if not out_req_ids:
+            return None
+        return DraftTokenIds(req_ids=out_req_ids, draft_token_ids=out_drafts)
+
+    def _finalize_evaluated_proposal(
+        self,
+        *,
+        req_ids: Sequence[str],
+        states: Sequence[Any],
+        limits: Sequence[int],
+        copy_proposals: Sequence[list[int] | None],
+        copy_rates: Sequence[float],
+        toks_host: list[list[int]],
+        raw_conf_np: np.ndarray,
+        margins_np: np.ndarray | None,
+    ) -> DraftTokenIds | None:
+        is_copy = [False] * len(req_ids)
+        stochastic = False
+        if self.adaptive_verification:
+            temps = [
+                float(getattr(s.sampling_params, "temperature", 0.0) or 0.0)
+                for s in states
+            ]
+            stochastic = any(t >= 0.05 for t in temps)
+            feats_np: np.ndarray | None = self._estimator.build_features(
+                raw_conf_np, margins_np, temperatures=temps
+            )
+            greedy_mask = [t < GREEDY_TEMPERATURE_EPS for t in temps]
+            bonus_scale = (
+                0.0
+                if getattr(self, "online_irls", False)
+                else float(getattr(self, "greedy_bonus_scale", 1.0))
+            )
+            stoch_bonus_scale = (
+                0.0
+                if getattr(self, "online_irls", False)
+                else float(getattr(self, "stoch_bonus_scale", 0.0))
+            )
+            probs_np = self._estimator.predict(
+                feats_np,
+                greedy_mask=greedy_mask,
+                greedy_bonus_scale=bonus_scale,
+                stoch_bonus_scale=stoch_bonus_scale,
+            )
+            # Override per request if suffix copy beats DSpark expected yield.
+            for idx, (c_toks, c_rate, limit) in enumerate(
+                zip(copy_proposals, copy_rates, limits, strict=True)
+            ):
+                if c_toks is None:
+                    continue
+                c_len = min(len(c_toks), limit)
+                dspark_gain = 0.0
+                s_ds = 1.0
+                for j in range(limit):
+                    s_ds *= float(probs_np[idx, j])
+                    dspark_gain += s_ds
+                copy_gain = sum(c_rate ** (j + 1) for j in range(c_len))
+                if copy_gain > dspark_gain:
+                    toks_host[idx][:c_len] = c_toks[:c_len]
+                    probs_np[idx, :c_len] = c_rate
+                    probs_np[idx, c_len:] = 0.0
+                    is_copy[idx] = True
+        else:
+            feats_np = None
+            z = np.clip(raw_conf_np, -40.0, 40.0)
+            probs_np = 1.0 / (1.0 + np.exp(-z))
+        return self._select_draft_tokens(
+            req_ids=req_ids,
+            limits=limits,
+            toks_host=toks_host,
+            probs_np=probs_np,
+            feats_np=feats_np,
+            is_copy=is_copy,
+            stochastic=stochastic,
+        )
+
+    def _prepare_proposal(
+        self, ctx: ProposeContext, *, async_submit: bool
+    ) -> _PendingDSparkProposal | DraftTokenIds | None:
         if self.storage is None or self.mtp_views is None:
             raise RuntimeError("DSpark cache is not bound to scheduler KV")
+
+        # Drain any prior unresolved async proposal so _last_proposed is visible
+        # to _observe_verified_step (including on Rank 1 without take_draft_token_ids).
+        self._drain_pending_proposal()
 
         if ctx.finished_req_ids:
             self.release_requests(ctx.finished_req_ids)
@@ -1175,7 +1334,7 @@ class DSparkEmbeddedProposer:
                     f"DSpark anchor for {req_id!r} at {end} does not follow "
                     f"committed target features ({self._valid_ends.get(req_id, 0)})"
                 )
-            blocks = tuple(tuple(g) for g in state.block_ids)
+            blocks = cached_state_block_ids(state)
             validate_scheduler_blocks(
                 req_id,
                 blocks[self._group_by_layer[0]],
@@ -1245,11 +1404,9 @@ class DSparkEmbeddedProposer:
         if all_full_copy:
             pending_views = tuple(self.mtp_views or ())
             if pending_views:
-                mx.eval(*pending_views)
+                mx.async_eval(*pending_views)
             probs_np = np.zeros((len(req_ids), n_draft), dtype=np.float64)
             toks_host: list[list[int]] = []
-            feats_np: np.ndarray | None = None
-            is_copy = [True] * len(req_ids)
             stochastic = any(
                 float(getattr(s.sampling_params, "temperature", 0.0) or 0.0) >= 0.05
                 for s in states
@@ -1260,138 +1417,142 @@ class DSparkEmbeddedProposer:
                 assert c_toks is not None
                 toks_host.append(c_toks)
                 probs_np[idx, : len(c_toks)] = c_rate
+            return self._select_draft_tokens(
+                req_ids=req_ids,
+                limits=limits,
+                toks_host=toks_host,
+                probs_np=probs_np,
+                feats_np=None,
+                is_copy=[True] * len(req_ids),
+                stochastic=stochastic,
+            )
+
+        draft_out = self._run_draft(
+            anchors,
+            end_positions,
+            block_ids_list,
+            n_draft=n_draft,
+            replay_starts=replay_starts,
+        )
+        if len(draft_out) == 3:
+            draft_tokens, conf_logits, margins = draft_out
         else:
-            draft_out = self._run_draft(
-                anchors,
-                end_positions,
-                block_ids_list,
-                n_draft=n_draft,
-                replay_starts=replay_starts,
-            )
-            if len(draft_out) == 3:
-                draft_tokens, conf_logits, margins = draft_out
-            else:
-                draft_tokens, conf_logits = draft_out
-                margins = None
+            draft_tokens, conf_logits = draft_out
+            margins = None
 
-            pending_views = tuple(self.mtp_views or ())
-            conf_f32 = (
-                conf_logits
-                if conf_logits.dtype == mx.float32
-                else conf_logits.astype(mx.float32)
-            )
-            if margins is not None:
-                margins_f32 = (
-                    margins if margins.dtype == mx.float32 else margins.astype(mx.float32)
-                )
-                mx.eval(
-                    draft_tokens,
-                    conf_f32,
-                    margins_f32,
-                    *pending_views,
-                )
-                margins_np = np.asarray(margins_f32, dtype=np.float64)
-            else:
-                mx.eval(
-                    draft_tokens,
-                    conf_f32,
-                    *pending_views,
-                )
-                margins_np = None
+        pending_views = tuple(self.mtp_views or ())
+        conf_f32 = (
+            conf_logits
+            if conf_logits.dtype == mx.float32
+            else conf_logits.astype(mx.float32)
+        )
+        margins_f32 = (
+            None
+            if margins is None
+            else (margins if margins.dtype == mx.float32 else margins.astype(mx.float32))
+        )
 
-            toks_host = draft_tokens.tolist()  # type: ignore[assignment]
-            raw_conf_np = np.asarray(conf_f32, dtype=np.float64)
-            is_copy = [False] * len(req_ids)
-            stochastic = False
-            if self.adaptive_verification:
-                temps = [
-                    float(getattr(s.sampling_params, "temperature", 0.0) or 0.0)
-                    for s in states
-                ]
-                stochastic = any(t >= 0.05 for t in temps)
-                feats_np = self._estimator.build_features(
-                    raw_conf_np, margins_np, temperatures=temps
-                )
-                greedy_mask = [t < GREEDY_TEMPERATURE_EPS for t in temps]
-                bonus_scale = (
-                    0.0
-                    if getattr(self, "online_irls", False)
-                    else float(getattr(self, "greedy_bonus_scale", 1.0))
-                )
-                stoch_bonus_scale = (
-                    0.0
-                    if getattr(self, "online_irls", False)
-                    else float(getattr(self, "stoch_bonus_scale", 0.0))
-                )
-                probs_np = self._estimator.predict(
-                    feats_np,
-                    greedy_mask=greedy_mask,
-                    greedy_bonus_scale=bonus_scale,
-                    stoch_bonus_scale=stoch_bonus_scale,
-                )
-                # Override per request if suffix copy beats DSpark expected yield.
-                for idx, (c_toks, c_rate, limit) in enumerate(
-                    zip(copy_proposals, copy_rates, limits, strict=True)
-                ):
-                    if c_toks is None:
-                        continue
-                    c_len = min(len(c_toks), limit)
-                    dspark_gain = 0.0
-                    s_ds = 1.0
-                    for j in range(limit):
-                        s_ds *= float(probs_np[idx, j])
-                        dspark_gain += s_ds
-                    copy_gain = sum(c_rate ** (j + 1) for j in range(c_len))
-                    if copy_gain > dspark_gain:
-                        toks_host[idx][:c_len] = c_toks[:c_len]
-                        probs_np[idx, :c_len] = c_rate
-                        probs_np[idx, c_len:] = 0.0
-                        is_copy[idx] = True
+        if async_submit:
+            if margins_f32 is not None:
+                mx.async_eval(draft_tokens, conf_f32, margins_f32, *pending_views)
             else:
-                feats_np = None
-                z = np.clip(raw_conf_np, -40.0, 40.0)
-                probs_np = 1.0 / (1.0 + np.exp(-z))
-
-        out_req_ids: list[str] = []
-        out_drafts: list[list[int]] = []
-        if self.adaptive_verification:
-            chosen_counts = self._allocate_adaptive_counts(
-                req_ids, probs_np, limits, stochastic=stochastic
+                mx.async_eval(draft_tokens, conf_f32, *pending_views)
+            pending = _PendingDSparkProposal(
+                req_ids=tuple(req_ids),
+                states=tuple(states),
+                limits=tuple(limits),
+                copy_proposals=tuple(copy_proposals),
+                copy_rates=tuple(copy_rates),
+                draft_tokens=draft_tokens,
+                conf_f32=conf_f32,
+                margins_f32=margins_f32,
+                pending_views=pending_views,
             )
-            for idx, (req_id, keep, row_toks) in enumerate(
-                zip(req_ids, chosen_counts, toks_host, strict=True)
-            ):
-                if keep > 0:
-                    self._last_proposed[req_id] = (
-                        None if (is_copy[idx] or feats_np is None) else feats_np[idx].copy(),
-                        keep,
-                        is_copy[idx],
-                    )
-                    out_req_ids.append(req_id)
-                    out_drafts.append(row_toks[:keep])
+            self._pending_proposal = pending
+            return pending
+
+        if margins_f32 is not None:
+            mx.eval(
+                draft_tokens,
+                conf_f32,
+                margins_f32,
+                *pending_views,
+            )
+            margins_np: np.ndarray | None = np.asarray(margins_f32, dtype=np.float64)
         else:
-            tau = float(envs.VLLM_METAL_DSPARK_TAU)
-            probs_host = probs_np.tolist()
-            for req_id, limit, row_toks, row_probs in zip(
-                req_ids, limits, toks_host, probs_host, strict=True
-            ):
-                keep = 0
-                survival = 1.0
-                for j in range(limit):
-                    survival *= float(row_probs[j])
-                    if j == 0 and tau < 1.0:
-                        keep = 1
-                    elif survival >= tau:
-                        keep = j + 1
-                    else:
-                        break
-                if keep > 0:
-                    out_req_ids.append(req_id)
-                    out_drafts.append(row_toks[:keep])
+            mx.eval(
+                draft_tokens,
+                conf_f32,
+                *pending_views,
+            )
+            margins_np = None
 
-        if not out_req_ids:
+        toks_host = draft_tokens.tolist()  # type: ignore[assignment]
+        raw_conf_np = np.asarray(conf_f32, dtype=np.float64)
+        return self._finalize_evaluated_proposal(
+            req_ids=req_ids,
+            states=states,
+            limits=limits,
+            copy_proposals=copy_proposals,
+            copy_rates=copy_rates,
+            toks_host=toks_host,
+            raw_conf_np=raw_conf_np,
+            margins_np=margins_np,
+        )
+
+    def propose_async(
+        self, ctx: ProposeContext
+    ) -> _PendingDSparkProposal | DraftTokenIds | None:
+        """Submit DSpark drafting asynchronously so post-step scheduler work overlaps."""
+        return self._prepare_proposal(ctx, async_submit=True)
+
+    def resolve_proposal(
+        self, pending: _PendingDSparkProposal | DraftTokenIds | None = None
+    ) -> DraftTokenIds | None:
+        """Materialize an in-flight asynchronous DSpark proposal into ``DraftTokenIds``."""
+        if pending is None:
+            pending = getattr(self, "_pending_proposal", None)
+        if pending is None:
             return None
-        return DraftTokenIds(req_ids=out_req_ids, draft_token_ids=out_drafts)
+        if isinstance(pending, DraftTokenIds):
+            return pending
+        if getattr(self, "_pending_proposal", None) is pending:
+            self._pending_proposal = None
+        if pending.margins_f32 is not None:
+            mx.eval(
+                pending.draft_tokens,
+                pending.conf_f32,
+                pending.margins_f32,
+                *pending.pending_views,
+            )
+            margins_np: np.ndarray | None = np.asarray(
+                pending.margins_f32, dtype=np.float64
+            )
+        else:
+            mx.eval(
+                pending.draft_tokens,
+                pending.conf_f32,
+                *pending.pending_views,
+            )
+            margins_np = None
+        toks_host: list[list[int]] = pending.draft_tokens.tolist()  # type: ignore[assignment]
+        raw_conf_np = np.asarray(pending.conf_f32, dtype=np.float64)
+        return self._finalize_evaluated_proposal(
+            req_ids=pending.req_ids,
+            states=pending.states,
+            limits=pending.limits,
+            copy_proposals=pending.copy_proposals,
+            copy_rates=pending.copy_rates,
+            toks_host=toks_host,
+            raw_conf_np=raw_conf_np,
+            margins_np=margins_np,
+        )
+
+    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+        res = self._prepare_proposal(ctx, async_submit=False)
+        if isinstance(res, _PendingDSparkProposal):
+            return self.resolve_proposal(res)
+        return res
 
     def _ingest_committed(self, ctx: ProposeContext) -> None:
         features = ctx.target_aux_hidden_states
@@ -1468,8 +1629,20 @@ class DSparkEmbeddedProposer:
             slices.append(slice(slice_start, start_row + count))
             pos_np = np.arange(pos_start, end, dtype=np.int32)
             pos_parts.append(pos_np)
+            bt_np_cache = getattr(self, "_ingest_bt_np_cache", None)
+            if bt_np_cache is None:
+                bt_np_cache = {}
+                self._ingest_bt_np_cache = bt_np_cache
             for m, g_idx in enumerate(self._group_by_layer):
-                bt_np = np.asarray(block_ids[g_idx], dtype=np.int32)
+                grp = block_ids[g_idx]
+                cached_bt = bt_np_cache.get(id(grp))
+                if cached_bt is not None and cached_bt[0] is grp:
+                    bt_np = cached_bt[1]
+                else:
+                    bt_np = np.asarray(grp, dtype=np.int32)
+                    if len(bt_np_cache) > 256:
+                        bt_np_cache.clear()
+                    bt_np_cache[id(grp)] = (grp, bt_np)
                 slots_np = bt_np[pos_np // bs] * bs + (pos_np % bs)
                 slot_parts_by_layer[m].append(slots_np)
 
