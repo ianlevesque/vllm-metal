@@ -458,9 +458,10 @@ class TestDeepseekV41MultimodalAdapter:
         args = _make_tiny_args(with_vision=True)
         model = Model(args)
         _init_weights(model, seed=37)
+        # Construct adapter BEFORE patch_model(), matching runner startup order.
+        adapter = DeepseekV41MultimodalAdapter.from_loaded_model(model)
         runtime = _build_runtime(model, block_size=16)
 
-        adapter = DeepseekV41MultimodalAdapter.from_loaded_model(model)
         feats = adapter.profile_features()
         assert len(feats) == 1
         encoded = adapter.encode_multimodal(feats)
@@ -468,7 +469,7 @@ class TestDeepseekV41MultimodalAdapter:
         n_img = feats[0].mm_position.get_num_embeds()
         assert int(encoded[0].hidden_states.shape[0]) == n_img
 
-        # Run call_lm under paged context with image placeholder tokens
+        # Run call_lm and call_lm_hidden_states under paged context with image placeholders.
         ids_list = [5] + [args.image_token_id] * n_img + [7]
         bt = _alloc_tables(runtime, 0, len(ids_list) + 16)
         prepare_grouped([], [(bt, len(ids_list), 0)], runtime.kv_group_block_sizes())
@@ -483,13 +484,20 @@ class TestDeepseekV41MultimodalAdapter:
             merged = merge_multimodal_embeddings(
                 base_embeds, [encoded[0].hidden_states], mx.array(mask_np)
             )
+            hidden = adapter.call_lm_hidden_states(
+                input_ids,
+                merged,
+                [],
+                mx.zeros((3, 1, len(ids_list)), dtype=mx.int32),
+            )
             logits = adapter.call_lm(
                 input_ids,
                 merged,
                 [],
                 mx.zeros((3, 1, len(ids_list)), dtype=mx.int32),
             )
-            mx.eval(logits)
+            mx.eval(hidden, logits)
+            assert hidden.shape == (1, len(ids_list), args.hidden_size)
             assert logits.shape == (1, len(ids_list), args.vocab_size)
         finally:
             clear_context()

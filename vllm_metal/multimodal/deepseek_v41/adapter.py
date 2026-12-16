@@ -36,7 +36,12 @@ class DeepseekV41MultimodalAdapter:
 
     def __init__(self, model: Any) -> None:
         self._model = model
-        self._backbone = model.model
+
+    @property
+    def _backbone(self) -> Any:
+        # Resolve dynamically so runtime.patch_model() swaps take effect even
+        # when the adapter is constructed before KV cache patching.
+        return self._model.model
 
     @classmethod
     def from_loaded_model(cls, model: Any) -> DeepseekV41MultimodalAdapter:
