@@ -75,7 +75,7 @@ def ensure_jaccl_env(
         coord_port = envs.VLLM_METAL_TP_JACCL_PORT
         coordinator_addr = f"{coord_host}:{coord_port}"
     os.environ["MLX_JACCL_COORDINATOR"] = coordinator_addr
-    os.environ.setdefault("MLX_JACCL_GPU_PIPELINE", "1")
+    os.environ.setdefault("MLX_METAL_FAST_SYNCH", "1")
     return hostfile
 
 

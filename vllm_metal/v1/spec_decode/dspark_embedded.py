@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -19,8 +20,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import DraftTokenIds
 
 import vllm_metal.envs as envs
-from vllm_metal.attention.caches.storage import KVCacheStorage, gather_cache_coords
-from vllm_metal.attention.runtime.dsv41 import WINDOW_SLOT_BYTES, _apply_paged_rope
+from vllm_metal.attention.caches.storage import KVCacheStorage
+from vllm_metal.attention.runtime.dsv41 import (
+    WINDOW_SLOT_BYTES,
+    DSV41Plan,
+    _apply_paged_rope,
+)
 from vllm_metal.metal import get_ops
 from vllm_metal.v1.spec_decode.proposer import ProposeContext, validate_scheduler_blocks
 
@@ -89,6 +94,265 @@ class _MTPStepCache:
         self.offset = offset
 
 
+# Constants mirroring Spark switchless (`spark_ds41`) adaptive DSpark tuning.
+_CONFIDENCE_MARGIN_GAIN = 2.0
+_MARGIN_CAP = 64.0
+_MAX_LOG_ODDS = 20.0
+_WARM_MARGIN_CONFIDENCE_SLOPE = 0.67
+_WARM_MARGIN_CONFIDENCE_INTERCEPTS: tuple[float, ...] = (
+    -1.41,
+    -1.79,
+    -2.25,
+    -2.25,
+    -2.23,
+)
+_DEFAULT_ADAPTIVE_ROW_COST = 0.035
+_SINGLE_REQ_CALIBRATED_ROW_COST_SCALE = 2.5
+_SMALL_BATCH_L2_ROW_COST_BONUS = 0.76
+_SMALL_BATCH_COALESCE_REQS = 8
+_HIGH_ROW_COST_KNEE = 16
+_CALIBRATED_HIGH_ROW_COST_SCALE = 0.65
+_WIDE_ROW_COST_KNEE = 32
+_CALIBRATED_WIDE_ROW_COST_SCALE = 0.50
+_CALIBRATED_TILE_COST_SHARE = 0.30
+_EXPLORE_AFTER_IDLE_STEPS = 32
+_COPY_MIN_MATCH = 4
+
+
+class _OnlineAcceptanceEstimator:
+    """Margin-augmented damped IRLS estimator for conditional draft acceptance."""
+
+    REFIT_INTERVAL = 100
+    DAMPING_OBSERVATIONS = 50.0
+    L2 = 1e-3
+    INFO_RETENTION = 0.75
+    PRIOR_CURVATURE = 40.0
+    MAX_STEP = 1.0
+    MAX_SLOPE = 4.0
+    MAX_ABS_INTERCEPT = 8.0
+
+    def __init__(self, num_steps: int) -> None:
+        self.num_steps = max(1, int(num_steps))
+        self.warm_slope = np.full(
+            self.num_steps, _WARM_MARGIN_CONFIDENCE_SLOPE, dtype=np.float64
+        )
+        self.warm_intercept = np.array(
+            [
+                _WARM_MARGIN_CONFIDENCE_INTERCEPTS[
+                    min(t, len(_WARM_MARGIN_CONFIDENCE_INTERCEPTS) - 1)
+                ]
+                for t in range(self.num_steps)
+            ],
+            dtype=np.float64,
+        )
+        self.slope = self.warm_slope.copy()
+        self.intercept = self.warm_intercept.copy()
+        self._i00 = np.zeros(self.num_steps, dtype=np.float64)
+        self._i01 = np.zeros(self.num_steps, dtype=np.float64)
+        self._i11 = np.zeros(self.num_steps, dtype=np.float64)
+        self._g0 = np.zeros(self.num_steps, dtype=np.float64)
+        self._g1 = np.zeros(self.num_steps, dtype=np.float64)
+        self._n = np.zeros(self.num_steps, dtype=np.float64)
+        self._steps_since_refit = 0
+
+    @staticmethod
+    def build_features(
+        raw_logits: np.ndarray, margins: np.ndarray | None
+    ) -> np.ndarray:
+        raw = np.nan_to_num(raw_logits.astype(np.float64, copy=False), nan=0.0)
+        if margins is not None:
+            m = np.clip(
+                np.nan_to_num(margins.astype(np.float64, copy=False), nan=0.0),
+                0.0,
+                _MARGIN_CAP,
+            )
+            raw = raw + _CONFIDENCE_MARGIN_GAIN * np.log1p(m)
+        return np.clip(raw, -_MAX_LOG_ODDS, _MAX_LOG_ODDS)
+
+    def predict(self, features: np.ndarray) -> np.ndarray:
+        z = self.intercept[None, : features.shape[1]] + (
+            self.slope[None, : features.shape[1]] * features
+        )
+        z = np.clip(z, -_MAX_LOG_ODDS, _MAX_LOG_ODDS)
+        return 1.0 / (1.0 + np.exp(-z))
+
+    def observe(self, features_row: np.ndarray, accepted_count: int, drafted_count: int) -> None:
+        tested = min(drafted_count, accepted_count + 1, self.num_steps, int(features_row.size))
+        for t in range(tested):
+            x = float(features_row[t])
+            y = 1.0 if t < accepted_count else 0.0
+            z = float(np.clip(self.intercept[t] + self.slope[t] * x, -_MAX_LOG_ODDS, _MAX_LOG_ODDS))
+            p = 1.0 / (1.0 + float(np.exp(-z)))
+            w = max(p * (1.0 - p), 1e-4)
+            self._i00[t] += w
+            self._i01[t] += w * x
+            self._i11[t] += w * x * x
+            r = y - p
+            self._g0[t] += r
+            self._g1[t] += r * x
+            self._n[t] += 1.0
+
+    def maybe_refit(self) -> None:
+        self._steps_since_refit += 1
+        if self._steps_since_refit < self.REFIT_INTERVAL:
+            return
+        self._steps_since_refit = 0
+        for t in range(self.num_steps):
+            n = self._n[t]
+            if n <= 0.0:
+                continue
+            damp = n / (n + self.DAMPING_OBSERVATIONS)
+            h00 = self._i00[t] + self.PRIOR_CURVATURE + self.L2
+            h01 = self._i01[t]
+            h11 = self._i11[t] + self.PRIOR_CURVATURE + self.L2
+            det = h00 * h11 - h01 * h01
+            if det <= 1e-12:
+                continue
+            g0 = self._g0[t] - self.PRIOR_CURVATURE * (self.intercept[t] - self.warm_intercept[t])
+            g1 = self._g1[t] - self.PRIOR_CURVATURE * (self.slope[t] - self.warm_slope[t])
+            di = damp * (h11 * g0 - h01 * g1) / det
+            ds = damp * (-h01 * g0 + h00 * g1) / det
+            di = float(np.clip(di, -self.MAX_STEP, self.MAX_STEP))
+            ds = float(np.clip(ds, -self.MAX_STEP, self.MAX_STEP))
+            self.intercept[t] = float(
+                np.clip(self.intercept[t] + di, -self.MAX_ABS_INTERCEPT, self.MAX_ABS_INTERCEPT)
+            )
+            self.slope[t] = float(np.clip(self.slope[t] + ds, 0.0, self.MAX_SLOPE))
+            self._i00[t] *= self.INFO_RETENTION
+            self._i01[t] *= self.INFO_RETENTION
+            self._i11[t] *= self.INFO_RETENTION
+            self._g0[t] = 0.0
+            self._g1[t] = 0.0
+            self._n[t] *= self.INFO_RETENTION
+
+
+class _CopyDrafter:
+    """Fast C-memmem (``bytearray.rfind``) n-gram suffix matcher for decode steps."""
+
+    def __init__(self, min_match: int = _COPY_MIN_MATCH) -> None:
+        self.min_match = max(2, int(min_match))
+        self._hist_bytes: dict[str, bytearray] = {}
+        self._hist_len: dict[str, int] = {}
+        # Decayed empirical (accepted, judged); starts at 0.85 with 4 pseudo-obs.
+        self._stats: dict[str, tuple[float, float, int]] = {}
+
+    def sync_request(self, req_id: str, token_ids: Sequence[int]) -> None:
+        cur = self._hist_len.get(req_id, 0)
+        n = len(token_ids)
+        if n == cur:
+            return
+        if n < cur:
+            self._hist_bytes[req_id] = bytearray(
+                np.asarray(token_ids, dtype=np.int32).tobytes()
+            )
+            self._hist_len[req_id] = n
+            return
+        buf = self._hist_bytes.setdefault(req_id, bytearray())
+        buf.extend(np.asarray(token_ids[cur:], dtype=np.int32).tobytes())
+        self._hist_len[req_id] = n
+
+    def observe(self, req_id: str, accepted: int, drafted: int) -> None:
+        if drafted <= 0:
+            return
+        acc, judged, raw_judged = self._stats.get(req_id, (3.4, 4.0, 0))
+        self._stats[req_id] = (
+            0.9 * acc + float(accepted),
+            0.9 * judged + float(drafted),
+            raw_judged + drafted,
+        )
+
+    def copy_rate(self, req_id: str) -> tuple[float, bool]:
+        acc, judged, raw_judged = self._stats.get(req_id, (3.4, 4.0, 0))
+        rate = acc / max(judged, 1e-6)
+        allowed = not (raw_judged >= 4 and rate < 0.50)
+        return float(np.clip(rate, 0.05, 0.98)), allowed
+
+    def match(self, req_id: str, token_ids: Sequence[int], limit: int) -> list[int] | None:
+        self.sync_request(req_id, token_ids)
+        rate, allowed = self.copy_rate(req_id)
+        if not allowed:
+            return None
+        n = len(token_ids)
+        m = self.min_match
+        if n < 2 * m or limit <= 0:
+            return None
+        buf = self._hist_bytes[req_id]
+        needle = bytes(buf[-m * 4 :])
+        # Search recent 32k tokens first for tight locality, then full history.
+        search_hi = (n - 1) * 4
+        lo = max(0, (n - 32768) * 4)
+        pos_b = buf.rfind(needle, lo, search_hi)
+        while pos_b >= 0 and (pos_b % 4) != 0:
+            pos_b = buf.rfind(needle, lo, pos_b)
+        if pos_b < 0 and lo > 0:
+            pos_b = buf.rfind(needle, 0, search_hi)
+            while pos_b >= 0 and (pos_b % 4) != 0:
+                pos_b = buf.rfind(needle, 0, pos_b)
+        if pos_b < 0:
+            return None
+        start_tok = (pos_b // 4) + m
+        if start_tok >= n:
+            return None
+        period = n - start_tok
+        avail = int(n - start_tok)
+        if avail >= limit:
+            return np.frombuffer(
+                buf[start_tok * 4 : (start_tok + limit) * 4], dtype=np.int32
+            ).tolist()
+        if period <= 0:
+            return None
+        pat = np.frombuffer(buf[start_tok * 4 : n * 4], dtype=np.int32).tolist()
+        return [pat[j % period] for j in range(limit)]
+
+    def release_requests(self, req_ids: set[str]) -> None:
+        for req_id in req_ids:
+            self._hist_bytes.pop(req_id, None)
+            self._hist_len.pop(req_id, None)
+            self._stats.pop(req_id, None)
+
+
+def _step_cost_factor(total_rows: int, *, num_reqs: int, row_cost: float, k_draft: int) -> float:
+    """Piecewise verification step cost model ported from ``spark_ds41``."""
+    r = float(total_rows)
+    if num_reqs <= 1:
+        c1_rc = row_cost * _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE
+        base_block = float(1 + k_draft)
+        r1 = min(r, base_block)
+        r2 = max(min(r, float(_HIGH_ROW_COST_KNEE)) - base_block, 0.0)
+        r3 = max(min(r, float(_WIDE_ROW_COST_KNEE)) - float(_HIGH_ROW_COST_KNEE), 0.0)
+        r4 = max(r - float(_WIDE_ROW_COST_KNEE), 0.0)
+        return (
+            1.0
+            + c1_rc * r1
+            + row_cost * r2
+            + (row_cost * _CALIBRATED_HIGH_ROW_COST_SCALE) * r3
+            + (row_cost * _CALIBRATED_WIDE_ROW_COST_SCALE) * r4
+        )
+    req_scale = (
+        1.0 + _SMALL_BATCH_L2_ROW_COST_BONUS / float(num_reqs)
+        if num_reqs < _SMALL_BATCH_COALESCE_REQS
+        else 1.0
+    )
+    eff_rc = row_cost * req_scale
+
+    def _piecewise(x: float) -> float:
+        x1 = min(x, float(_HIGH_ROW_COST_KNEE))
+        x2 = max(min(x, float(_WIDE_ROW_COST_KNEE)) - float(_HIGH_ROW_COST_KNEE), 0.0)
+        x3 = max(x - float(_WIDE_ROW_COST_KNEE), 0.0)
+        return (
+            x1
+            + _CALIBRATED_HIGH_ROW_COST_SCALE * x2
+            + _CALIBRATED_WIDE_ROW_COST_SCALE * x3
+        )
+
+    draft_rows = max(total_rows - num_reqs, 0)
+    padded_rows = num_reqs + ((draft_rows + num_reqs - 1) // num_reqs) * num_reqs
+    eff_rows = (1.0 - _CALIBRATED_TILE_COST_SHARE) * _piecewise(r) + (
+        _CALIBRATED_TILE_COST_SHARE * _piecewise(float(padded_rows))
+    )
+    return 1.0 + eff_rc * eff_rows
+
+
 class DSparkEmbeddedProposer:
     """Paged DSpark MTP drafter backed by the target checkpoint's embedded ``mtp``."""
 
@@ -98,13 +362,12 @@ class DSparkEmbeddedProposer:
         if spec is None or spec.method != "dspark":
             raise ValueError("DSparkEmbeddedProposer requires speculative method='dspark'")
         if (
-            spec.enable_adaptive_verification
-            or spec.draft_sample_method != "greedy"
+            spec.draft_sample_method != "greedy"
             or spec.rejection_sample_method != "standard"
         ):
             raise NotImplementedError(
                 "Embedded DSpark on Metal requires greedy drafting and standard "
-                "verification without adaptive verification."
+                "verification."
             )
         target_model = runner._forward_model
         mtp = getattr(target_model, "mtp", None)
@@ -128,6 +391,10 @@ class DSparkEmbeddedProposer:
         self.enable_prefix_caching = bool(
             config.cache_config.enable_prefix_caching
         )
+        self.adaptive_verification = bool(spec.enable_adaptive_verification)
+        self.row_cost = float(
+            os.environ.get("VLLM_METAL_ADAPTIVE_ROW_COST", str(_DEFAULT_ADAPTIVE_ROW_COST))
+        )
         self.sliding_window = int(mtp.args.sliding_window)
         self.block_size_draft = int(mtp.args.dspark_block_size)
         self.num_draft_tokens = min(
@@ -146,6 +413,11 @@ class DSparkEmbeddedProposer:
         self._group_by_layer: tuple[int, ...] = ()
         self._block_size = 0
         self._valid_ends: dict[str, int] = {}
+        self._floors: dict[str, int] = {}
+        self._estimator = _OnlineAcceptanceEstimator(self.num_draft_tokens)
+        self._copy_drafter = _CopyDrafter(min_match=_COPY_MIN_MATCH)
+        self._last_proposed: dict[str, tuple[np.ndarray | None, int, bool]] = {}
+        self._idle_zero_steps: dict[str, int] = {}
 
     def target_capture(self, model: Any) -> DSV41AuxCapture:
         return DSV41AuxCapture(model)
@@ -160,7 +432,15 @@ class DSparkEmbeddedProposer:
         return False
 
     def kv_layer_configs(self, block_size: int) -> dict[str, KVCacheLayerConfig]:
-        mgr = SlidingWindowManager.config(sliding_window=self.sliding_window)
+        args = self.mtp.args
+        bounded_replay = False
+        if hasattr(args, "compress_ratios") and hasattr(args, "kv_source_layer_ids"):
+            bounded_replay = DSV41Plan.from_config(args).ced_decoder_start is not None
+        mgr = SlidingWindowManager.config(
+            sliding_window=self.sliding_window,
+            extra_retained_tokens=1,
+            bounded_replay=bounded_replay,
+        )
         spec = AttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
@@ -205,6 +485,10 @@ class DSparkEmbeddedProposer:
     def release_requests(self, req_ids: set[str]) -> None:
         for req_id in req_ids:
             self._valid_ends.pop(req_id, None)
+            self._floors.pop(req_id, None)
+            self._last_proposed.pop(req_id, None)
+            self._idle_zero_steps.pop(req_id, None)
+        self._copy_drafter.release_requests(req_ids)
 
     def profile_warmup(self, runner: MetalModelRunner, tokens: mx.array) -> None:
         """Warm up DSpark aux fusion, ingest projections, and drafting pipelines."""
@@ -241,13 +525,102 @@ class DSparkEmbeddedProposer:
         )
         mx.eval(main_x, *kv_projs, draft_tokens, conf_logits)
 
+    def _observe_verified_step(self, ctx: ProposeContext) -> None:
+        if not self.adaptive_verification:
+            return
+        observed_dspark = False
+        for segment, sampled in zip(
+            ctx.decode_segments, ctx.decode_token_ids, strict=True
+        ):
+            req_id = segment.req_id
+            prev = self._last_proposed.pop(req_id, None)
+            if prev is None:
+                continue
+            feats_row, drafted_len, was_copy = prev
+            if drafted_len <= 0:
+                continue
+            accepted = max(0, len(sampled) - 1)
+            if was_copy:
+                self._copy_drafter.observe(req_id, accepted, drafted_len)
+            elif feats_row is not None:
+                self._estimator.observe(feats_row, accepted, drafted_len)
+                observed_dspark = True
+        if observed_dspark:
+            self._estimator.maybe_refit()
+
+    def _allocate_adaptive_counts(
+        self,
+        req_ids: Sequence[str],
+        probs: np.ndarray,
+        limits: Sequence[int],
+    ) -> list[int]:
+        """Choose per-request draft lengths maximizing expected tok/step-time."""
+        b = len(req_ids)
+        if b == 0:
+            return []
+        candidates: list[tuple[float, int]] = []
+        survivals_by_req: list[list[float]] = []
+        for idx, (limit, p_row) in enumerate(zip(limits, probs, strict=True)):
+            s = 1.0
+            s_list: list[float] = []
+            for j in range(limit):
+                s *= float(p_row[j])
+                s_list.append(s)
+                candidates.append((s, idx))
+            survivals_by_req.append(s_list)
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        total_avail = len(candidates)
+        best_m = 0
+        best_util = float(b) / _step_cost_factor(
+            b, num_reqs=b, row_cost=self.row_cost, k_draft=self.num_draft_tokens
+        )
+        cum_gain = float(b)
+        for m in range(1, total_avail + 1):
+            cum_gain += candidates[m - 1][0]
+            util = cum_gain / _step_cost_factor(
+                b + m, num_reqs=b, row_cost=self.row_cost, k_draft=self.num_draft_tokens
+            )
+            if util > best_util:
+                best_util = util
+                best_m = m
+
+        counts = [0] * b
+        for m in range(best_m):
+            counts[candidates[m][1]] += 1
+
+        # Exploration guard so long low-confidence tails still re-probe after idle steps.
+        for idx, req_id in enumerate(req_ids):
+            if counts[idx] == 0 and limits[idx] >= 1:
+                idle = self._idle_zero_steps.get(req_id, 0) + 1
+                if idle >= _EXPLORE_AFTER_IDLE_STEPS:
+                    counts[idx] = 1
+                    self._idle_zero_steps[req_id] = 0
+                else:
+                    self._idle_zero_steps[req_id] = idle
+            elif counts[idx] > 0:
+                self._idle_zero_steps[req_id] = 0
+        return counts
+
+    def _tp_sync_probs(self, probs_np: np.ndarray) -> np.ndarray:
+        group = self.mtp.sharding_group
+        if group is None or group.size() <= 1:
+            return probs_np
+        arr = mx.array(probs_np, dtype=mx.float32)
+        if group.rank() != 0:
+            arr = mx.zeros_like(arr)
+        synced = mx.distributed.all_sum(arr, group=group)
+        mx.eval(synced)
+        return np.asarray(synced, dtype=np.float64)
+
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
         if self.storage is None or self.mtp_views is None:
             raise RuntimeError("DSpark cache is not bound to scheduler KV")
 
-        for req_id in ctx.finished_req_ids:
-            self._valid_ends.pop(req_id, None)
+        if ctx.finished_req_ids:
+            self.release_requests(ctx.finished_req_ids)
 
+        self._observe_verified_step(ctx)
         self._ingest_committed(ctx)
 
         eligible = self.controller.draft_eligible_requests(
@@ -260,8 +633,10 @@ class DSparkEmbeddedProposer:
         )
 
         req_ids: list[str] = []
+        states: list[Any] = []
         anchors: list[int] = []
         end_positions: list[int] = []
+        replay_starts: list[int] = []
         block_ids_list: list[tuple[tuple[int, ...], ...]] = []
         limits: list[int] = []
 
@@ -293,9 +668,13 @@ class DSparkEmbeddedProposer:
                 self._block_size,
                 total_positions=end,
             )
+            floor = int(getattr(state, "decoder_floor", self._floors.get(req_id, 0)) or 0)
+            self._floors[req_id] = floor
             req_ids.append(req_id)
+            states.append(state)
             anchors.append(int(state.token_ids[-1]))
             end_positions.append(end)
+            replay_starts.append(floor)
             block_ids_list.append(blocks)
             limits.append(limit)
 
@@ -305,34 +684,126 @@ class DSparkEmbeddedProposer:
             return None
 
         n_draft = max(limits)
-        draft_tokens, conf_logits = self._run_draft(
-            anchors, end_positions, block_ids_list, n_draft=n_draft
-        )
-        conf_probs = mx.sigmoid(conf_logits.astype(mx.float32))
-        mx.eval(draft_tokens, conf_probs, *self.storage.buffers)
 
-        tau = float(envs.VLLM_METAL_DSPARK_TAU)
-        toks_host: list[list[int]] = draft_tokens.tolist()  # type: ignore[assignment]
-        probs_host: list[list[float]] = conf_probs.tolist()  # type: ignore[assignment]
+        # CopyDrafter: attempt C-speed suffix match before firing MTP layers.
+        copy_proposals: list[list[int] | None] = [None] * len(req_ids)
+        copy_rates: list[float] = [0.0] * len(req_ids)
+        if self.adaptive_verification:
+            for idx, (req_id, state, limit) in enumerate(
+                zip(req_ids, states, limits, strict=True)
+            ):
+                matched = self._copy_drafter.match(req_id, state.token_ids, limit)
+                if matched is not None:
+                    copy_proposals[idx] = matched
+                    copy_rates[idx], _ = self._copy_drafter.copy_rate(req_id)
+
+        all_full_copy = (
+            self.adaptive_verification
+            and bool(req_ids)
+            and all(
+                c is not None and len(c) == limit
+                for c, limit in zip(copy_proposals, limits, strict=True)
+            )
+        )
+
+        if all_full_copy:
+            if self.storage.buffers:
+                mx.eval(*self.storage.buffers)
+            probs_np = np.zeros((len(req_ids), n_draft), dtype=np.float64)
+            toks_host: list[list[int]] = []
+            feats_np: np.ndarray | None = None
+            is_copy = [True] * len(req_ids)
+            for idx, (c_toks, c_rate) in enumerate(
+                zip(copy_proposals, copy_rates, strict=True)
+            ):
+                assert c_toks is not None
+                toks_host.append(c_toks)
+                probs_np[idx, : len(c_toks)] = c_rate
+        else:
+            draft_out = self._run_draft(
+                anchors,
+                end_positions,
+                block_ids_list,
+                n_draft=n_draft,
+                replay_starts=replay_starts,
+            )
+            if len(draft_out) == 3:
+                draft_tokens, conf_logits, margins = draft_out
+            else:
+                draft_tokens, conf_logits = draft_out
+                margins = None
+
+            if margins is not None:
+                mx.eval(draft_tokens, conf_logits, margins, *self.storage.buffers)
+                margins_np = np.asarray(margins.astype(mx.float32), dtype=np.float64)
+            else:
+                mx.eval(draft_tokens, conf_logits, *self.storage.buffers)
+                margins_np = None
+
+            toks_host = draft_tokens.tolist()  # type: ignore[assignment]
+            raw_conf_np = np.asarray(conf_logits.astype(mx.float32), dtype=np.float64)
+            is_copy = [False] * len(req_ids)
+            if self.adaptive_verification:
+                feats_np = self._estimator.build_features(raw_conf_np, margins_np)
+                probs_np = self._estimator.predict(feats_np)
+                probs_np = self._tp_sync_probs(probs_np)
+                # Override per request if suffix copy beats DSpark expected yield.
+                for idx, (c_toks, c_rate, limit) in enumerate(
+                    zip(copy_proposals, copy_rates, limits, strict=True)
+                ):
+                    if c_toks is None:
+                        continue
+                    c_len = min(len(c_toks), limit)
+                    dspark_gain = 0.0
+                    s_ds = 1.0
+                    for j in range(limit):
+                        s_ds *= float(probs_np[idx, j])
+                        dspark_gain += s_ds
+                    copy_gain = sum(c_rate ** (j + 1) for j in range(c_len))
+                    if copy_gain > dspark_gain:
+                        toks_host[idx][:c_len] = c_toks[:c_len]
+                        probs_np[idx, :c_len] = c_rate
+                        probs_np[idx, c_len:] = 0.0
+                        is_copy[idx] = True
+            else:
+                feats_np = None
+                z = np.clip(raw_conf_np, -40.0, 40.0)
+                probs_np = 1.0 / (1.0 + np.exp(-z))
 
         out_req_ids: list[str] = []
         out_drafts: list[list[int]] = []
-        for req_id, limit, row_toks, row_probs in zip(
-            req_ids, limits, toks_host, probs_host, strict=True
-        ):
-            keep = 0
-            survival = 1.0
-            for j in range(limit):
-                survival *= float(row_probs[j])
-                if j == 0 and tau < 1.0:
-                    keep = 1
-                elif survival >= tau:
-                    keep = j + 1
-                else:
-                    break
-            if keep > 0:
-                out_req_ids.append(req_id)
-                out_drafts.append(row_toks[:keep])
+        if self.adaptive_verification:
+            chosen_counts = self._allocate_adaptive_counts(req_ids, probs_np, limits)
+            for idx, (req_id, keep, row_toks) in enumerate(
+                zip(req_ids, chosen_counts, toks_host, strict=True)
+            ):
+                if keep > 0:
+                    self._last_proposed[req_id] = (
+                        None if (is_copy[idx] or feats_np is None) else feats_np[idx].copy(),
+                        keep,
+                        is_copy[idx],
+                    )
+                    out_req_ids.append(req_id)
+                    out_drafts.append(row_toks[:keep])
+        else:
+            tau = float(envs.VLLM_METAL_DSPARK_TAU)
+            probs_host = probs_np.tolist()
+            for req_id, limit, row_toks, row_probs in zip(
+                req_ids, limits, toks_host, probs_host, strict=True
+            ):
+                keep = 0
+                survival = 1.0
+                for j in range(limit):
+                    survival *= float(row_probs[j])
+                    if j == 0 and tau < 1.0:
+                        keep = 1
+                    elif survival >= tau:
+                        keep = j + 1
+                    else:
+                        break
+                if keep > 0:
+                    out_req_ids.append(req_id)
+                    out_drafts.append(row_toks[:keep])
 
         if not out_req_ids:
             return None
@@ -400,9 +871,16 @@ class DSparkEmbeddedProposer:
                     f"expected {expected}"
                 )
             end = start_pos + count
+            updates[req_id] = end
+            state = ctx.request_states.get(req_id)
+            floor = int(getattr(state, "decoder_floor", self._floors.get(req_id, 0)) or 0)
+            self._floors[req_id] = floor
             keep = min(count, self.sliding_window) if is_prefill else count
-            pos_start = end - keep
-            slice_start = start_row + (count - keep)
+            pos_start = max(end - keep, floor)
+            if pos_start >= end:
+                return
+            eff_keep = end - pos_start
+            slice_start = start_row + (count - eff_keep)
             slices.append(slice(slice_start, start_row + count))
             pos_np = np.arange(pos_start, end, dtype=np.int32)
             pos_parts.append(pos_np)
@@ -410,7 +888,6 @@ class DSparkEmbeddedProposer:
                 bt_np = np.asarray(block_ids[g_idx], dtype=np.int32)
                 slots_np = bt_np[pos_np // bs] * bs + (pos_np % bs)
                 slot_parts_by_layer[m].append(slots_np)
-            updates[req_id] = end
 
         for segment, sampled in zip(
             ctx.decode_segments, ctx.decode_token_ids, strict=True
@@ -435,6 +912,7 @@ class DSparkEmbeddedProposer:
             )
 
         if not slices:
+            self._valid_ends.update(updates)
             return
 
         total_rows = int(features[0].shape[0])
@@ -478,66 +956,6 @@ class DSparkEmbeddedProposer:
             cur += span
         return out
 
-    def _gather_window_histories(
-        self,
-        end_positions: Sequence[int],
-        block_ids_list: Sequence[tuple[tuple[int, ...], ...]],
-    ) -> tuple[list[mx.array | None], mx.array | None, int]:
-        """Gather and dequantize ``<= sliding_window`` history rows per MTP layer."""
-        assert self.mtp_views is not None
-        b = len(end_positions)
-        bs = self._block_size
-        hist_lens = [min(self.sliding_window, end) for end in end_positions]
-        h_max = max(hist_lens, default=0)
-        if h_max == 0:
-            return [None] * len(self.mtp.layers), None, 0
-
-        uniform = all(h == h_max for h in hist_lens)
-        windows: list[mx.array | None] = []
-        coord_cache: dict[int, tuple[mx.array, mx.array]] = {}
-        for m, g_idx in enumerate(self._group_by_layer):
-            view = self.mtp_views[m]
-            _, _, strides, _, _ = self.mtp_views.descriptors[m]
-            block_stride = strides[0]
-            if g_idx not in coord_cache:
-                blk_coords_np = np.empty((b, h_max), dtype=np.int32)
-                slot_coords_np = np.empty((b, h_max), dtype=np.int32)
-                for req_i, (end, blocks) in enumerate(
-                    zip(end_positions, block_ids_list, strict=True)
-                ):
-                    h_len = hist_lens[req_i]
-                    pad = h_max - h_len
-                    bt_np = np.asarray(blocks[g_idx], dtype=np.int32)
-                    if pad:
-                        blk_coords_np[req_i, :pad] = bt_np[max(0, end - 1) // bs]
-                        slot_coords_np[req_i, :pad] = 0
-                    if h_len:
-                        pos_np = np.arange(end - h_len, end, dtype=np.int32)
-                        blk_coords_np[req_i, pad:] = bt_np[pos_np // bs]
-                        slot_coords_np[req_i, pad:] = pos_np % bs
-                coord_cache[g_idx] = (
-                    mx.array(blk_coords_np, dtype=mx.int32),
-                    mx.array(slot_coords_np, dtype=mx.int32),
-                )
-            blk_arr, slot_arr = coord_cache[g_idx]
-            raw = gather_cache_coords(
-                view,
-                blk_arr,
-                slot_arr,
-                block_stride,
-            )
-            windows.append(_unpack_mxfp8_rows(raw, self.dtype))
-
-        if uniform:
-            return windows, None, h_max
-
-        total_keys = h_max + self.block_size_draft
-        valid_mask = mx.zeros((b, 1, 1, total_keys), dtype=mx.float32)
-        pads = mx.array([h_max - h for h in hist_lens], dtype=mx.int32)[:, None, None, None]
-        key_pos = mx.arange(total_keys, dtype=mx.int32)[None, None, None, :]
-        valid_mask = mx.where(key_pos < pads, -1e9, valid_mask)
-        return windows, valid_mask, h_max
-
     def _run_draft(
         self,
         anchors: Sequence[int],
@@ -545,24 +963,9 @@ class DSparkEmbeddedProposer:
         block_ids_list: Sequence[tuple[tuple[int, ...], ...]],
         *,
         n_draft: int,
-    ) -> tuple[mx.array, mx.array]:
-        windows, pad_mask, _ = self._gather_window_histories(end_positions, block_ids_list)
-        anchor_mx = mx.array(anchors, dtype=mx.int32)
-
-        # Scalar-offset fast path calls mtp.draft_block directly.
-        if len(set(end_positions)) == 1:
-            start_pos = int(end_positions[0])
-            caches = [_MTPStepCache(w, start_pos) for w in windows]
-            draft_tokens, _, conf_logits = self.mtp.draft_block(
-                self.target_model,
-                anchor_mx,
-                caches,
-                num_draft_tokens=n_draft,
-                return_logits=False,
-            )
-            return draft_tokens, conf_logits
-
-        # Heterogeneous batched decode: per-request vector RoPE + valid-window mask.
+        replay_starts: Sequence[int] | None = None,
+    ) -> tuple[mx.array, mx.array, mx.array | None]:
+        """Unified Metal paged MTP draft forward across BS=1..32."""
         from mlx_lm.models.deepseek_v41.kernels import hc_collapse_rmsnorm
         from mlx_lm.models.deepseek_v41.layers import (
             _expand,
@@ -571,8 +974,10 @@ class DSparkEmbeddedProposer:
             collapse,
         )
 
+        assert self.mtp_views is not None
         b = len(anchors)
         block_size = self.block_size_draft
+        anchor_mx = mx.array(anchors, dtype=mx.int32)
         draft_ids = mx.full(
             (b, block_size), self.mtp.args.dspark_noise_token_id, dtype=mx.int32
         )
@@ -591,10 +996,21 @@ class DSparkEmbeddedProposer:
             ),
             dtype=mx.int32,
         )
-        ops = get_ops()
+        ctx_lens_mx = mx.array(end_positions, dtype=mx.int32)
+        replay_mx = (
+            mx.array(replay_starts, dtype=mx.int32)
+            if replay_starts is not None
+            else None
+        )
+        bt_by_group: dict[int, mx.array] = {}
+        for g_idx in set(self._group_by_layer):
+            tables = [blocks[g_idx] for blocks in block_ids_list]
+            max_blks = max((len(t) for t in tables), default=1)
+            padded = [list(t) + [0] * (max_blks - len(t)) for t in tables] or [[0]]
+            bt_by_group[g_idx] = mx.array(padded, dtype=mx.int32)
 
+        ops = get_ops()
         for m, layer in enumerate(self.mtp.layers):
-            hist_kv = windows[m]
             attn_pre, attn_post, attn_comb = layer.attn_hc(streams)
             x = hc_collapse_rmsnorm(
                 streams,
@@ -626,51 +1042,42 @@ class DSparkEmbeddedProposer:
                 b * block_size, attn.num_heads, attn.head_dim
             )
             q_roped = ops.dsv41_paged_rope(
-                q_flat,
+                q_flat.astype(self.dtype),
                 pos_flat,
                 attn.rope._freqs,
                 scale=1.0,
                 mscale=float(attn.rope.mscale),
                 inverse=False,
-            ).reshape(b, block_size, attn.num_heads, attn.head_dim)
+            )
 
             kv_flat = attn.kv_norm(kv_raw).reshape(b * block_size, 1, attn.head_dim)
-            block_kv = ops.dsv41_paged_rope(
-                kv_flat,
+            kv_roped = ops.dsv41_paged_rope(
+                kv_flat.astype(self.dtype),
                 pos_flat,
                 attn.rope._freqs,
                 scale=1.0,
                 mscale=float(attn.rope.mscale),
                 inverse=False,
             ).reshape(b, block_size, attn.head_dim)
-            block_kv = _fake_quant_fp8(block_kv, 32)
+            draft_kv = _fake_quant_fp8(kv_roped, 32).reshape(
+                b * block_size, attn.head_dim
+            ).astype(self.dtype)
 
-            keys = (
-                block_kv
-                if hist_kv is None
-                else mx.concatenate([hist_kv, block_kv], axis=1)
-            )
-            keys_f = keys[:, None, :, :].astype(mx.float32)
-            attn_out = mx.fast.scaled_dot_product_attention(
-                q_roped.transpose(0, 2, 1, 3).astype(mx.float32),
-                keys_f,
-                keys_f,
-                scale=attn.head_dim**-0.5,
-                mask=pad_mask,
-                sinks=attn.sinks.astype(mx.float32),
-            )
-            out_flat = (
-                attn_out.transpose(0, 2, 1, 3)
-                .astype(x.dtype)
-                .reshape(b * block_size, attn.num_heads, attn.head_dim)
-            )
-            out_flat = ops.dsv41_paged_rope(
-                out_flat,
-                pos_flat,
-                attn.rope._freqs,
-                scale=1.0,
-                mscale=1.0 / float(attn.rope.mscale),
-                inverse=True,
+            win_bt = bt_by_group[self._group_by_layer[m]]
+            out_flat = ops.dsv41_paged_mtp_draft_mla(
+                q_roped,
+                draft_kv,
+                attn.sinks.astype(mx.float32),
+                self.mtp_views[m],
+                win_bt,
+                ctx_lens_mx,
+                block_size,
+                self.sliding_window,
+                attn.head_dim**-0.5,
+                rope_freqs=attn.rope._freqs,
+                rope_scale=1.0,
+                rope_inv_mscale=1.0 / float(attn.rope.mscale),
+                replay_starts=replay_mx,
             )
             out_g = apply_o_a_proj(
                 attn.o_a_proj,
@@ -695,22 +1102,26 @@ class DSparkEmbeddedProposer:
             streams = _expand(h, streams, ffn_post, ffn_comb)
             pre_mix = ffn_pre
 
-        hidden = hc_collapse_rmsnorm(
-            streams,
-            pre_mix,
-            self.mtp.norm.weight,
-            eps=self.mtp.norm.eps,
-        )[:, :n_draft, :]
-        return self._markov_readout(hidden, anchor_mx, n_draft=n_draft)
+        head_hidden = collapse(streams, pre_mix)[:, :n_draft, :]
+        hidden = mx.fast.rms_norm(
+            head_hidden, self.mtp.norm.weight, float(self.mtp.norm.eps)
+        )
+        return self._markov_readout(head_hidden, hidden, anchor_mx, n_draft=n_draft)
 
     def _markov_readout(
-        self, hidden: mx.array, anchor_ids: mx.array, *, n_draft: int
-    ) -> tuple[mx.array, mx.array]:
+        self,
+        head_hidden: mx.array,
+        hidden: mx.array,
+        anchor_ids: mx.array,
+        *,
+        n_draft: int,
+    ) -> tuple[mx.array, mx.array, mx.array | None]:
         from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
 
         mtp = self.mtp
         target = self.target_model
         b = int(hidden.shape[0])
+        vocab_size = int(mtp.args.vocab_size)
         group = mtp.sharding_group
         sharded_vocab = (
             group is not None
@@ -721,6 +1132,7 @@ class DSparkEmbeddedProposer:
         prev = anchor_ids
         out_toks: list[mx.array] = []
         markov_embeds: list[mx.array] = []
+        margins_list: list[mx.array] = []
 
         if sharded_vocab:
             assert group is not None
@@ -754,20 +1166,38 @@ class DSparkEmbeddedProposer:
                     mx.int32
                 )
                 out_toks.append(prev[:, None])
+            margins_mx: mx.array | None = None
         else:
             base_logits = target.lm_head(hidden).astype(mx.float32)
+            if (
+                base_logits.shape[-1] != vocab_size
+                and group is not None
+                and group.size() > 1
+            ):
+                world = group.size()
+                local_v = base_logits.shape[-1]
+                gathered = mx.distributed.all_gather(base_logits, group=group)
+                base_logits = (
+                    gathered.reshape(world, b, n_draft, local_v)
+                    .transpose(1, 2, 0, 3)
+                    .reshape(b, n_draft, world * local_v)
+                )[:, :, :vocab_size]
             for i in range(n_draft):
                 m_emb = mtp.markov_head.embed_tokens(prev)
                 markov_embeds.append(m_emb[:, None, :])
                 step_logits = base_logits[:, i, :] + mtp.markov_head.bias(
                     m_emb
                 ).astype(mx.float32)
+                top2 = mx.topk(step_logits, k=2, axis=-1)
+                margin = mx.clip(mx.abs(top2[:, 0] - top2[:, 1]), 0.0, _MARGIN_CAP)
+                margins_list.append(margin[:, None])
                 prev = mx.argmax(step_logits, axis=-1).astype(mx.int32)
                 out_toks.append(prev[:, None])
+            margins_mx = mx.concatenate(margins_list, axis=1)
 
         markov_stack = mx.concatenate(markov_embeds, axis=1)
-        conf_logits = mtp.confidence_head(hidden, markov_stack)
-        return mx.concatenate(out_toks, axis=1), conf_logits
+        conf_logits = mtp.confidence_head(head_hidden, markov_stack)
+        return mx.concatenate(out_toks, axis=1), conf_logits, margins_mx
 
 
 __all__ = [

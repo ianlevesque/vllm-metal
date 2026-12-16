@@ -255,7 +255,15 @@ array dsv41_paged_sparse_mla_fn(
     const array* full_cache = nullptr, const array* full_block_tables = nullptr,
     const array* topk_indices = nullptr, int heads_per_tg = 0,
     const array* rope_freqs = nullptr, float rope_scale = 1.0f,
-    float rope_inv_mscale = 1.0f);
+    float rope_inv_mscale = 1.0f, const array* replay_starts = nullptr);
+
+array dsv41_paged_mtp_draft_mla_fn(
+    const array& q, const array& draft_kv, const array& sinks,
+    const array& window_cache, const array& win_block_tables,
+    const array& context_lens, int k_draft, int sliding_window, float scale,
+    int heads_per_tg = 0, const array* rope_freqs = nullptr,
+    float rope_scale = 1.0f, float rope_inv_mscale = 1.0f,
+    const array* replay_starts = nullptr);
 
 array dsv41_paged_rope_fn(
     const array& x, const array& query_pos, const array& freqs,

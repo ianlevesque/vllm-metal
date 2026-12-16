@@ -85,13 +85,31 @@ class DSV41Plan:
     def full_name(layer_id: int) -> str:
         return f"layers.{layer_id}.full"
 
+    @property
+    def ced_decoder_start(self) -> int | None:
+        """Layer index switching from compressed encoder to full-res SWA decoder."""
+        if not self.kv_source_layer_ids:
+            return None
+        boundary = max(self.kv_source_layer_ids)
+        if (
+            0 < boundary < min(self.num_hidden_layers, len(self.compress_ratios))
+            and self.compress_ratios[boundary] == 1
+            and any(r > 1 for r in self.compress_ratios[:boundary])
+        ):
+            return boundary
+        return None
+
     def cache_layer_configs(self, block_size: int) -> dict[str, KVCacheLayerConfig]:
         if block_size < 2 or block_size % 2 != 0:
             raise ValueError(
                 f"DeepSeek-V4.1 requires an even block_size >= 2; got {block_size}"
             )
         specs: dict[str, KVCacheLayerConfig] = {}
-        window_mgr = SlidingWindowManager.config(sliding_window=self.sliding_window)
+        ced_start = self.ced_decoder_start
+        enc_win_mgr = SlidingWindowManager.config(sliding_window=self.sliding_window)
+        dec_win_mgr = SlidingWindowManager.config(
+            sliding_window=self.sliding_window, bounded_replay=True
+        )
         window_spec = AttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
@@ -101,8 +119,13 @@ class DSV41Plan:
             state_content_bytes=WINDOW_SLOT_BYTES,
         )
         for layer_id in range(self.num_hidden_layers):
+            win_mgr = (
+                dec_win_mgr
+                if (ced_start is not None and layer_id >= ced_start)
+                else enc_win_mgr
+            )
             specs[self.window_name(layer_id)] = KVCacheLayerConfig(
-                window_mgr, window_spec
+                win_mgr, window_spec
             )
 
         full_mgr = FullAttentionManager.config()
@@ -231,94 +254,109 @@ class _PagedTextModel(nn.Module):
         captured_aux: list[mx.array] = []
         dummy_window_idx = mx.zeros((batch, length, 0), dtype=mx.int32)
 
-        kv_sources = tuple(getattr(args, "kv_source_layer_ids", ()))
-        engram_ids = tuple(getattr(args, "engram_layer_ids", ()))
-        ced_start = max(kv_sources) if kv_sources else -1
-        ced_tail = (
-            (int(args.num_hidden_layers) - ced_start)
-            + max(int(getattr(args, "num_nextn_predict_layers", 0)), 0)
-            + 1
-        ) * int(args.sliding_window)
         ctx = runtime.context
-        prefill_spans = ctx.request_spans[ctx.num_decode_requests :]
-        ced_eligible = (
-            ced_start >= 0
-            and ced_start < int(args.num_hidden_layers)
-            and all(eid < ced_start for eid in engram_ids)
-            and ctx.num_decode_requests == 0
-            and bool(prefill_spans)
-            and not ctx.all_rows_consumed
-            and len(ctx.prefill_prompt_lens) == len(prefill_spans)
-            and (
-                not ctx.enable_prefix_caching
-                or ctx.prefix_cache_retention_interval is not None
-            )
+        engram_ids = tuple(getattr(args, "engram_layer_ids", ()))
+        ced_start = runtime.plan.ced_decoder_start
+        keep_rows_np = runtime._resolve_ced_keep_rows(ced_start, engram_ids)
+        ced_skip_all = keep_rows_np is not None and keep_rows_np.size == 0
+        ced_compact = (
+            keep_rows_np is not None
+            and 0 < keep_rows_np.size < length
         )
-        if ced_eligible:
-            interval = (
-                int(ctx.prefix_cache_retention_interval)
-                if ctx.enable_prefix_caching
-                and ctx.prefix_cache_retention_interval is not None
-                else 0
-            )
-            for (_, start_pos, tok_lo, tok_hi), prompt_len in zip(
-                prefill_spans, ctx.prefill_prompt_lens, strict=True
-            ):
-                end_pos = start_pos + (tok_hi - tok_lo)
-                if end_pos > prompt_len - ced_tail:
-                    ced_eligible = False
-                    break
-                if interval > 0:
-                    next_ret = ((start_pos // interval) + 1) * interval
-                    if end_pos > next_ret - ced_tail:
-                        ced_eligible = False
-                        break
+        keep_idx_mx = (
+            mx.array(keep_rows_np, dtype=mx.int32) if ced_compact else None
+        )
+        active_inputs = inputs
 
-        for layer in inner.pipeline_layers:
-            if ced_eligible and layer.layer_idx == ced_start:
-                if (
-                    layer.engram is not None
-                    and inputs is not None
-                    and inner._engram_token_map is not None
+        runtime.exit_compacted_decoder()
+        try:
+            for layer in inner.pipeline_layers:
+                if ced_start is not None and layer.layer_idx == ced_start and (
+                    ced_skip_all or ced_compact
                 ):
-                    streams = layer.engram(
-                        streams,
-                        inputs,
-                        step_cache,
-                        token_map=inner._engram_token_map,
-                    )
-                attn_wrapper = layer.self_attn
-                if isinstance(attn_wrapper, _PagedAttention) and attn_wrapper.inner.is_kv_source:
-                    normed = k_mod.hc_collapse_rmsnorm(
-                        streams,
-                        pre_mix,
-                        layer.input_layernorm.weight,
-                        eps=layer.input_layernorm.eps,
-                    )
-                    attn_wrapper._compress_and_write_full(normed[0], shared)
-                    inner._last_dspark_aux = []
-                    inner._last_dspark_ced_skipped = True
-                    return mx.zeros((batch, length, args.hidden_size), dtype=h.dtype)
+                    if (
+                        layer.engram is not None
+                        and inputs is not None
+                        and inner._engram_token_map is not None
+                    ):
+                        streams = layer.engram(
+                            streams,
+                            inputs,
+                            step_cache,
+                            token_map=inner._engram_token_map,
+                        )
+                    attn_wrapper = layer.self_attn
+                    if ced_skip_all:
+                        if (
+                            isinstance(attn_wrapper, _PagedAttention)
+                            and attn_wrapper.inner.is_kv_source
+                        ):
+                            normed = k_mod.hc_collapse_rmsnorm(
+                                streams,
+                                pre_mix,
+                                layer.input_layernorm.weight,
+                                eps=layer.input_layernorm.eps,
+                            )
+                            attn_wrapper._compress_and_write_full(normed[0], shared)
+                        inner._last_dspark_aux = []
+                        inner._last_dspark_ced_skipped = True
+                        return mx.zeros((batch, length, args.hidden_size), dtype=h.dtype)
 
-            streams, pre_mix = layer(
-                streams,
-                pre_mix,
-                start_pos=0,
-                window_idx=dummy_window_idx,
-                cache=step_cache,
-                shared=shared,
-                input_ids=inputs,
-                token_map=inner._engram_token_map,
-                aux_out=captured_aux if layer.layer_idx in target_aux else None,
-            )
-        inner._last_dspark_aux = captured_aux
+                    assert keep_idx_mx is not None and keep_rows_np is not None
+                    if isinstance(attn_wrapper, _PagedAttention) and attn_wrapper.inner.is_kv_source:
+                        h_comp_full = k_mod.hc_collapse_rmsnorm(
+                            streams,
+                            pre_mix,
+                            layer.input_layernorm.weight,
+                            eps=layer.input_layernorm.eps,
+                        )
+                        attn_wrapper._compress_and_write_full(h_comp_full[0], shared)
+                        shared.setdefault("_compress_done_layers", set()).add(layer.layer_idx)
 
-        return k_mod.hc_collapse_rmsnorm(
+                    streams = streams[:, keep_idx_mx, :, :]
+                    pre_mix = pre_mix[:, keep_idx_mx, :]
+                    if inputs is not None:
+                        active_inputs = inputs[:, keep_idx_mx]
+                    k_len = int(keep_rows_np.size)
+                    dummy_window_idx = mx.zeros((batch, k_len, 0), dtype=mx.int32)
+                    runtime.enter_compacted_decoder(keep_rows_np)
+
+                streams, pre_mix = layer(
+                    streams,
+                    pre_mix,
+                    start_pos=0,
+                    window_idx=dummy_window_idx,
+                    cache=step_cache,
+                    shared=shared,
+                    input_ids=active_inputs,
+                    token_map=inner._engram_token_map,
+                    aux_out=captured_aux if layer.layer_idx in target_aux else None,
+                )
+        finally:
+            runtime.exit_compacted_decoder()
+
+        out = k_mod.hc_collapse_rmsnorm(
             streams,
             pre_mix,
             inner.norm.weight,
             eps=inner.norm.eps,
         )
+        if ced_compact:
+            assert keep_idx_mx is not None
+            full_out = mx.zeros((batch, length, args.hidden_size), dtype=out.dtype)
+            full_out[:, keep_idx_mx, :] = out
+            out = full_out
+            if captured_aux:
+                full_aux: list[mx.array] = []
+                for aux_arr in captured_aux:
+                    buf = mx.zeros(
+                        (batch, length, args.hidden_size), dtype=aux_arr.dtype
+                    )
+                    buf[:, keep_idx_mx, :] = aux_arr
+                    full_aux.append(buf)
+                captured_aux = full_aux
+        inner._last_dspark_aux = captured_aux
+        return out
 
 
 class _PagedMoE(nn.Module):
@@ -418,10 +456,10 @@ class _PagedMoE(nn.Module):
             weights,
             p_to_out,
             shared_out=shared_out,
-        )
+        ).reshape(shape).astype(x.dtype)
         if inner.sharding_group is not None and inner.sharding_group.size() > 1:
             out = mx.distributed.all_sum(out, group=inner.sharding_group)
-        return out.reshape(shape).astype(x.dtype)
+        return out
 
 
 class _PagedAttention(nn.Module):
@@ -527,7 +565,9 @@ class _PagedAttention(nn.Module):
         topk_indices: mx.array | None = None
 
         if attn.ratio:
-            if attn.is_kv_source:
+            if attn.is_kv_source and self.layer_id not in shared.get(
+                "_compress_done_layers", ()
+            ):
                 self._compress_and_write_full(x_2d, shared)
             if attn.is_index_source:
                 self._run_indexer(
@@ -542,6 +582,13 @@ class _PagedAttention(nn.Module):
             full_cache = shared.get("full_cache")
             full_block_tables = shared.get("full_block_tables")
             topk_indices = shared.get("topk_idx")
+
+        ced_start = runtime.plan.ced_decoder_start
+        replay_starts = (
+            runtime._step_decoder_floors_mx
+            if (ced_start is not None and self.layer_id >= ced_start)
+            else None
+        )
 
         # 3. Paged sparse MLA with sink + MXFP8 window + FP4 compressed top-k + inv RoPE epilogue
         out = ops.dsv41_paged_sparse_mla(
@@ -559,6 +606,7 @@ class _PagedAttention(nn.Module):
             rope_freqs=rope_freqs,
             rope_scale=rope_scale,
             rope_inv_mscale=1.0 / rope_mscale,
+            replay_starts=replay_starts,
         ).astype(x_2d.dtype)
         out_grouped = l_mod.apply_o_a_proj(
             attn.o_a_proj,
@@ -587,6 +635,7 @@ class _PagedAttention(nn.Module):
         entries_per_block = full_group.block_size // ratio
         spans = runtime.context.request_spans
         step_req_ids = runtime._step_req_ids
+        hit_ends = runtime._step_prefix_hit_ends
 
         if len(step_req_ids) != len(spans):
             raise RuntimeError(
@@ -597,7 +646,7 @@ class _PagedAttention(nn.Module):
         if ratio == 1:
             entry_pos_parts: list[np.ndarray] = []
             entry_slot_parts: list[np.ndarray] = []
-            for seg_idx, req_start, tok_lo, tok_hi in spans:
+            for r_idx, (seg_idx, req_start, tok_lo, tok_hi) in enumerate(spans):
                 seg_len = tok_hi - tok_lo
                 if seg_len <= 0:
                     continue
@@ -607,6 +656,9 @@ class _PagedAttention(nn.Module):
                     bt_np[pos_np // entries_per_block] * entries_per_block
                     + (pos_np % entries_per_block)
                 )
+                hit_end = hit_ends[r_idx] if r_idx < len(hit_ends) else 0
+                if hit_end > 0:
+                    slots_np = np.where(pos_np < hit_end, -1, slots_np)
                 entry_pos_parts.append(pos_np)
                 entry_slot_parts.append(slots_np)
             latent = comp.kv_norm(comp.kv_proj(x_2d))
@@ -661,16 +713,26 @@ class _PagedAttention(nn.Module):
                     runtime._pending_eval_arrays.append(kv_row)
                     runtime._pending_eval_arrays.append(gate_row)
 
+                hit_end = hit_ends[r_idx] if r_idx < len(hit_ends) else 0
                 if req_start % 2 == 1:
                     prev_pair = even_cache.get(req_start - 1)
-                    if prev_pair is None:
+                    if prev_pair is not None:
+                        kv_seq = mx.concatenate([prev_pair[0][None, :], kv_r], axis=0)
+                        gate_seq = mx.concatenate([prev_pair[1][None, :], gate_r], axis=0)
+                        first_entry = (req_start - 1) // 2
+                    elif req_start - 1 < hit_end and int(kv_r.shape[0]) > 1:
+                        kv_seq = kv_r[1:]
+                        gate_seq = gate_r[1:]
+                        first_entry = (req_start + 1) // 2
+                    elif req_start - 1 < hit_end:
+                        kv_seq = kv_r[:0]
+                        gate_seq = gate_r[:0]
+                        first_entry = (req_start + 1) // 2
+                    else:
                         raise RuntimeError(
                             f"DSV41 ratio=2 compressor missing pre-step even token "
                             f"{req_start - 1} for request {req_id!r} at layer {self.layer_id}"
                         )
-                    kv_seq = mx.concatenate([prev_pair[0][None, :], kv_r], axis=0)
-                    gate_seq = mx.concatenate([prev_pair[1][None, :], gate_r], axis=0)
-                    first_entry = (req_start - 1) // 2
                 else:
                     kv_seq = kv_r
                     gate_seq = gate_r
@@ -688,6 +750,8 @@ class _PagedAttention(nn.Module):
                         bt_np[e_np // entries_per_block] * entries_per_block
                         + (e_np % entries_per_block)
                     )
+                    if hit_end > 0:
+                        slots_np = np.where((2 * e_np + 1) < hit_end, -1, slots_np)
                     entry_pos_parts.append(e_np)
                     entry_slot_parts.append(slots_np)
 
@@ -966,6 +1030,14 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
             tuple[int, str], dict[int, tuple[mx.array, mx.array]]
         ] = {}
         self._pending_eval_arrays: list[mx.array] = []
+        self._staged_replay_meta: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+        self._step_decoder_floors: tuple[int, ...] = ()
+        self._step_prefix_hit_ends: tuple[int, ...] = ()
+        self._step_decoder_floors_mx: mx.array | None = None
+        self._prefix_cacheable_win_groups: set[int] = set()
+        self._compacted_keep_idx: np.ndarray | None = None
+        self._compacted_token_meta: tuple[mx.array, mx.array, int, int | None] | None = None
+        self._compacted_group_cache: dict[int, tuple[mx.array, mx.array]] = {}
 
     def initialize_from_config(self, config: KVCacheConfig) -> None:
         self.storage = KVCacheStorage(config)
@@ -974,6 +1046,13 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
             name: i
             for i, group in enumerate(config.kv_cache_groups)
             for name in group.layer_names
+        }
+        ced_start = self.plan.ced_decoder_start
+        enc_limit = self.plan.num_hidden_layers if ced_start is None else ced_start
+        self._prefix_cacheable_win_groups = {
+            self._groups[self.plan.window_name(i)]
+            for i in range(enc_limit)
+            if self.plan.window_name(i) in self._groups
         }
         win_names = [
             self.plan.window_name(i) for i in range(self.plan.num_hidden_layers)
@@ -1014,6 +1093,8 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
         return self._memo[key]
 
     def _token_meta(self) -> tuple[mx.array, mx.array, int, int | None]:
+        if self._compacted_token_meta is not None:
+            return self._compacted_token_meta
         return self._per_forward("token_meta", self._build_token_meta)
 
     def _build_token_meta(self) -> tuple[mx.array, mx.array, int, int | None]:
@@ -1052,6 +1133,21 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
         return req_arr, pos_arr, max_end_pos, None
 
     def _group_meta(self, group_idx: int) -> tuple[mx.array, mx.array]:
+        if self._compacted_keep_idx is not None:
+            cached = self._compacted_group_cache.get(group_idx)
+            if cached is None:
+                ctx = self.context
+                assert ctx.kv_groups is not None
+                group = ctx.kv_groups[group_idx]
+                slots_np = np.asarray(group.slot_mapping, dtype=np.int32)[
+                    self._compacted_keep_idx
+                ]
+                _, full_bt = self._per_forward(
+                    ("group", group_idx), lambda: self._build_group_meta(group_idx)
+                )
+                cached = (mx.array(slots_np, dtype=mx.int32), full_bt)
+                self._compacted_group_cache[group_idx] = cached
+            return cached
         return self._per_forward(
             ("group", group_idx), lambda: self._build_group_meta(group_idx)
         )
@@ -1067,13 +1163,94 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
             list(t) + [0] * (max_blocks - len(t))
             for t in req_tables
         ] or [[0]]
+        slots_np = np.asarray(group.slot_mapping, dtype=np.int32)
+        if group_idx in self._prefix_cacheable_win_groups and any(
+            h > 0 for h in self._step_prefix_hit_ends
+        ):
+            masked = slots_np.copy()
+            for r_idx, (_, start_pos, tok_lo, tok_hi) in enumerate(spans):
+                hit_end = (
+                    self._step_prefix_hit_ends[r_idx]
+                    if r_idx < len(self._step_prefix_hit_ends)
+                    else 0
+                )
+                if hit_end > start_pos and tok_hi > tok_lo:
+                    cut = min(tok_hi, tok_lo + (hit_end - start_pos))
+                    masked[tok_lo:cut] = -1
+            slots_np = masked
         return (
-            mx.array(group.slot_mapping, dtype=mx.int32),
+            mx.array(slots_np, dtype=mx.int32),
             mx.array(padded, dtype=mx.int32),
         )
 
+    def _resolve_ced_keep_rows(
+        self, ced_start: int | None, engram_ids: tuple[int, ...]
+    ) -> np.ndarray | None:
+        """Return token row indices [0..T) kept by the decoder after ``ced_start``."""
+        ctx = self.context
+        if (
+            ced_start is None
+            or ced_start >= self.plan.num_hidden_layers
+            or any(eid >= ced_start for eid in engram_ids)
+            or ctx.all_rows_consumed
+            or not self._step_decoder_floors
+        ):
+            return None
+        if not any(f > 0 for f in self._step_decoder_floors):
+            return None
+        kept: list[np.ndarray] = []
+        for r_idx, (_, start_pos, tok_lo, tok_hi) in enumerate(ctx.request_spans):
+            seg_len = tok_hi - tok_lo
+            if seg_len <= 0:
+                continue
+            floor = (
+                self._step_decoder_floors[r_idx]
+                if r_idx < len(self._step_decoder_floors)
+                else 0
+            )
+            if floor <= start_pos:
+                kept.append(np.arange(tok_lo, tok_hi, dtype=np.int32))
+            elif start_pos + seg_len > floor:
+                kept.append(
+                    np.arange(tok_lo + (floor - start_pos), tok_hi, dtype=np.int32)
+                )
+        if not kept:
+            return np.zeros((0,), dtype=np.int32)
+        return kept[0] if len(kept) == 1 else np.concatenate(kept)
+
+    def enter_compacted_decoder(self, keep_rows_np: np.ndarray) -> None:
+        req_mx, pos_mx, max_end_pos, _ = self._per_forward(
+            "token_meta", self._build_token_meta
+        )
+        keep_mx = mx.array(keep_rows_np, dtype=mx.int32)
+        self._compacted_keep_idx = keep_rows_np
+        self._compacted_group_cache.clear()
+        self._compacted_token_meta = (
+            req_mx[keep_mx],
+            pos_mx[keep_mx],
+            max_end_pos,
+            None,
+        )
+
+    def exit_compacted_decoder(self) -> None:
+        self._compacted_keep_idx = None
+        self._compacted_token_meta = None
+        self._compacted_group_cache.clear()
+
     def needs_step_context(self) -> bool:
         return True
+
+    def set_step_replay_metadata(
+        self,
+        *,
+        decoder_floors: Sequence[int],
+        prefix_hit_ends: Sequence[int],
+    ) -> None:
+        """Stage per-request bounded-replay floors and shared-prefix bounds."""
+        self._staged_replay_meta = (
+            tuple(int(v) for v in decoder_floors),
+            tuple(int(v) for v in prefix_hit_ends),
+        )
 
     def populate_step_context(
         self,
@@ -1082,6 +1259,8 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
         ctx: PagedAttentionContext,
         state_block_ids: list[list[list[int]]] | None = None,
         step_positions: list[tuple[int, int]] | None = None,
+        decoder_floors: Sequence[int] | None = None,
+        prefix_hit_ends: Sequence[int] | None = None,
     ) -> None:
         del state_block_ids, step_positions
         spans = ctx.request_spans
@@ -1090,6 +1269,42 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
                 f"DSV41 populate_step_context received {len(req_ids)} req_ids "
                 f"for {len(spans)} request_spans"
             )
+        self.exit_compacted_decoder()
+        staged = self._staged_replay_meta
+        self._staged_replay_meta = None
+        if decoder_floors is not None and prefix_hit_ends is not None:
+            resolved_floors = tuple(int(v) for v in decoder_floors)
+            resolved_hits = tuple(int(v) for v in prefix_hit_ends)
+        elif staged is not None:
+            resolved_floors, resolved_hits = staged
+        else:
+            prefill_prompt_lens = tuple(int(p) for p in ctx.prefill_prompt_lens)
+            use_prompt_floors = (
+                self.plan.ced_decoder_start is not None
+                and not ctx.all_rows_consumed
+                and len(prefill_prompt_lens) == (len(spans) - ctx.num_decode_requests)
+            )
+            floors_list: list[int] = []
+            for idx in range(len(spans)):
+                if use_prompt_floors and idx >= ctx.num_decode_requests:
+                    p_len = prefill_prompt_lens[idx - ctx.num_decode_requests]
+                    floors_list.append(max(0, p_len - self.plan.sliding_window))
+                else:
+                    floors_list.append(0)
+            resolved_floors = tuple(floors_list)
+            resolved_hits = (0,) * len(spans)
+        if len(resolved_floors) != len(spans) or len(resolved_hits) != len(spans):
+            raise RuntimeError(
+                f"DSV41 replay metadata count mismatch: spans={len(spans)} "
+                f"floors={len(resolved_floors)} hits={len(resolved_hits)}"
+            )
+        self._step_decoder_floors = resolved_floors
+        self._step_prefix_hit_ends = resolved_hits
+        self._step_decoder_floors_mx = (
+            mx.array(resolved_floors, dtype=mx.int32)
+            if resolved_floors
+            else mx.zeros((1,), dtype=mx.int32)
+        )
         self._step_req_ids = tuple(req_ids)
         cu = [0]
         hist_rows: list[list[int]] = []

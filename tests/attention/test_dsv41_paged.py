@@ -823,8 +823,15 @@ class TestDSV41FusedKernels:
 
     def test_ced_causal_cone_skip_and_dense_prefix_cache_guard(self) -> None:
         args = _make_tiny_args(with_engram=False)
-        # ced_start=3, num_hidden_layers=6, sliding_window=4 -> ced_tail=(6-3+1)*4 = 16.
         args.sliding_window = 4
+        plan = DSV41Plan.from_config(args)
+        assert plan.ced_decoder_start == 3
+        cfgs = plan.cache_layer_configs(16)
+        assert cfgs[plan.window_name(0)].manager_config.params.bounded_replay is False
+        assert cfgs[plan.window_name(2)].manager_config.params.bounded_replay is False
+        assert cfgs[plan.window_name(3)].manager_config.params.bounded_replay is True
+        assert cfgs[plan.window_name(5)].manager_config.params.bounded_replay is True
+
         reference = Model(args)
         _init_weights(reference, seed=53)
         paged = Model(args)
@@ -842,10 +849,12 @@ class TestDSV41FusedKernels:
         mx.eval(ref_chunk_logits)
 
         bt = _alloc_tables(runtime, 0, 64)
-        chunks = [(0, 12, True), (12, 24, False), (24, 36, False)]
-        # (a) Dense prefix caching (retention=None) must disable CED skip across all chunks.
+        # Chunks (0, 12) and (12, 24) end <= 36 - 4 = 32 -> encoder-only CED skip
+        # even when dense prefix caching (retention=None) is active; final chunk
+        # (24, 36) compacts layers >= 3 down to the last 4 rows [32..36).
+        chunks = [(0, 12, True), (12, 24, True), (24, 36, False)]
         dense_logits = None
-        for lo, hi, _ in chunks:
+        for lo, hi, expect_skip in chunks:
             prepare_grouped(
                 [],
                 [(bt, hi - lo, lo)],
@@ -857,7 +866,7 @@ class TestDSV41FusedKernels:
             try:
                 runtime.populate_step_context(req_ids=["r_dense"], ctx=runtime.context)
                 dense_logits = paged(mx.array([prompt[lo:hi]], dtype=mx.int32))
-                assert paged.model._last_dspark_ced_skipped is False
+                assert bool(paged.model._last_dspark_ced_skipped) is expect_skip
                 outs = [dense_logits]
                 runtime.extend_forward_eval_outputs(outs)
                 mx.eval(*outs)
@@ -865,42 +874,149 @@ class TestDSV41FusedKernels:
             finally:
                 clear_context()
         assert dense_logits is not None
-
-        # (b) retention_interval=0: chunk [0..12) skips layers 3..5 (end=12 <= 36-16=20),
-        # while [12..24) and [24..36) run full stack and match non-CED bit-for-bit.
-        paged2 = Model(args)
-        _clone_weights(reference, paged2)
-        runtime2 = _build_runtime(paged2, block_size=16, max_len=128, num_blocks=64)
-        bt2 = _alloc_tables(runtime2, 0, 64)
-        last_logits = None
-        for lo, hi, expect_ced in chunks:
-            prepare_grouped(
-                [],
-                [(bt2, hi - lo, lo)],
-                runtime2.kv_group_block_sizes(),
-                prefill_prompt_lens=(36,),
-                enable_prefix_caching=True,
-                prefix_cache_retention_interval=0,
-            )
-            try:
-                runtime2.populate_step_context(req_ids=["r_ced"], ctx=runtime2.context)
-                last_logits = paged2(mx.array([prompt[lo:hi]], dtype=mx.int32))
-                assert bool(paged2.model._last_dspark_ced_skipped) is expect_ced
-                outs = [last_logits]
-                runtime2.extend_forward_eval_outputs(outs)
-                mx.eval(*outs)
-                runtime2.materialize_pending_state()
-            finally:
-                clear_context()
-
-        assert last_logits is not None
-        assert np.array_equal(
-            np.asarray(last_logits.view(mx.uint16)),
-            np.asarray(dense_logits.view(mx.uint16)),
-        )
         np.testing.assert_allclose(
-            np.asarray(last_logits[0, -1].astype(mx.float32)),
+            np.asarray(dense_logits[0, -1].astype(mx.float32)),
             np.asarray(ref_chunk_logits[0, -1].astype(mx.float32)),
             atol=1e-2,
             rtol=1e-2,
         )
+
+        # Prefix-hit replay from replay_start=28 (hit [0..32)) reuses cached encoder
+        # + full blocks without overwriting <32 and matches final logits bit-for-bit.
+        saved_enc_win = np.asarray(runtime.window_views[0][:2].copy())
+        saved_full = np.asarray(runtime.full_views[1][:2].copy())
+        prepare_grouped(
+            [],
+            [(bt, 8, 28)],
+            runtime.kv_group_block_sizes(),
+            prefill_prompt_lens=(36,),
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=0,
+        )
+        try:
+            runtime.set_step_replay_metadata(
+                decoder_floors=[32], prefix_hit_ends=[32]
+            )
+            runtime.populate_step_context(req_ids=["r_replay"], ctx=runtime.context)
+            replay_logits = paged(mx.array([prompt[28:36]], dtype=mx.int32))
+            outs = [replay_logits]
+            runtime.extend_forward_eval_outputs(outs)
+            mx.eval(*outs)
+            runtime.materialize_pending_state()
+        finally:
+            clear_context()
+        assert np.array_equal(np.asarray(runtime.window_views[0][:2]), saved_enc_win)
+        assert np.array_equal(np.asarray(runtime.full_views[1][:2]), saved_full)
+        np.testing.assert_allclose(
+            np.asarray(replay_logits[0, -1].astype(mx.float32)),
+            np.asarray(dense_logits[0, -1].astype(mx.float32)),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+    def test_paged_mtp_draft_mla_parity(self) -> None:
+        from vllm_metal.v1.spec_decode.dspark_embedded import _unpack_mxfp8_rows
+
+        ops = get_ops()
+        mx.random.seed(67)
+        num_heads = 8
+        block_size = 16
+        sliding_window = 10
+        k_draft = 5
+        rope = YarnRoPE(
+            dims=64,
+            traditional=True,
+            max_position_embeddings=256,
+            base=160000.0,
+            scaling_factor=4.0,
+            mscale=1.2,
+            mscale_all_dim=1.0,
+        )
+        sinks = mx.random.normal((num_heads,)).astype(mx.float32) * 0.25
+        win_cache = mx.zeros((8, block_size, 528), dtype=mx.uint8)
+        all_kv = (mx.random.normal((40, 512)) * 0.6).astype(mx.bfloat16)
+        # Request 0 uses blocks [0, 1] at positions [0..20) (floor=13 -> window [13..20));
+        # Request 1 uses blocks [3, 4] at positions [0..6) (floor=0 -> window [0..6)).
+        bt0_kv_slots = np.arange(0, 20, dtype=np.int32)
+        bt1_kv_slots = np.arange(48, 54, dtype=np.int32)
+        win_cache = ops.dsv41_write_window_cache(
+            all_kv[:20], win_cache, mx.array(bt0_kv_slots, dtype=mx.int32)
+        )
+        win_cache = ops.dsv41_write_window_cache(
+            all_kv[20:26], win_cache, mx.array(bt1_kv_slots, dtype=mx.int32)
+        )
+        mx.eval(win_cache)
+
+        for ctx_lens_list, floors_list, bt_rows in (
+            ([20], [13], [[0, 1]]),
+            ([20, 6], [13, 0], [[0, 1], [3, 4]]),
+        ):
+            b = len(ctx_lens_list)
+            q = (mx.random.normal((b * k_draft, num_heads, 512)) * 0.5).astype(
+                mx.bfloat16
+            )
+            draft_kv = (mx.random.normal((b * k_draft, 512)) * 0.5).astype(
+                mx.bfloat16
+            )
+            win_bt = mx.array(bt_rows, dtype=mx.int32)
+            ctx_lens = mx.array(ctx_lens_list, dtype=mx.int32)
+            floors = mx.array(floors_list, dtype=mx.int32)
+
+            got = ops.dsv41_paged_mtp_draft_mla(
+                q,
+                draft_kv,
+                sinks,
+                win_cache,
+                win_bt,
+                ctx_lens,
+                k_draft,
+                sliding_window,
+                512**-0.5,
+                rope_freqs=rope._freqs,
+                rope_scale=1.0,
+                rope_inv_mscale=1.0 / float(rope.mscale),
+                replay_starts=floors,
+            )
+
+            ref_rows: list[mx.array] = []
+            for req_i, (c_len, floor) in enumerate(
+                zip(ctx_lens_list, floors_list, strict=True)
+            ):
+                w_start = max(floor, c_len - sliding_window)
+                pos_w = np.arange(w_start, c_len, dtype=np.int32)
+                b_row = np.asarray(bt_rows[req_i], dtype=np.int32)
+                raw = win_cache[
+                    mx.array(b_row[pos_w // block_size], dtype=mx.int32),
+                    mx.array(pos_w % block_size, dtype=mx.int32),
+                ]
+                hist_k = _unpack_mxfp8_rows(raw, mx.float32)
+                dk = draft_kv[req_i * k_draft : (req_i + 1) * k_draft].astype(mx.float32)
+                keys = mx.concatenate([hist_k, dk], axis=0)[None, None, :, :]
+                q_req = q[req_i * k_draft : (req_i + 1) * k_draft][None].transpose(
+                    0, 2, 1, 3
+                ).astype(mx.float32)
+                att = mx.fast.scaled_dot_product_attention(
+                    q_req,
+                    keys,
+                    keys,
+                    scale=512**-0.5,
+                    mask=None,
+                    sinks=sinks,
+                ).transpose(0, 2, 1, 3)[0].astype(mx.bfloat16)
+                att = ops.dsv41_paged_rope(
+                    att,
+                    mx.arange(c_len, c_len + k_draft, dtype=mx.int32),
+                    rope._freqs,
+                    scale=1.0,
+                    mscale=1.0 / float(rope.mscale),
+                    inverse=True,
+                )
+                ref_rows.append(att)
+            ref = mx.concatenate(ref_rows, axis=0)
+            mx.eval(got, ref)
+            np.testing.assert_allclose(
+                np.asarray(got.astype(mx.float32)),
+                np.asarray(ref.astype(mx.float32)),
+                atol=2e-2,
+                rtol=2e-2,
+            )

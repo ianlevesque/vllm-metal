@@ -584,7 +584,20 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("rope_freqs").none() = nb::none(),
         nb::arg("rope_scale") = 1.0f,
         nb::arg("rope_inv_mscale") = 1.0f,
+        nb::arg("replay_starts").none() = nb::none(),
         "Fused paged Sparse MLA attention over MXFP8 window and FP4 full caches.");
+
+  m.def("dsv41_paged_mtp_draft_mla", &dsv41_paged_mtp_draft_mla_fn,
+        nb::arg("q"), nb::arg("draft_kv"), nb::arg("sinks"),
+        nb::arg("window_cache"), nb::arg("win_block_tables"),
+        nb::arg("context_lens"), nb::arg("k_draft"),
+        nb::arg("sliding_window"), nb::arg("scale"),
+        nb::arg("heads_per_tg") = 0,
+        nb::arg("rope_freqs").none() = nb::none(),
+        nb::arg("rope_scale") = 1.0f,
+        nb::arg("rope_inv_mscale") = 1.0f,
+        nb::arg("replay_starts").none() = nb::none(),
+        "Bidirectional MTP draft attention over MXFP8 window history and BF16 draft block KV.");
 
   m.def("dsv41_paged_rope", &dsv41_paged_rope_fn,
         nb::arg("x"), nb::arg("query_pos"), nb::arg("freqs"),

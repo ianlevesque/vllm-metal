@@ -191,6 +191,10 @@ class RequestState:
     # boundary instead of self-tracking it, so a cache hit shared across
     # requests skips re-ingest for the draft's KV too (#482).
     num_computed_tokens: int = 0
+    # Bounded SWA / CED replay state for prefix cache hits & Layer-20 compaction.
+    replay_start: int = 0
+    prefix_hit_end: int = 0
+    decoder_floor: int = 0
 
 
 @dataclass
@@ -730,6 +734,16 @@ class MetalModelRunner:
                 self._multimodal_adapter, "lora_weights_mapper", None
             ),
         )
+        # Synchronize TP ranks before running the one-token probe so a slower
+        # weight-streaming rank never times out its peer in JACCL collectives.
+        if self.tp is not None and self.tp.size > 1:
+            import torch.distributed as dist
+
+            if dist.is_initialized():
+                from vllm.distributed.parallel_state import get_tp_group
+
+                dist.barrier(group=get_tp_group().cpu_group)
+
         # Probed here because it runs an isolated one-token forward, which is
         # only safe before a paged context is installed. PP takes another
         # forward branch that never requests selection.
@@ -1679,6 +1693,18 @@ class MetalModelRunner:
             if ctx is not None and runtime is not None and runtime.needs_step_context():
                 step_req_ids = [req_id for req_id, _ in decode_reqs]
                 step_req_ids.extend(pr.req_id for pr in prefill_reqs)
+                set_replay_meta = getattr(runtime, "set_step_replay_metadata", None)
+                if callable(set_replay_meta):
+                    set_replay_meta(
+                        decoder_floors=[
+                            self._request_states[rid].decoder_floor
+                            for rid in step_req_ids
+                        ],
+                        prefix_hit_ends=[
+                            self._request_states[rid].prefix_hit_end
+                            for rid in step_req_ids
+                        ],
+                    )
                 step_state_ids: list[list[list[int]]] | None = None
                 step_positions: list[tuple[int, int]] | None = None
                 if self._paged_state_group_indices:
@@ -2941,6 +2967,27 @@ class MetalModelRunner:
         else:
             generator = create_request_generator(sampling_params)
 
+        replay_start = int(getattr(new_req, "replay_start", 0) or 0)
+        ced_window = (
+            int(self.dsv41_plan.sliding_window)
+            if (
+                self.dsv41_plan is not None
+                and getattr(self.dsv41_plan, "ced_decoder_start", None) is not None
+            )
+            else 0
+        )
+        prefix_hit_end = (
+            replay_start + ced_window if (replay_start > 0 and ced_window > 0) else 0
+        )
+        if ced_window > 0:
+            decoder_floor = (
+                replay_start
+                if sampling_params.prompt_logprobs is not None
+                else max(replay_start, int(new_req.prompt_len) - ced_window)
+            )
+        else:
+            decoder_floor = 0
+
         state = RequestState(
             token_ids=list(new_req.prefill_token_ids),
             prompt_len=new_req.prompt_len,
@@ -2951,6 +2998,9 @@ class MetalModelRunner:
             lora_id=_lora_id_from_request_data(new_req),
             mrope_position_delta=mrope_position_delta,
             num_computed_tokens=new_req.num_computed_tokens,
+            replay_start=replay_start,
+            prefix_hit_end=prefix_hit_end,
+            decoder_floor=decoder_floor,
         )
         # generated_tokens stays zero until prefill completes, including when
         # replaying committed outputs, so cached chunks keep taking prefill.

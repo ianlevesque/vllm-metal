@@ -514,3 +514,120 @@ class TestDSparkEmbeddedProposer:
         out_s0 = ctrl.verify_greedy(logits, [("r0", s0)], (segs[0],))
         out_s1 = ctrl.verify_greedy(logits, [("r0", s1)], (segs[0],))
         assert out_s0 == out_s1
+
+    def test_dspark_adaptive_verification_and_copy_drafter_skip(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        args = _make_tiny_args(with_mtp=True)
+        model = Model(args)
+        _init_weights(model, seed=61)
+        plan = DSV41Plan.from_config(args)
+        ctrl = SpeculativeDecodeController()
+        spec = SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=4,
+            enable_adaptive_verification=True,
+            draft_sample_method="greedy",
+            rejection_sample_method="standard",
+        )
+        stub_runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                speculative_config=spec,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            ),
+            model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+            kv_cache_dtype=mx.bfloat16,
+            _forward_model=model,
+            _spec_decode_controller=ctrl,
+        )
+        proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+        specs = plan.cache_layer_configs(16)
+        specs.update(proposer.kv_layer_configs(16))
+        cfg = _grouping_config(16, 512)
+        groups = get_kv_cache_groups(cfg, specs)
+        kv_cfg = get_kv_cache_config_from_groups(cfg, groups, num_blocks=128)
+        kv_cfg.kv_cache_layout = "LBNHC"
+        runtime = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
+        runtime.initialize_from_config(kv_cfg)
+        runtime.patch_model(model)
+        proposer.bind_dsv41_cache(
+            runtime.storage, kv_cache_config=kv_cfg, max_model_len=512
+        )
+
+        # Verify bounded_replay=True + extra_retained_tokens=1 on DSpark MTP specs.
+        for name in proposer.layer_names:
+            p = specs[name].manager_config.params
+            assert p.bounded_replay is True
+            assert p.extra_retained_tokens == 1
+
+        bt = _alloc_tables(runtime, 0, 32)
+        draft_calls = 0
+
+        def _fake_draft(*a, **k):
+            nonlocal draft_calls
+            draft_calls += 1
+            return (
+                mx.array([[10, 11, 12, 13]], dtype=mx.int32),
+                mx.array([[4.0, 4.0, -5.0, -5.0]], dtype=mx.float32),
+                mx.array([[20.0, 20.0, 0.0, 0.0]], dtype=mx.float32),
+            )
+
+        monkeypatch.setattr(proposer, "_run_draft", _fake_draft)
+        monkeypatch.setattr(proposer, "_ingest_committed", lambda _ctx: None)
+        monkeypatch.setattr(
+            proposer.controller,
+            "draft_eligible_requests",
+            lambda *a, **k: [("r0", a[4]["r0"])],
+        )
+
+        # (1) Unique suffix (no 4-gram repeat) calls _run_draft and adapts draft length < 4.
+        st_unique = _req_state(
+            token_ids=[5, 6, 7, 8, 9, 10, 11, 12],
+            block_ids=tuple(tuple(g) for g in bt),
+        )
+        proposer._valid_ends["r0"] = 7
+        out1 = proposer.propose(
+            ProposeContext(
+                target_hidden_states=None,
+                target_aux_hidden_states=(),
+                decode_reqs=[("r0", st_unique)],  # type: ignore[list-item]
+                decode_segments=(),
+                decode_token_ids=(),
+                prefill_reqs=(),
+                prefill_token_ids=(),
+                prefill_result_modes=(),
+                request_states={"r0": st_unique},  # type: ignore[dict-item]
+                cu_seqlens=[0, 2],
+                num_decode_segments=0,
+                num_speculative_tokens=4,
+                finished_req_ids=set(),
+            )
+        )
+        assert draft_calls == 1
+        assert out1 is not None and out1.draft_token_ids == [[10, 11]]
+
+        # (2) Repeated 4-gram suffix matches CopyDrafter and skips _run_draft completely!
+        st_copy = _req_state(
+            token_ids=[5, 6, 7, 8, 30, 31, 32, 33, 5, 6, 7, 8],
+            block_ids=tuple(tuple(g) for g in bt),
+        )
+        proposer._valid_ends["r0"] = 11
+        out2 = proposer.propose(
+            ProposeContext(
+                target_hidden_states=None,
+                target_aux_hidden_states=(),
+                decode_reqs=[("r0", st_copy)],  # type: ignore[list-item]
+                decode_segments=(),
+                decode_token_ids=(),
+                prefill_reqs=(),
+                prefill_token_ids=(),
+                prefill_result_modes=(),
+                request_states={"r0": st_copy},  # type: ignore[dict-item]
+                cu_seqlens=[0, 2],
+                num_decode_segments=0,
+                num_speculative_tokens=4,
+                finished_req_ids=set(),
+            )
+        )
+        assert draft_calls == 1
+        assert out2 is not None and out2.draft_token_ids == [[30, 31, 32, 33]]

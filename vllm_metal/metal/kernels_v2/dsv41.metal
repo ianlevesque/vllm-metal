@@ -384,6 +384,8 @@ template <typename T, int HEADS_PER_TG>
     constant int &has_rope_inv [[buffer(22)]],
     constant float &rope_scale [[buffer(23)]],
     constant float &rope_inv_mscale [[buffer(24)]],
+    const device int *replay_starts [[buffer(25)]],
+    constant int &has_replay_starts [[buffer(26)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -417,7 +419,8 @@ template <typename T, int HEADS_PER_TG>
 
   const int req = req_ids_per_tok[tok];
   const int pos = query_pos[tok];
-  const int w_start = max(0, pos - sliding_window + 1);
+  const int floor_pos = (has_replay_starts != 0) ? replay_starts[req] : 0;
+  const int w_start = max(floor_pos, pos - sliding_window + 1);
   const int w_len = max(0, pos - w_start + 1);
   const float score_scale = scale * kLog2E;
 
@@ -598,7 +601,7 @@ template <typename T, int HEADS_PER_TG>
       constant int64_t &, constant int64_t &, constant int &, constant int &,    \
       constant int &, constant int64_t &, constant int &, constant float &,      \
       const device float *, constant int &, constant float &, constant float &,  \
-      uint3, uint, uint, uint);
+      const device int *, constant int &, uint3, uint, uint, uint);
 
 instantiate_dsv41_sparse_mla(bfloat16_t, 1);
 instantiate_dsv41_sparse_mla(bfloat16_t, 2);
@@ -606,6 +609,233 @@ instantiate_dsv41_sparse_mla(bfloat16_t, 4);
 instantiate_dsv41_sparse_mla(half, 1);
 instantiate_dsv41_sparse_mla(half, 2);
 instantiate_dsv41_sparse_mla(half, 4);
+
+// Bidirectional DSpark MTP draft attention over MXFP8 sliding window + BF16 block KV.
+template <typename T, int HEADS_PER_TG>
+[[kernel, max_total_threads_per_threadgroup(256)]] void dsv41_paged_mtp_draft_mla(
+    device T *out [[buffer(0)]],
+    const device T *q [[buffer(1)]],
+    const device T *draft_kv [[buffer(2)]],
+    const device float *sinks [[buffer(3)]],
+    const device uint8_t *window_cache [[buffer(4)]],
+    const device int *win_block_tables [[buffer(5)]],
+    const device int *context_lens [[buffer(6)]],
+    const device int *replay_starts [[buffer(7)]],
+    constant int &num_heads [[buffer(8)]],
+    constant int &win_max_blocks [[buffer(9)]],
+    constant int &win_block_size [[buffer(10)]],
+    constant int64_t &win_block_stride [[buffer(11)]],
+    constant int64_t &win_slot_stride [[buffer(12)]],
+    constant int &sliding_window [[buffer(13)]],
+    constant int &k_draft [[buffer(14)]],
+    constant float &scale [[buffer(15)]],
+    const device float *rope_freqs [[buffer(16)]],
+    constant int &has_rope_inv [[buffer(17)]],
+    constant float &rope_scale [[buffer(18)]],
+    constant float &rope_inv_mscale [[buffer(19)]],
+    constant int &has_replay_starts [[buffer(20)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int BN = 8;
+  constexpr int DIM_PER_LANE = 16;  // 512 / 32
+
+  const int tok = int(tg_pos.y);
+  const int head_base = int(tg_pos.x) * HEADS_PER_TG;
+  if (head_base >= num_heads) {
+    return;
+  }
+
+  float q_loc[HEADS_PER_TG * DIM_PER_LANE];
+  float v_loc[HEADS_PER_TG * DIM_PER_LANE];
+  float m_loc[HEADS_PER_TG];
+  float l_loc[HEADS_PER_TG];
+
+#pragma unroll
+  for (int h = 0; h < HEADS_PER_TG; ++h) {
+    const int head_idx = head_base + h;
+    const device T *qp = q + (int64_t(tok) * num_heads + head_idx) * 512 + lane * DIM_PER_LANE;
+#pragma unroll
+    for (int j = 0; j < DIM_PER_LANE; ++j) {
+      q_loc[h * DIM_PER_LANE + j] = float(qp[j]);
+      v_loc[h * DIM_PER_LANE + j] = 0.0f;
+    }
+    m_loc[h] = -INFINITY;
+    l_loc[h] = 0.0f;
+  }
+
+  const int b = tok / k_draft;
+  const int j_draft = tok % k_draft;
+  const int ctx_len = context_lens[b];
+  const int pos = ctx_len + j_draft;
+  const int floor_pos = (has_replay_starts != 0) ? replay_starts[b] : 0;
+  const int w_start = max(floor_pos, ctx_len - sliding_window);
+  const int w_len = max(0, ctx_len - w_start);
+  const float score_scale = scale * kLog2E;
+
+  // Phase 1: MXFP8 window history [w_start .. ctx_len - 1].
+  const device int *win_bt = win_block_tables + int64_t(b) * win_max_blocks;
+  for (int w = int(sg); w < w_len; w += BN) {
+    const int abs_p = w_start + w;
+    const int p_blk = win_bt[abs_p / win_block_size];
+    const int slot = abs_p % win_block_size;
+    const device uint8_t *slot_ptr =
+        window_cache + int64_t(p_blk) * win_block_stride + int64_t(slot) * win_slot_stride;
+
+    const uint4 raw = uint4(
+        *reinterpret_cast<const device packed_uint4 *>(slot_ptr + lane * 16u));
+    const uint8_t sb = slot_ptr[512u + (lane >> 1)];
+    uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+    float k_loc[DIM_PER_LANE];
+#pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+      uint32_t wv = words[wi];
+      k_loc[wi * 4 + 0] = dsv41_decode_fp8_ue8m0(uint8_t(wv & 0xFFu), sb);
+      k_loc[wi * 4 + 1] = dsv41_decode_fp8_ue8m0(uint8_t((wv >> 8) & 0xFFu), sb);
+      k_loc[wi * 4 + 2] = dsv41_decode_fp8_ue8m0(uint8_t((wv >> 16) & 0xFFu), sb);
+      k_loc[wi * 4 + 3] = dsv41_decode_fp8_ue8m0(uint8_t((wv >> 24) & 0xFFu), sb);
+    }
+
+#pragma unroll
+    for (int h = 0; h < HEADS_PER_TG; ++h) {
+      float partial = 0.0f;
+#pragma unroll
+      for (int jj = 0; jj < DIM_PER_LANE; ++jj) {
+        partial += q_loc[h * DIM_PER_LANE + jj] * k_loc[jj];
+      }
+      const float s = simd_sum(partial) * score_scale;
+      const float new_m = max(m_loc[h], s);
+      const float fac = (m_loc[h] == -INFINITY) ? 0.0f : fast::exp2(m_loc[h] - new_m);
+      const float es = fast::exp2(s - new_m);
+      m_loc[h] = new_m;
+      l_loc[h] = l_loc[h] * fac + es;
+#pragma unroll
+      for (int jj = 0; jj < DIM_PER_LANE; ++jj) {
+        v_loc[h * DIM_PER_LANE + jj] = v_loc[h * DIM_PER_LANE + jj] * fac + es * k_loc[jj];
+      }
+    }
+  }
+
+  // Phase 2: Bidirectional draft block KV [0 .. k_draft - 1] in BF16/FP16.
+  for (int d = int(sg); d < k_draft; d += BN) {
+    const device T *dkp =
+        draft_kv + (int64_t(b) * k_draft + d) * 512 + lane * DIM_PER_LANE;
+    float k_loc[DIM_PER_LANE];
+#pragma unroll
+    for (int jj = 0; jj < DIM_PER_LANE; ++jj) {
+      k_loc[jj] = float(dkp[jj]);
+    }
+#pragma unroll
+    for (int h = 0; h < HEADS_PER_TG; ++h) {
+      float partial = 0.0f;
+#pragma unroll
+      for (int jj = 0; jj < DIM_PER_LANE; ++jj) {
+        partial += q_loc[h * DIM_PER_LANE + jj] * k_loc[jj];
+      }
+      const float s = simd_sum(partial) * score_scale;
+      const float new_m = max(m_loc[h], s);
+      const float fac = (m_loc[h] == -INFINITY) ? 0.0f : fast::exp2(m_loc[h] - new_m);
+      const float es = fast::exp2(s - new_m);
+      m_loc[h] = new_m;
+      l_loc[h] = l_loc[h] * fac + es;
+#pragma unroll
+      for (int jj = 0; jj < DIM_PER_LANE; ++jj) {
+        v_loc[h * DIM_PER_LANE + jj] = v_loc[h * DIM_PER_LANE + jj] * fac + es * k_loc[jj];
+      }
+    }
+  }
+
+  // Phase 3: Cross-simdgroup reduction + sink + trailing-64 inverse YaRN RoPE.
+  threadgroup float sh_v[BN * 512];
+  threadgroup float sh_m[BN];
+  threadgroup float sh_l[BN];
+  threadgroup float sh_rescale[BN];
+  threadgroup float tg_inv_global;
+
+#pragma unroll
+  for (int h = 0; h < HEADS_PER_TG; ++h) {
+    if (lane == 0u) {
+      sh_m[sg] = m_loc[h];
+      sh_l[sg] = l_loc[h];
+    }
+#pragma unroll
+    for (int jj = 0; jj < DIM_PER_LANE; ++jj) {
+      sh_v[int(sg) * 512 + int(lane) * DIM_PER_LANE + jj] = v_loc[h * DIM_PER_LANE + jj];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+      const float sink_log2 = sinks[head_base + h] * kLog2E;
+      const float sg_m = (int(lane) < BN) ? sh_m[lane] : -INFINITY;
+      const float g_max = max(simd_max(sg_m), sink_log2);
+      const float res = (sg_m == -INFINITY) ? 0.0f : fast::exp2(sg_m - g_max);
+      if (int(lane) < BN) {
+        sh_rescale[lane] = res;
+      }
+      const float kv_sum = simd_sum((int(lane) < BN) ? (sh_l[lane] * res) : 0.0f);
+      const float g_sum = kv_sum + fast::exp2(sink_log2 - g_max);
+      if (lane == 0u) {
+        tg_inv_global = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+#pragma unroll
+    for (int s = 0; s < BN; ++s) {
+      const float rs = sh_rescale[s];
+      acc0 += sh_v[s * 512 + int(tid)] * rs;
+      acc1 += sh_v[s * 512 + int(tid) + 256] * rs;
+    }
+    const float inv = tg_inv_global;
+    float out0 = acc0 * inv;
+    float out1 = float(T(acc1 * inv));
+    if (has_rope_inv != 0 && sg >= 6u) {
+      const float partner = simd_shuffle_xor(out1, 1u);
+      const bool is_odd = (lane & 1u) != 0u;
+      const int pair = int((sg - 6u) * 16u + (lane >> 1));
+      float re = 0.0f;
+      float ro = 0.0f;
+      dsv41_yarn_rope_pair(
+          is_odd ? partner : out1,
+          is_odd ? out1 : partner,
+          pos,
+          rope_freqs[pair],
+          rope_scale,
+          rope_inv_mscale,
+          true,
+          re,
+          ro);
+      out1 = is_odd ? ro : re;
+    }
+    device T *out_ptr = out + (int64_t(tok) * num_heads + (head_base + h)) * 512;
+    out_ptr[tid] = T(out0);
+    out_ptr[tid + 256u] = T(out1);
+    if (h + 1 < HEADS_PER_TG) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+#define instantiate_dsv41_mtp_draft_mla(type, heads_per_tg)                       \
+  template [[host_name("dsv41_paged_mtp_draft_mla_" #type "_g" #heads_per_tg)]]   \
+  [[kernel]] void dsv41_paged_mtp_draft_mla<type, heads_per_tg>(                  \
+      device type *, const device type *, const device type *,                    \
+      const device float *, const device uint8_t *, const device int *,           \
+      const device int *, const device int *, constant int &, constant int &,     \
+      constant int &, constant int64_t &, constant int64_t &, constant int &,     \
+      constant int &, constant float &, const device float *, constant int &,     \
+      constant float &, constant float &, constant int &, uint3, uint, uint,      \
+      uint);
+
+instantiate_dsv41_mtp_draft_mla(bfloat16_t, 1);
+instantiate_dsv41_mtp_draft_mla(bfloat16_t, 2);
+instantiate_dsv41_mtp_draft_mla(bfloat16_t, 4);
+instantiate_dsv41_mtp_draft_mla(half, 1);
+instantiate_dsv41_mtp_draft_mla(half, 2);
+instantiate_dsv41_mtp_draft_mla(half, 4);
 
 // ---------------------------------------------------------------------------
 // 5. Trailing-64 Interleaved YarnRoPE & Fused RMSNorm+RoPE+Window-Cache Write

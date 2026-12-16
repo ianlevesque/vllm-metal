@@ -545,6 +545,7 @@ class MetalPlatform(Platform):
         Args:
             vllm_config: vLLM configuration object
         """
+        os.environ.setdefault("MLX_METAL_FAST_SYNCH", "1")
         envs.validate_environment()
 
         backend = envs.VLLM_METAL_BACKEND

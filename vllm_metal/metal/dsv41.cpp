@@ -222,7 +222,8 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
       int heads_per_tg,
       bool has_rope_inv,
       float rope_scale,
-      float rope_inv_mscale)
+      float rope_inv_mscale,
+      bool has_replay_starts)
       : UnaryPrimitive(stream),
         sliding_window_(sliding_window),
         full_entries_per_block_(full_entries_per_block),
@@ -231,7 +232,8 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
         heads_per_tg_(heads_per_tg),
         has_rope_inv_(has_rope_inv),
         rope_scale_(rope_scale),
-        rope_inv_mscale_(rope_inv_mscale) {}
+        rope_inv_mscale_(rope_inv_mscale),
+        has_replay_starts_(has_replay_starts) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("DSV41PagedSparseMLA only supports GPU");
@@ -250,6 +252,8 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
     const array& full_block_tables = has_full_ ? inputs[idx++] : win_block_tables;
     const array& topk_indices = has_full_ ? inputs[idx++] : query_pos;
     const array& rope_freqs = has_rope_inv_ ? inputs[idx++] : sinks;
+    const array& replay_starts =
+        has_replay_starts_ ? inputs[idx++] : req_ids_per_tok;
 
     const int total_tokens = static_cast<int>(q.shape(0));
     if (total_tokens == 0) {
@@ -267,6 +271,7 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
     const int k_top =
         has_full_ ? static_cast<int>(topk_indices.shape(1)) : 0;
     const int has_rope_inv_i = has_rope_inv_ ? 1 : 0;
+    const int has_replay_starts_i = has_replay_starts_ ? 1 : 0;
 
     auto s = stream();
     auto& d = metal::device(s.device);
@@ -302,6 +307,8 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
     enc.set_bytes(has_rope_inv_i, 22);
     enc.set_bytes(rope_scale_, 23);
     enc.set_bytes(rope_inv_mscale_, 24);
+    enc.set_input_array(replay_starts, 25);
+    enc.set_bytes(has_replay_starts_i, 26);
 
     enc.dispatch_threadgroups(
         MTL::Size::Make(num_heads / heads_per_tg_, total_tokens, 1),
@@ -318,7 +325,8 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
         rhs->heads_per_tg_ == heads_per_tg_ &&
         rhs->has_rope_inv_ == has_rope_inv_ &&
         rhs->rope_scale_ == rope_scale_ &&
-        rhs->rope_inv_mscale_ == rope_inv_mscale_;
+        rhs->rope_inv_mscale_ == rope_inv_mscale_ &&
+        rhs->has_replay_starts_ == has_replay_starts_;
   }
 
  private:
@@ -330,6 +338,118 @@ class DSV41PagedSparseMLAPrimitive : public UnaryPrimitive {
   bool has_rope_inv_;
   float rope_scale_;
   float rope_inv_mscale_;
+  bool has_replay_starts_;
+};
+
+class DSV41PagedMTPDraftMLAPrimitive : public UnaryPrimitive {
+ public:
+  DSV41PagedMTPDraftMLAPrimitive(
+      Stream stream,
+      int k_draft,
+      int sliding_window,
+      float scale,
+      int heads_per_tg,
+      bool has_rope_inv,
+      float rope_scale,
+      float rope_inv_mscale,
+      bool has_replay_starts)
+      : UnaryPrimitive(stream),
+        k_draft_(k_draft),
+        sliding_window_(sliding_window),
+        scale_(scale),
+        heads_per_tg_(heads_per_tg),
+        has_rope_inv_(has_rope_inv),
+        rope_scale_(rope_scale),
+        rope_inv_mscale_(rope_inv_mscale),
+        has_replay_starts_(has_replay_starts) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("DSV41PagedMTPDraftMLA only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    out.set_data(allocator::malloc(out.nbytes()));
+    const array& q = inputs[0];
+    const array& draft_kv = inputs[1];
+    const array& sinks = inputs[2];
+    const array& window_cache = inputs[3];
+    const array& win_block_tables = inputs[4];
+    const array& context_lens = inputs[5];
+    size_t idx = 6;
+    const array& rope_freqs = has_rope_inv_ ? inputs[idx++] : sinks;
+    const array& replay_starts =
+        has_replay_starts_ ? inputs[idx++] : context_lens;
+
+    const int total_tokens = static_cast<int>(q.shape(0));
+    if (total_tokens == 0) {
+      return;
+    }
+    const int num_heads = static_cast<int>(q.shape(1));
+    const int win_max_blocks = static_cast<int>(win_block_tables.shape(1));
+    const int win_block_size = static_cast<int>(window_cache.shape(1));
+    const int64_t win_block_stride = window_cache.strides()[0];
+    const int64_t win_slot_stride = window_cache.strides()[1];
+    const int has_rope_inv_i = has_rope_inv_ ? 1 : 0;
+    const int has_replay_starts_i = has_replay_starts_ ? 1 : 0;
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    const std::string kname = "dsv41_paged_mtp_draft_mla_" +
+        dsv41_kernel_suffix(q.dtype()) + "_g" + std::to_string(heads_per_tg_);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* kernel = d.get_kernel(kname, lib, kname, {});
+
+    auto& enc = kv_cache_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(out, 0);
+    enc.set_input_array(q, 1);
+    enc.set_input_array(draft_kv, 2);
+    enc.set_input_array(sinks, 3);
+    enc.set_input_array(window_cache, 4);
+    enc.set_input_array(win_block_tables, 5);
+    enc.set_input_array(context_lens, 6);
+    enc.set_input_array(replay_starts, 7);
+    enc.set_bytes(num_heads, 8);
+    enc.set_bytes(win_max_blocks, 9);
+    enc.set_bytes(win_block_size, 10);
+    enc.set_bytes(win_block_stride, 11);
+    enc.set_bytes(win_slot_stride, 12);
+    enc.set_bytes(sliding_window_, 13);
+    enc.set_bytes(k_draft_, 14);
+    enc.set_bytes(scale_, 15);
+    enc.set_input_array(rope_freqs, 16);
+    enc.set_bytes(has_rope_inv_i, 17);
+    enc.set_bytes(rope_scale_, 18);
+    enc.set_bytes(rope_inv_mscale_, 19);
+    enc.set_bytes(has_replay_starts_i, 20);
+
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(num_heads / heads_per_tg_, total_tokens, 1),
+        MTL::Size::Make(256, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41PagedMTPDraftMLA"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41PagedMTPDraftMLAPrimitive*>(&other);
+    return rhs && rhs->k_draft_ == k_draft_ &&
+        rhs->sliding_window_ == sliding_window_ && rhs->scale_ == scale_ &&
+        rhs->heads_per_tg_ == heads_per_tg_ &&
+        rhs->has_rope_inv_ == has_rope_inv_ &&
+        rhs->rope_scale_ == rope_scale_ &&
+        rhs->rope_inv_mscale_ == rope_inv_mscale_ &&
+        rhs->has_replay_starts_ == has_replay_starts_;
+  }
+
+ private:
+  int k_draft_;
+  int sliding_window_;
+  float scale_;
+  int heads_per_tg_;
+  bool has_rope_inv_;
+  float rope_scale_;
+  float rope_inv_mscale_;
+  bool has_replay_starts_;
 };
 
 class DSV41PagedRopePrimitive : public UnaryPrimitive {
@@ -1030,7 +1150,8 @@ array dsv41_paged_sparse_mla_fn(
     int heads_per_tg,
     const array* rope_freqs,
     float rope_scale,
-    float rope_inv_mscale) {
+    float rope_inv_mscale,
+    const array* replay_starts) {
   if (q.ndim() != 3 || q.shape(2) != 512) {
     throw std::invalid_argument(
         "dsv41_paged_sparse_mla: q must be [T, num_heads, 512]");
@@ -1093,6 +1214,15 @@ array dsv41_paged_sparse_mla_fn(
         "dsv41_paged_sparse_mla: heads_per_tg must divide num_heads and be in {1, 2, 4}");
   }
 
+  const bool has_replay_starts = replay_starts != nullptr;
+  if (has_replay_starts) {
+    if (replay_starts->ndim() != 1 || replay_starts->dtype() != int32 ||
+        replay_starts->shape(0) < 1) {
+      throw std::invalid_argument(
+          "dsv41_paged_sparse_mla: replay_starts must be [B] int32");
+    }
+  }
+
   std::vector<array> prim_inputs = {
       contiguous_if_needed(q),
       contiguous_if_needed(sinks),
@@ -1109,6 +1239,9 @@ array dsv41_paged_sparse_mla_fn(
   if (has_rope_inv) {
     prim_inputs.push_back(contiguous_if_needed(*rope_freqs));
   }
+  if (has_replay_starts) {
+    prim_inputs.push_back(contiguous_if_needed(*replay_starts));
+  }
   auto prim = std::make_shared<DSV41PagedSparseMLAPrimitive>(
       default_stream(Device::gpu),
       sliding_window,
@@ -1118,7 +1251,100 @@ array dsv41_paged_sparse_mla_fn(
       heads_per_tg,
       has_rope_inv,
       rope_scale,
-      rope_inv_mscale);
+      rope_inv_mscale,
+      has_replay_starts);
+  return array(
+      q.shape(),
+      q.dtype(),
+      std::move(prim),
+      std::move(prim_inputs));
+}
+
+array dsv41_paged_mtp_draft_mla_fn(
+    const array& q,
+    const array& draft_kv,
+    const array& sinks,
+    const array& window_cache,
+    const array& win_block_tables,
+    const array& context_lens,
+    int k_draft,
+    int sliding_window,
+    float scale,
+    int heads_per_tg,
+    const array* rope_freqs,
+    float rope_scale,
+    float rope_inv_mscale,
+    const array* replay_starts) {
+  if (q.ndim() != 3 || q.shape(2) != 512) {
+    throw std::invalid_argument(
+        "dsv41_paged_mtp_draft_mla: q must be [B * K, num_heads, 512]");
+  }
+  dsv41_kernel_suffix(q.dtype());
+  const int t = static_cast<int>(q.shape(0));
+  const int num_heads = static_cast<int>(q.shape(1));
+  if (k_draft <= 0 || (t > 0 && t % k_draft != 0)) {
+    throw std::invalid_argument(
+        "dsv41_paged_mtp_draft_mla: q.shape(0) must be a multiple of k_draft > 0");
+  }
+  const int batch_size = context_lens.ndim() == 1 ? static_cast<int>(context_lens.shape(0)) : -1;
+  if (batch_size < 0 || t != batch_size * k_draft ||
+      draft_kv.ndim() != 2 || draft_kv.dtype() != q.dtype() ||
+      draft_kv.shape(0) != t || draft_kv.shape(1) != 512 ||
+      sinks.ndim() != 1 || sinks.dtype() != float32 || sinks.shape(0) != num_heads) {
+    throw std::invalid_argument(
+        "dsv41_paged_mtp_draft_mla: invalid q, draft_kv, sinks, or context_lens shape/dtype");
+  }
+  check_cache_row_contiguous(window_cache, "dsv41_paged_mtp_draft_mla(window)");
+  if (window_cache.shape(2) != 528 ||
+      win_block_tables.ndim() != 2 || win_block_tables.dtype() != int32 ||
+      win_block_tables.shape(0) < batch_size || context_lens.dtype() != int32) {
+    throw std::invalid_argument(
+        "dsv41_paged_mtp_draft_mla: invalid window_cache, win_block_tables, or context_lens");
+  }
+  const bool has_rope_inv = rope_freqs != nullptr;
+  if (has_rope_inv && (rope_freqs->ndim() != 1 || rope_freqs->dtype() != float32 ||
+                       rope_freqs->shape(0) != 32)) {
+    throw std::invalid_argument(
+        "dsv41_paged_mtp_draft_mla: rope_freqs must be [32] float32");
+  }
+  const bool has_replay_starts = replay_starts != nullptr;
+  if (has_replay_starts && (replay_starts->ndim() != 1 || replay_starts->dtype() != int32 ||
+                            replay_starts->shape(0) < batch_size)) {
+    throw std::invalid_argument(
+        "dsv41_paged_mtp_draft_mla: replay_starts must be [B] int32");
+  }
+  if (heads_per_tg <= 0) {
+    heads_per_tg = (t > 8 && num_heads % 2 == 0) ? 2 : 1;
+  }
+  if ((heads_per_tg != 1 && heads_per_tg != 2 && heads_per_tg != 4) ||
+      num_heads % heads_per_tg != 0) {
+    throw std::invalid_argument(
+        "dsv41_paged_mtp_draft_mla: heads_per_tg must divide num_heads and be in {1, 2, 4}");
+  }
+  std::vector<array> prim_inputs = {
+      contiguous_if_needed(q),
+      contiguous_if_needed(draft_kv),
+      contiguous_if_needed(sinks),
+      window_cache,
+      contiguous_if_needed(win_block_tables),
+      contiguous_if_needed(context_lens),
+  };
+  if (has_rope_inv) {
+    prim_inputs.push_back(contiguous_if_needed(*rope_freqs));
+  }
+  if (has_replay_starts) {
+    prim_inputs.push_back(contiguous_if_needed(*replay_starts));
+  }
+  auto prim = std::make_shared<DSV41PagedMTPDraftMLAPrimitive>(
+      default_stream(Device::gpu),
+      k_draft,
+      sliding_window,
+      scale,
+      heads_per_tg,
+      has_rope_inv,
+      rope_scale,
+      rope_inv_mscale,
+      has_replay_starts);
   return array(
       q.shape(),
       q.dtype(),
