@@ -1162,19 +1162,19 @@ template <typename T>
         const uint16_t gn = uint16_t((gate_w[row_w] >> w_half_shift) & 0xFFFFu);
         const uint16_t un = uint16_t((up_w[row_w] >> w_half_shift) & 0xFFFFu);
 
-        const float4 gw(
+        const float4 gw = float4(
             kFp4FloatLut[gn & 0xFu],
             kFp4FloatLut[(gn >> 4) & 0xFu],
             kFp4FloatLut[(gn >> 8) & 0xFu],
             kFp4FloatLut[gn >> 12]);
-        const float4 uw(
+        const float4 uw = float4(
             kFp4FloatLut[un & 0xFu],
             kFp4FloatLut[(un >> 4) & 0xFu],
             kFp4FloatLut[(un >> 8) & 0xFu],
             kFp4FloatLut[un >> 12]);
 
         for (int m = 0; m < n_valid; ++m) {
-          const float4 xm(
+          const float4 xm = float4(
               float(x_reg[m][0]),
               float(x_reg[m][1]),
               float(x_reg[m][2]),
@@ -1287,14 +1287,14 @@ template <typename T>
 
         const float ds = dsv41_decode_ue8m0(down_s[row_s]);
         const uint16_t dn = uint16_t((down_w[row_w] >> w_half_shift) & 0xFFFFu);
-        const float4 dw(
+        const float4 dw = float4(
             kFp4FloatLut[dn & 0xFu],
             kFp4FloatLut[(dn >> 4) & 0xFu],
             kFp4FloatLut[(dn >> 8) & 0xFu],
             kFp4FloatLut[dn >> 12]);
 
         for (int m = 0; m < n_valid; ++m) {
-          const float4 xm(
+          const float4 xm = float4(
               float(x_reg[m][0]),
               float(x_reg[m][1]),
               float(x_reg[m][2]),
