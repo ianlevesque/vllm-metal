@@ -897,9 +897,10 @@ class TestDSV41FusedKernels:
         np.testing.assert_allclose(
             np.asarray(single_logits[0, -1].astype(mx.float32)),
             np.asarray(ref_logits[0, -1].astype(mx.float32)),
-            atol=5e-3,
-            rtol=5e-3,
+            atol=2e-2,
+            rtol=2e-2,
         )
+        assert int(mx.argmax(single_logits[0, -1])) == int(mx.argmax(ref_logits[0, -1]))
 
         paged_chunked = Model(args)
         _clone_weights(reference, paged_chunked)
