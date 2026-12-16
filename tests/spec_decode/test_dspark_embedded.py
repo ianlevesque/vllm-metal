@@ -1228,3 +1228,81 @@ def test_resolve_sharded_top2_margin_tp2_matches_general_solver() -> None:
     assert got_win.tolist() == [11, 12, 13, 14, 105]
     assert np.allclose(np.asarray(got_margin), [1.5, 0.0, 0.0, 64.0, 0.75], atol=1e-6)
 
+
+def test_wave8_shared_slope_irls_stability_and_b4_verify_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_metal.v1.spec_decode.dspark_embedded import _OnlineAcceptanceEstimator
+
+    est = _OnlineAcceptanceEstimator(num_steps=5)
+    rng = np.random.default_rng(202612)
+    true_pos_probs = np.array([0.85, 0.72, 0.55, 0.25, 0.08], dtype=np.float64)
+
+    for step in range(500):
+        feats_row = rng.normal(loc=2.0, scale=1.5, size=(5,))
+        drafted = 5 if (step % 4 == 0) else 3
+        accepted = 0
+        for t in range(drafted):
+            p_t = float(np.clip(true_pos_probs[t] + 0.04 * feats_row[t], 0.02, 0.98))
+            if rng.random() < p_t:
+                accepted += 1
+            else:
+                break
+        est.observe(feats_row, accepted, drafted)
+        est.maybe_refit()
+
+    assert 0.0 <= est.slope <= est.MAX_SLOPE
+    assert np.all(np.isfinite(est.intercept))
+    assert np.all(np.abs(est.intercept) <= est.MAX_ABS_INTERCEPT)
+    # Tail positions with lower true survival must stay below pos 0 intercept (no phantom upward drift).
+    assert est.intercept[3] < est.intercept[0]
+    assert est.intercept[4] < est.intercept[1]
+    assert float(np.min(est._n)) > 0.0
+
+    probs = est.predict(np.array([[2.0, 2.0, 2.0, 2.0, 2.0]], dtype=np.float64))
+    assert probs.shape == (1, 5)
+    assert np.all((probs > 0.0) & (probs < 1.0))
+
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_ROW_COST", "0.015")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C1_SCALE", "1.0")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", "0.05")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4", "16")
+
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=79)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    probs_b4 = np.array(
+        [
+            [0.98, 0.96, 0.95, 0.94, 0.92],
+            [0.80, 0.72, 0.62, 0.50, 0.40],
+            [0.78, 0.70, 0.60, 0.48, 0.38],
+            [0.76, 0.68, 0.58, 0.45, 0.35],
+        ],
+        dtype=np.float64,
+    )
+    counts = proposer._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"], probs_b4, [5, 5, 5, 5]
+    )
+    assert len(counts) == 4
+    assert 4 + sum(counts) <= 16
+    assert counts[0] >= 4
+

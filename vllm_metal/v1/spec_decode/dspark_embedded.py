@@ -126,23 +126,22 @@ _ONLINE_COST_MAX_RC = 0.50
 
 
 class _OnlineAcceptanceEstimator:
-    """Margin-augmented damped IRLS estimator for conditional draft acceptance."""
+    """Margin-augmented shared-slope Schur-complement damped IRLS estimator."""
 
     REFIT_INTERVAL = 100
     DAMPING_OBSERVATIONS = 50.0
     L2 = 1e-3
     INFO_RETENTION = 0.75
-    PRIOR_CURVATURE = 40.0
+    WARM_PRIOR_CURVATURE = 40.0
+    WARM_PRIOR_COUNTS = 200.0
     MAX_STEP = 1.0
     MAX_SLOPE = 4.0
     MAX_ABS_INTERCEPT = 8.0
 
     def __init__(self, num_steps: int) -> None:
         self.num_steps = max(1, int(num_steps))
-        self.warm_slope = np.full(
-            self.num_steps, _WARM_MARGIN_CONFIDENCE_SLOPE, dtype=np.float64
-        )
-        self.warm_intercept = np.array(
+        self.slope = float(_WARM_MARGIN_CONFIDENCE_SLOPE)
+        self.intercept = np.array(
             [
                 _WARM_MARGIN_CONFIDENCE_INTERCEPTS[
                     min(t, len(_WARM_MARGIN_CONFIDENCE_INTERCEPTS) - 1)
@@ -151,14 +150,16 @@ class _OnlineAcceptanceEstimator:
             ],
             dtype=np.float64,
         )
-        self.slope = self.warm_slope.copy()
-        self.intercept = self.warm_intercept.copy()
-        self._i00 = np.zeros(self.num_steps, dtype=np.float64)
-        self._i01 = np.zeros(self.num_steps, dtype=np.float64)
-        self._i11 = np.zeros(self.num_steps, dtype=np.float64)
+        self._info_a = np.full(
+            self.num_steps,
+            (self.WARM_PRIOR_CURVATURE * 4.0) / self.num_steps,
+            dtype=np.float64,
+        )
+        self._info_b = np.zeros(self.num_steps, dtype=np.float64)
+        self._info_c = np.full(self.num_steps, self.WARM_PRIOR_CURVATURE, dtype=np.float64)
         self._g0 = np.zeros(self.num_steps, dtype=np.float64)
         self._g1 = np.zeros(self.num_steps, dtype=np.float64)
-        self._n = np.zeros(self.num_steps, dtype=np.float64)
+        self._n = np.full(self.num_steps, self.WARM_PRIOR_COUNTS, dtype=np.float64)
         self._steps_since_refit = 0
 
     @staticmethod
@@ -176,9 +177,7 @@ class _OnlineAcceptanceEstimator:
         return np.clip(raw, -_MAX_LOG_ODDS, _MAX_LOG_ODDS)
 
     def predict(self, features: np.ndarray) -> np.ndarray:
-        z = self.intercept[None, : features.shape[1]] + (
-            self.slope[None, : features.shape[1]] * features
-        )
+        z = self.intercept[None, : features.shape[1]] + (self.slope * features)
         z = np.clip(z, -_MAX_LOG_ODDS, _MAX_LOG_ODDS)
         return 1.0 / (1.0 + np.exp(-z))
 
@@ -187,15 +186,15 @@ class _OnlineAcceptanceEstimator:
         for t in range(tested):
             x = float(features_row[t])
             y = 1.0 if t < accepted_count else 0.0
-            z = float(np.clip(self.intercept[t] + self.slope[t] * x, -_MAX_LOG_ODDS, _MAX_LOG_ODDS))
+            z = float(np.clip(self.intercept[t] + self.slope * x, -_MAX_LOG_ODDS, _MAX_LOG_ODDS))
             p = 1.0 / (1.0 + float(np.exp(-z)))
-            w = max(p * (1.0 - p), 1e-4)
-            self._i00[t] += w
-            self._i01[t] += w * x
-            self._i11[t] += w * x * x
+            w = p * (1.0 - p)
+            self._info_a[t] += w * x * x
+            self._info_b[t] += w * x
+            self._info_c[t] += w
             r = y - p
-            self._g0[t] += r
-            self._g1[t] += r * x
+            self._g0[t] += r * x
+            self._g1[t] += r
             self._n[t] += 1.0
 
     def maybe_refit(self) -> None:
@@ -203,33 +202,45 @@ class _OnlineAcceptanceEstimator:
         if self._steps_since_refit < self.REFIT_INTERVAL:
             return
         self._steps_since_refit = 0
-        for t in range(self.num_steps):
-            n = self._n[t]
-            if n <= 0.0:
-                continue
-            damp = n / (n + self.DAMPING_OBSERVATIONS)
-            h00 = self._i00[t] + self.PRIOR_CURVATURE + self.L2
-            h01 = self._i01[t]
-            h11 = self._i11[t] + self.PRIOR_CURVATURE + self.L2
-            det = h00 * h11 - h01 * h01
-            if det <= 1e-12:
-                continue
-            g0 = self._g0[t] - self.PRIOR_CURVATURE * (self.intercept[t] - self.warm_intercept[t])
-            g1 = self._g1[t] - self.PRIOR_CURVATURE * (self.slope[t] - self.warm_slope[t])
-            di = damp * (h11 * g0 - h01 * g1) / det
-            ds = damp * (-h01 * g0 + h00 * g1) / det
-            di = float(np.clip(di, -self.MAX_STEP, self.MAX_STEP))
-            ds = float(np.clip(ds, -self.MAX_STEP, self.MAX_STEP))
-            self.intercept[t] = float(
-                np.clip(self.intercept[t] + di, -self.MAX_ABS_INTERCEPT, self.MAX_ABS_INTERCEPT)
-            )
-            self.slope[t] = float(np.clip(self.slope[t] + ds, 0.0, self.MAX_SLOPE))
-            self._i00[t] *= self.INFO_RETENTION
-            self._i01[t] *= self.INFO_RETENTION
-            self._i11[t] *= self.INFO_RETENTION
-            self._g0[t] = 0.0
-            self._g1[t] = 0.0
-            self._n[t] *= self.INFO_RETENTION
+        a_k = self._info_a
+        b_k = self._info_b
+        c_k = self._info_c + self.L2
+        a = float(a_k.sum()) + self.L2
+        g0 = float(self._g0.sum())
+        g1_k = self._g1
+        n = self._n
+
+        shrink = b_k * b_k / c_k
+        coupling = b_k * g1_k / c_k
+        denom = a - float(shrink.sum())
+        step_w = (g0 - float(coupling.sum())) / denom if denom > 1e-12 else 0.0
+        total_n = float(n.sum())
+        if total_n > 0.0:
+            step_w *= total_n / (total_n + self.DAMPING_OBSERVATIONS)
+        else:
+            step_w = 0.0
+        if not np.isfinite(step_w) or (self.slope + step_w < 0.0):
+            step_w = 0.0
+        step_w = float(np.clip(step_w, -self.MAX_STEP, self.MAX_STEP))
+        new_w = min(self.slope + step_w, self.MAX_SLOPE)
+
+        step_bias = ((g1_k - b_k * step_w) / c_k) * np.where(
+            n > 0.0, n / (n + self.DAMPING_OBSERVATIONS), 0.0
+        )
+        step_bias = np.where(np.isfinite(step_bias), step_bias, 0.0)
+        step_bias = np.clip(step_bias, -self.MAX_STEP, self.MAX_STEP)
+        new_bias = np.clip(
+            self.intercept + step_bias, -self.MAX_ABS_INTERCEPT, self.MAX_ABS_INTERCEPT
+        )
+
+        self.slope = float(new_w)
+        self.intercept = new_bias
+        self._info_a *= self.INFO_RETENTION
+        self._info_b *= self.INFO_RETENTION
+        self._info_c *= self.INFO_RETENTION
+        self._g0.fill(0.0)
+        self._g1.fill(0.0)
+        self._n *= self.INFO_RETENTION
 
 
 class _CopyDrafter:
@@ -564,6 +575,9 @@ class DSparkEmbeddedProposer:
         )
         self.max_draft_b2 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B2", "0"))
         self.max_draft_b4 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0"))
+        self.max_verify_rows_b4 = int(
+            os.environ.get("VLLM_METAL_ADAPTIVE_MAX_VERIFY_ROWS_B4", "0")
+        )
         sharding_group = getattr(mtp, "sharding_group", None)
         is_distributed = sharding_group is not None and sharding_group.size() > 1
         use_online = (
@@ -602,6 +616,85 @@ class DSparkEmbeddedProposer:
         self._bt_decode_cache: dict[
             int, tuple[tuple[tuple[int, ...], ...], mx.array]
         ] = {}
+        self._mtp_layer_specs: tuple[Any, ...] | None = None
+
+    def _build_mtp_layer_specs(self) -> tuple[Any, ...]:
+        from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchLinear
+
+        specs = []
+        for m, layer in enumerate(self.mtp.layers):
+            attn = layer.self_attn
+            o_a = attn.o_a_proj
+            use_grouped_oa = (
+                isinstance(o_a, (QuantizedSwitchLinear, SwitchLinear))
+                and "bias" not in o_a
+            )
+            oa_is_qswitch = isinstance(o_a, QuantizedSwitchLinear)
+            sinks_f32 = getattr(attn, "_sinks_f32", None)
+            if sinks_f32 is None:
+                sinks_f32 = attn.sinks.astype(mx.float32)
+            inv_rope_mscale = getattr(attn, "_inv_rope_mscale", None)
+            if inv_rope_mscale is None:
+                inv_rope_mscale = 1.0 / float(attn.rope.mscale)
+            oa_w = o_a["weight"] if use_grouped_oa else None
+            oa_s = o_a["scales"] if (use_grouped_oa and oa_is_qswitch) else None
+            oa_b = o_a.get("biases") if (use_grouped_oa and oa_is_qswitch) else None
+            oa_gs = o_a.group_size if (use_grouped_oa and oa_is_qswitch) else 0
+            oa_bits = o_a.bits if (use_grouped_oa and oa_is_qswitch) else 0
+            oa_mode = o_a.mode if (use_grouped_oa and oa_is_qswitch) else ""
+            oa_gscale = o_a.global_scale if (use_grouped_oa and oa_is_qswitch) else None
+            oa_wt = None if (not use_grouped_oa or oa_is_qswitch) else oa_w.swapaxes(-1, -2)
+            specs.append(
+                (
+                    m,
+                    layer,
+                    attn,
+                    getattr(attn, "_q_a_kv_fused", None),
+                    attn.q_a_norm,
+                    attn.q_b_proj,
+                    attn.rope._freqs,
+                    float(attn.rope.mscale),
+                    float(inv_rope_mscale),
+                    attn.kv_norm.weight,
+                    float(attn.kv_norm.eps),
+                    int(attn.num_heads),
+                    int(attn.head_dim),
+                    int(attn.o_groups),
+                    float(attn.head_dim**-0.5),
+                    sinks_f32,
+                    use_grouped_oa,
+                    oa_is_qswitch,
+                    oa_w,
+                    oa_s,
+                    oa_b,
+                    oa_gs,
+                    oa_bits,
+                    oa_mode,
+                    oa_gscale,
+                    oa_wt,
+                    attn.o_b_proj,
+                    attn.sharding_group,
+                    attn.sharding_group is not None and attn.sharding_group.size() > 1,
+                    layer.attn_hc,
+                    layer.attn_hc.fn,
+                    layer.attn_hc.scale,
+                    layer.attn_hc.base,
+                    float(layer.attn_hc.hc_eps),
+                    int(layer.attn_hc.iters),
+                    layer.input_layernorm.weight,
+                    float(layer.input_layernorm.eps),
+                    layer.ffn_hc,
+                    layer.ffn_hc.fn,
+                    layer.ffn_hc.scale,
+                    layer.ffn_hc.base,
+                    float(layer.ffn_hc.hc_eps),
+                    int(layer.ffn_hc.iters),
+                    layer.post_attention_layernorm.weight,
+                    float(layer.post_attention_layernorm.eps),
+                    layer.mlp,
+                )
+            )
+        return tuple(specs)
 
     def target_capture(self, model: Any) -> DSV41AuxCapture:
         return DSV41AuxCapture(model)
@@ -665,6 +758,7 @@ class DSparkEmbeddedProposer:
         self.mtp_views = storage.views(
             [storage.tensors[name][:, 0] for name in self.layer_names]
         )
+        self._mtp_layer_specs = self._build_mtp_layer_specs()
         if (
             self.mtp_views
             and int(self.mtp.args.head_dim) == 512
@@ -798,6 +892,9 @@ class DSparkEmbeddedProposer:
 
         candidates.sort(key=lambda item: item[0], reverse=True)
         total_avail = len(candidates)
+        max_verify_b4 = int(getattr(self, "max_verify_rows_b4", 0))
+        if b >= 4 and max_verify_b4 > b:
+            total_avail = min(total_avail, max_verify_b4 - b)
         c1_scale = getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
         online_cost = getattr(self, "_online_cost", None)
         eff_row_cost = (
@@ -1315,52 +1412,102 @@ class DSparkEmbeddedProposer:
             and streams.dtype in (mx.bfloat16, mx.float16)
         )
         pending_prev: tuple[mx.array, mx.array, mx.array] | None = None
+        layer_specs = getattr(self, "_mtp_layer_specs", None)
+        if layer_specs is None:
+            layer_specs = self._build_mtp_layer_specs()
+            self._mtp_layer_specs = layer_specs
+        fake_fp8_ok = hasattr(ops, "dsv41_kv_norm_rope_fake_fp8")
 
-        for m, layer in enumerate(self.mtp.layers):
+        for (
+            m,
+            _layer,
+            attn,
+            fused_qk,
+            q_a_norm,
+            q_b_proj,
+            rope_freqs,
+            rope_mscale,
+            inv_rope_mscale,
+            kv_norm_w,
+            kv_norm_eps,
+            attn_num_heads,
+            attn_head_dim,
+            attn_o_groups,
+            attn_head_scale,
+            sinks_f32,
+            use_grouped_oa,
+            oa_is_qswitch,
+            oa_w,
+            oa_s,
+            oa_b,
+            oa_gs,
+            oa_bits,
+            oa_mode,
+            oa_gscale,
+            oa_wt,
+            o_b_proj,
+            sharding_group,
+            is_sharded,
+            attn_hc,
+            attn_fn,
+            attn_scale,
+            attn_base,
+            attn_hc_eps,
+            attn_iters,
+            in_ln_w,
+            in_ln_eps,
+            ffn_hc,
+            ffn_fn,
+            ffn_scale,
+            ffn_base,
+            ffn_hc_eps,
+            ffn_iters,
+            post_ln_w,
+            post_ln_eps,
+            mlp,
+        ) in layer_specs:
             if use_fused_hc:
                 if pending_prev is not None:
                     px, pp, pc = pending_prev
                     hc1 = ops.dsv41_hc_fused(
                         streams,
                         pre_mix,
-                        layer.attn_hc.fn,
-                        layer.attn_hc.scale,
-                        layer.attn_hc.base,
-                        layer.input_layernorm.weight,
+                        attn_fn,
+                        attn_scale,
+                        attn_base,
+                        in_ln_w,
                         prev_x=px,
                         prev_post=pp,
                         prev_comb=pc,
-                        hc_eps=float(layer.attn_hc.hc_eps),
-                        norm_eps=float(layer.input_layernorm.eps),
-                        iters=int(layer.attn_hc.iters),
+                        hc_eps=attn_hc_eps,
+                        norm_eps=in_ln_eps,
+                        iters=attn_iters,
                         capture_aux=False,
                     )
                 else:
                     hc1 = ops.dsv41_hc_fused(
                         streams,
                         pre_mix,
-                        layer.attn_hc.fn,
-                        layer.attn_hc.scale,
-                        layer.attn_hc.base,
-                        layer.input_layernorm.weight,
-                        hc_eps=float(layer.attn_hc.hc_eps),
-                        norm_eps=float(layer.input_layernorm.eps),
-                        iters=int(layer.attn_hc.iters),
+                        attn_fn,
+                        attn_scale,
+                        attn_base,
+                        in_ln_w,
+                        hc_eps=attn_hc_eps,
+                        norm_eps=in_ln_eps,
+                        iters=attn_iters,
                         capture_aux=False,
                     )
                 streams, x, attn_pre, attn_post, attn_comb = hc1[:5]
                 pending_prev = None
             else:
-                attn_pre, attn_post, attn_comb = layer.attn_hc(streams)
+                attn_pre, attn_post, attn_comb = attn_hc(streams)
                 x = hc_collapse_rmsnorm(
                     streams,
                     pre_mix,
-                    layer.input_layernorm.weight,
-                    eps=layer.input_layernorm.eps,
+                    in_ln_w,
+                    eps=in_ln_eps,
                 )
-            attn = layer.self_attn
 
-            fused_qk = getattr(attn, "_q_a_kv_fused", None)
             if fused_qk is not None:
                 x_2d = x.reshape(b * block_size, -1)
                 qkv = mx.quantized_matmul(
@@ -1376,60 +1523,48 @@ class DSparkEmbeddedProposer:
                 kv_raw = qkv[:, attn.q_lora_rank :]
             else:
                 q_raw = attn.q_a_proj(x).reshape(b * block_size, attn.q_lora_rank)
-                kv_raw = attn.kv_proj(x).reshape(b * block_size, attn.head_dim)
+                kv_raw = attn.kv_proj(x).reshape(b * block_size, attn_head_dim)
 
-            q_res = attn.q_a_norm(q_raw)
-            q_flat = attn.q_b_proj(q_res).reshape(
-                b * block_size, attn.num_heads, attn.head_dim
-            )
+            q_res = q_a_norm(q_raw)
+            q_flat = q_b_proj(q_res).reshape(b * block_size, attn_num_heads, attn_head_dim)
             q_in = q_flat if q_flat.dtype == self.dtype else q_flat.astype(self.dtype)
             q_roped = ops.dsv41_paged_rope(
                 q_in,
                 pos_flat,
-                attn.rope._freqs,
+                rope_freqs,
                 scale=1.0,
-                mscale=float(attn.rope.mscale),
+                mscale=rope_mscale,
                 inverse=False,
             )
 
-            if attn.head_dim == 512 and hasattr(ops, "dsv41_kv_norm_rope_fake_fp8"):
+            if attn_head_dim == 512 and fake_fp8_ok:
                 kv_in = kv_raw if kv_raw.dtype == self.dtype else kv_raw.astype(self.dtype)
                 draft_kv = ops.dsv41_kv_norm_rope_fake_fp8(
                     kv_in,
-                    attn.kv_norm.weight,
+                    kv_norm_w,
                     pos_flat,
-                    attn.rope._freqs,
-                    float(attn.kv_norm.eps),
+                    rope_freqs,
+                    kv_norm_eps,
                     1.0,
-                    float(attn.rope.mscale),
+                    rope_mscale,
                 )
             else:
-                kv_flat = attn.kv_norm(kv_raw).reshape(b * block_size, 1, attn.head_dim)
+                kv_flat = attn.kv_norm(kv_raw).reshape(b * block_size, 1, attn_head_dim)
                 kv_roped = ops.dsv41_paged_rope(
                     kv_flat if kv_flat.dtype == self.dtype else kv_flat.astype(self.dtype),
                     pos_flat,
-                    attn.rope._freqs,
+                    rope_freqs,
                     scale=1.0,
-                    mscale=float(attn.rope.mscale),
+                    mscale=rope_mscale,
                     inverse=False,
-                ).reshape(b, block_size, attn.head_dim)
+                ).reshape(b, block_size, attn_head_dim)
                 draft_kv = _fake_quant_fp8(kv_roped, 32).reshape(
-                    b * block_size, attn.head_dim
+                    b * block_size, attn_head_dim
                 )
                 if draft_kv.dtype != self.dtype:
                     draft_kv = draft_kv.astype(self.dtype)
 
             win_bt = bt_by_group[self._group_by_layer[m]]
-            sinks_f32 = getattr(attn, "_sinks_f32", None)
-            if sinks_f32 is None:
-                sinks_f32 = attn.sinks.astype(mx.float32)
-            inv_rope_mscale = getattr(attn, "_inv_rope_mscale", None)
-            if inv_rope_mscale is None:
-                inv_rope_mscale = 1.0 / float(attn.rope.mscale)
-            use_grouped_oa = (
-                isinstance(attn.o_a_proj, (QuantizedSwitchLinear, SwitchLinear))
-                and "bias" not in attn.o_a_proj
-            )
             out_flat = ops.dsv41_paged_mtp_draft_mla(
                 q_roped,
                 draft_kv,
@@ -1439,56 +1574,55 @@ class DSparkEmbeddedProposer:
                 ctx_lens_mx,
                 block_size,
                 self.sliding_window,
-                attn.head_dim**-0.5,
-                rope_freqs=attn.rope._freqs,
+                attn_head_scale,
+                rope_freqs=rope_freqs,
                 rope_scale=1.0,
                 rope_inv_mscale=inv_rope_mscale,
                 replay_starts=replay_mx,
-                out_groups=attn.o_groups if use_grouped_oa else 0,
+                out_groups=attn_o_groups if use_grouped_oa else 0,
             )
             if use_grouped_oa:
-                o_a = attn.o_a_proj
-                if isinstance(o_a, QuantizedSwitchLinear):
+                if oa_is_qswitch:
                     out_g = mx.quantized_matmul(
                         out_flat,
-                        o_a["weight"],
-                        o_a["scales"],
-                        o_a.get("biases"),
+                        oa_w,
+                        oa_s,
+                        oa_b,
                         transpose=True,
-                        group_size=o_a.group_size,
-                        bits=o_a.bits,
-                        mode=o_a.mode,
-                        global_scale=o_a.global_scale,
+                        group_size=oa_gs,
+                        bits=oa_bits,
+                        mode=oa_mode,
+                        global_scale=oa_gscale,
                     ).swapaxes(0, 1)
                 else:
-                    out_g = (out_flat @ o_a["weight"].swapaxes(-1, -2)).swapaxes(0, 1)
+                    out_g = (out_flat @ oa_wt).swapaxes(0, 1)
             else:
                 out_g = apply_o_a_proj(
                     attn.o_a_proj,
-                    out_flat.reshape(b * block_size, attn.o_groups, -1),
+                    out_flat.reshape(b * block_size, attn_o_groups, -1),
                     attn._group_ids,
                 )
-            h = attn.o_b_proj(out_g.reshape(b, block_size, -1))
-            if attn.sharding_group is not None and attn.sharding_group.size() > 1:
-                h = mx.distributed.all_sum(h, group=attn.sharding_group)
+            h = o_b_proj(out_g.reshape(b, block_size, -1))
+            if is_sharded:
+                h = mx.distributed.all_sum(h, group=sharding_group)
             if use_fused_hc:
                 hc2 = ops.dsv41_hc_fused(
                     streams,
                     attn_pre,
-                    layer.ffn_hc.fn,
-                    layer.ffn_hc.scale,
-                    layer.ffn_hc.base,
-                    layer.post_attention_layernorm.weight,
+                    ffn_fn,
+                    ffn_scale,
+                    ffn_base,
+                    post_ln_w,
                     prev_x=h,
                     prev_post=attn_post,
                     prev_comb=attn_comb,
-                    hc_eps=float(layer.ffn_hc.hc_eps),
-                    norm_eps=float(layer.post_attention_layernorm.eps),
-                    iters=int(layer.ffn_hc.iters),
+                    hc_eps=ffn_hc_eps,
+                    norm_eps=post_ln_eps,
+                    iters=ffn_iters,
                     capture_aux=False,
                 )
                 streams, h_mlp_in, ffn_pre, ffn_post, ffn_comb = hc2[:5]
-                h_mlp = layer.mlp(h_mlp_in, input_ids=None)
+                h_mlp = mlp(h_mlp_in, input_ids=None)
                 pending_prev = (h_mlp, ffn_post, ffn_comb)
                 pre_mix = ffn_pre
                 if m == 0:
@@ -1496,13 +1630,13 @@ class DSparkEmbeddedProposer:
             else:
                 streams = _expand(h, streams, attn_post, attn_comb)
 
-                ffn_pre, ffn_post, ffn_comb = layer.ffn_hc(streams)
-                h = layer.mlp(
+                ffn_pre, ffn_post, ffn_comb = ffn_hc(streams)
+                h = mlp(
                     hc_collapse_rmsnorm(
                         streams,
                         attn_pre,
-                        layer.post_attention_layernorm.weight,
-                        eps=layer.post_attention_layernorm.eps,
+                        post_ln_w,
+                        eps=post_ln_eps,
                     ),
                     input_ids=None,
                 )

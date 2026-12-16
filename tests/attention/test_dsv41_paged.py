@@ -1595,3 +1595,85 @@ class TestDSV41FusedKernels:
                     np.asarray(got_fp8.astype(mx.float32)),
                     np.asarray(ref_fp8.astype(mx.float32)),
                 )
+
+    def test_wave8_indexer_short_circuit_and_candidate_pruning_parity(self) -> None:
+        args = _make_tiny_args(with_engram=False)
+        args.sliding_window = 64
+        args.index_topk = 12
+        args.candidate_topk_blocks = 4
+        args.candidate_block_size = 4  # threshold = 16
+
+        reference = Model(args)
+        _init_weights(reference, seed=71)
+        paged = Model(args)
+        _clone_weights(reference, paged)
+        runtime = _build_runtime(paged, block_size=16, max_len=128, num_blocks=64)
+
+        tokens = [int((i * 11 + 5) % 60) + 1 for i in range(22)]
+        bt = _alloc_tables(runtime, 0, 32)
+        ref_cache = reference.make_cache()
+
+        # Phase 1: prefill [0..4) + decode at pos=4 -> max_entries <= 5 <= index_topk=12.
+        # Every indexer layer must short-circuit without calling q_b_proj.
+        allow_indexer = False
+        for layer_idx in args.index_source_layer_ids:
+            indexer = paged.model._inner.layers[layer_idx].self_attn._indexer
+            orig_qb = indexer.q_b_proj
+
+            def _guarded_qb(inp, _orig=orig_qb):
+                if not allow_indexer:
+                    raise AssertionError("indexer q_b_proj should short-circuit when max_entries <= index_topk")
+                return _orig(inp)
+
+            indexer.q_b_proj = _guarded_qb
+
+        ref_p0 = reference(mx.array([tokens[:4]], dtype=mx.int32), cache=ref_cache)
+        ref_d0 = reference(mx.array([tokens[4:5]], dtype=mx.int32), cache=ref_cache)
+        mx.eval(ref_p0, ref_d0)
+
+        got_p0 = _run_step(paged, runtime, prefill_reqs=[("r0", tokens[:4], bt, 0)])
+        got_d0 = _run_step(paged, runtime, decode_reqs=[("r0", tokens[4:5], bt, 4, 1)])
+        np.testing.assert_allclose(
+            np.asarray(got_p0[0].astype(mx.float32)),
+            np.asarray(ref_p0[0].astype(mx.float32)),
+            atol=5e-3,
+            rtol=5e-3,
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_d0[0].astype(mx.float32)),
+            np.asarray(ref_d0[0].astype(mx.float32)),
+            atol=5e-3,
+            rtol=5e-3,
+        )
+
+        # Phase 2: extend [5..14) -> max_entries=14 (12 < 14 <= 16): skips candidate pruning at L3,
+        # short-circuits L1 (max_entries=7 <= 12).
+        allow_indexer = True
+        ref_p1 = reference(mx.array([tokens[5:14]], dtype=mx.int32), cache=ref_cache)
+        got_p1 = _run_step(paged, runtime, prefill_reqs=[("r0", tokens[5:14], bt, 5)])
+        mx.eval(ref_p1)
+        np.testing.assert_allclose(
+            np.asarray(got_p1[0].astype(mx.float32)),
+            np.asarray(ref_p1[0].astype(mx.float32)),
+            atol=5e-3,
+            rtol=5e-3,
+        )
+
+        # Phase 3: extend [14..22) -> max_entries=22 > 16: candidate pruning active at L3.
+        ref_p2 = reference(mx.array([tokens[14:21]], dtype=mx.int32), cache=ref_cache)
+        ref_d2 = reference(mx.array([tokens[21:22]], dtype=mx.int32), cache=ref_cache)
+        got_p2 = _run_step(paged, runtime, prefill_reqs=[("r0", tokens[14:21], bt, 14)])
+        got_d2 = _run_step(paged, runtime, decode_reqs=[("r0", tokens[21:22], bt, 21, 1)])
+        mx.eval(ref_p2, ref_d2)
+        np.testing.assert_allclose(
+            np.asarray(got_p2[0].astype(mx.float32)),
+            np.asarray(ref_p2[0].astype(mx.float32)),
+            atol=5e-3,
+            rtol=5e-3,
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_d2[0].astype(mx.float32)),
+            np.asarray(ref_d2[0].astype(mx.float32)),
+            atol=5e-3,
+            rtol=5e-3,
+        )

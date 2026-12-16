@@ -208,14 +208,54 @@ class _PagedTextModel(nn.Module):
         dict.update(self, inner)
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "runtime", runtime)
-        raw_layers = os.environ.get("VLLM_METAL_DSV41_ASYNC_EVAL_LAYERS", "2,12,24").strip()
+        raw_layers = os.environ.get("VLLM_METAL_DSV41_ASYNC_EVAL_LAYERS", "8").strip()
         if raw_layers.lower() in ("", "off", "none"):
             async_layers: frozenset[int] = frozenset()
         else:
             async_layers = frozenset(
                 int(tok.strip()) for tok in raw_layers.split(",") if tok.strip()
             )
+        layer_specs = []
+        for layer in inner.pipeline_layers:
+            attn_hc = getattr(layer, "attn_hc", None)
+            ffn_hc = getattr(layer, "ffn_hc", None)
+            in_ln = getattr(layer, "input_layernorm", None)
+            post_ln = getattr(layer, "post_attention_layernorm", None)
+            if (
+                attn_hc is None
+                or ffn_hc is None
+                or in_ln is None
+                or post_ln is None
+            ):
+                layer_specs = []
+                break
+            layer_specs.append(
+                (
+                    layer,
+                    int(layer.layer_idx),
+                    layer.engram,
+                    layer.self_attn,
+                    layer.mlp,
+                    attn_hc.fn,
+                    attn_hc.scale,
+                    attn_hc.base,
+                    in_ln.weight,
+                    float(attn_hc.hc_eps),
+                    float(in_ln.eps),
+                    int(attn_hc.iters),
+                    ffn_hc.fn,
+                    ffn_hc.scale,
+                    ffn_hc.base,
+                    post_ln.weight,
+                    float(ffn_hc.hc_eps),
+                    float(post_ln.eps),
+                    int(ffn_hc.iters),
+                )
+            )
         object.__setattr__(self, "_decode_async_layers", async_layers)
+        object.__setattr__(self, "_layer_specs", tuple(layer_specs))
+        object.__setattr__(self, "_pre_mix_cache", {})
+        object.__setattr__(self, "_dummy_win_cache", {})
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -248,11 +288,31 @@ class _PagedTextModel(nn.Module):
         k_mod, _, _ = _dsv41_mlx_modules()
 
         inner._last_dspark_ced_skipped = False
+        hc_mult = int(args.hc_mult)
         streams = mx.broadcast_to(
-            h[:, :, None, :], (batch, length, args.hc_mult, args.hidden_size)
+            h[:, :, None, :], (batch, length, hc_mult, args.hidden_size)
         )
-        pre_mix = mx.zeros((batch, length, args.hc_mult), dtype=mx.float32)
-        pre_mix[..., 0] = 1.0
+        if length <= 80:
+            pm_key = (batch, length)
+            pre_mix = self._pre_mix_cache.get(pm_key)
+            if pre_mix is None:
+                pre_mix = mx.zeros((batch, length, hc_mult), dtype=mx.float32)
+                pre_mix[..., 0] = 1.0
+                mx.eval(pre_mix)
+                if len(self._pre_mix_cache) > 128:
+                    self._pre_mix_cache.clear()
+                self._pre_mix_cache[pm_key] = pre_mix
+            dummy_window_idx = self._dummy_win_cache.get(pm_key)
+            if dummy_window_idx is None:
+                dummy_window_idx = mx.zeros((batch, length, 0), dtype=mx.int32)
+                mx.eval(dummy_window_idx)
+                if len(self._dummy_win_cache) > 128:
+                    self._dummy_win_cache.clear()
+                self._dummy_win_cache[pm_key] = dummy_window_idx
+        else:
+            pre_mix = mx.zeros((batch, length, hc_mult), dtype=mx.float32)
+            pre_mix[..., 0] = 1.0
+            dummy_window_idx = mx.zeros((batch, length, 0), dtype=mx.int32)
 
         step_cache = _PagedStepCache(
             engram_cu_seqlens=runtime._step_engram_cu_seqlens,
@@ -262,7 +322,6 @@ class _PagedTextModel(nn.Module):
         capture_aux = capture_dspark_aux or inner._capture_dspark_aux_override
         target_aux = set(args.dspark_target_layer_ids) if capture_aux else set()
         captured_aux: list[mx.array] = []
-        dummy_window_idx = mx.zeros((batch, length, 0), dtype=mx.int32)
 
         ctx = runtime.context
         engram_ids = tuple(getattr(args, "engram_layer_ids", ()))
@@ -277,8 +336,10 @@ class _PagedTextModel(nn.Module):
             mx.array(keep_rows_np, dtype=mx.int32) if ced_compact else None
         )
         active_inputs = inputs
+        layer_specs = self._layer_specs
         use_fused_hc = (
-            args.hc_mult == 4
+            bool(layer_specs)
+            and hc_mult == 4
             and args.hidden_size > 0
             and (args.hidden_size % 128) == 0
             and h.dtype in (mx.bfloat16, mx.float16)
@@ -296,102 +357,124 @@ class _PagedTextModel(nn.Module):
 
         runtime.exit_compacted_decoder()
         try:
-            for layer in inner.pipeline_layers:
-                if ced_start is not None and layer.layer_idx == ced_start and (
-                    ced_skip_all or ced_compact
-                ):
-                    _flush_pending()
-                    if (
-                        layer.engram is not None
-                        and inputs is not None
-                        and inner._engram_token_map is not None
-                    ):
-                        streams = layer.engram(
-                            streams,
-                            inputs,
-                            step_cache,
-                            token_map=inner._engram_token_map,
-                        )
-                    attn_wrapper = layer.self_attn
-                    if ced_skip_all:
-                        if (
-                            isinstance(attn_wrapper, _PagedAttention)
-                            and attn_wrapper.inner.is_kv_source
-                        ):
-                            normed = k_mod.hc_collapse_rmsnorm(
-                                streams,
-                                pre_mix,
-                                layer.input_layernorm.weight,
-                                eps=layer.input_layernorm.eps,
-                            )
-                            attn_wrapper._compress_and_write_full(normed[0], shared)
-                        inner._last_dspark_aux = []
-                        inner._last_dspark_ced_skipped = True
-                        return mx.zeros((batch, length, args.hidden_size), dtype=h.dtype)
-
-                    assert keep_idx_mx is not None and keep_rows_np is not None
-                    if isinstance(attn_wrapper, _PagedAttention) and attn_wrapper.inner.is_kv_source:
-                        h_comp_full = k_mod.hc_collapse_rmsnorm(
-                            streams,
-                            pre_mix,
-                            layer.input_layernorm.weight,
-                            eps=layer.input_layernorm.eps,
-                        )
-                        attn_wrapper._compress_and_write_full(h_comp_full[0], shared)
-                        shared.setdefault("_compress_done_layers", set()).add(layer.layer_idx)
-
-                    streams = streams[:, keep_idx_mx, :, :]
-                    pre_mix = pre_mix[:, keep_idx_mx, :]
-                    if inputs is not None:
-                        active_inputs = inputs[:, keep_idx_mx]
-                    k_len = int(keep_rows_np.size)
-                    dummy_window_idx = mx.zeros((batch, k_len, 0), dtype=mx.int32)
-                    runtime.enter_compacted_decoder(keep_rows_np)
-
-                if use_fused_hc:
-                    assert ops is not None
-                    if (
-                        layer.engram is not None
-                        and active_inputs is not None
-                        and inner._engram_token_map is not None
+            if use_fused_hc:
+                assert ops is not None
+                engram_map = inner._engram_token_map
+                norm_cls = k_mod.hc_collapse_rmsnorm
+                async_layers = self._decode_async_layers
+                for (
+                    _layer,
+                    layer_idx,
+                    engram,
+                    self_attn,
+                    mlp,
+                    attn_fn,
+                    attn_scale,
+                    attn_base,
+                    in_ln_w,
+                    attn_hc_eps,
+                    in_ln_eps,
+                    attn_iters,
+                    ffn_fn,
+                    ffn_scale,
+                    ffn_base,
+                    post_ln_w,
+                    ffn_hc_eps,
+                    post_ln_eps,
+                    ffn_iters,
+                ) in layer_specs:
+                    if ced_start is not None and layer_idx == ced_start and (
+                        ced_skip_all or ced_compact
                     ):
                         _flush_pending()
-                        streams = layer.engram(
+                        if (
+                            engram is not None
+                            and inputs is not None
+                            and engram_map is not None
+                        ):
+                            streams = engram(
+                                streams,
+                                inputs,
+                                step_cache,
+                                token_map=engram_map,
+                            )
+                        if ced_skip_all:
+                            if (
+                                isinstance(self_attn, _PagedAttention)
+                                and self_attn._is_kv_source
+                            ):
+                                normed = norm_cls(
+                                    streams,
+                                    pre_mix,
+                                    in_ln_w,
+                                    eps=in_ln_eps,
+                                )
+                                self_attn._compress_and_write_full(normed[0], shared)
+                            inner._last_dspark_aux = []
+                            inner._last_dspark_ced_skipped = True
+                            return mx.zeros((batch, length, args.hidden_size), dtype=h.dtype)
+
+                        assert keep_idx_mx is not None and keep_rows_np is not None
+                        if isinstance(self_attn, _PagedAttention) and self_attn._is_kv_source:
+                            h_comp_full = norm_cls(
+                                streams,
+                                pre_mix,
+                                in_ln_w,
+                                eps=in_ln_eps,
+                            )
+                            self_attn._compress_and_write_full(h_comp_full[0], shared)
+                            shared.setdefault("_compress_done_layers", set()).add(layer_idx)
+
+                        streams = streams[:, keep_idx_mx, :, :]
+                        pre_mix = pre_mix[:, keep_idx_mx, :]
+                        if inputs is not None:
+                            active_inputs = inputs[:, keep_idx_mx]
+                        k_len = int(keep_rows_np.size)
+                        dummy_window_idx = mx.zeros((batch, k_len, 0), dtype=mx.int32)
+                        runtime.enter_compacted_decoder(keep_rows_np)
+
+                    if (
+                        engram is not None
+                        and active_inputs is not None
+                        and engram_map is not None
+                    ):
+                        _flush_pending()
+                        streams = engram(
                             streams,
                             active_inputs,
                             step_cache,
-                            token_map=inner._engram_token_map,
+                            token_map=engram_map,
                         )
 
-                    want_aux = layer.layer_idx in target_aux
+                    want_aux = layer_idx in target_aux
                     if pending_prev is not None:
                         px, pp, pc = pending_prev
                         hc1 = ops.dsv41_hc_fused(
                             streams,
                             pre_mix,
-                            layer.attn_hc.fn,
-                            layer.attn_hc.scale,
-                            layer.attn_hc.base,
-                            layer.input_layernorm.weight,
+                            attn_fn,
+                            attn_scale,
+                            attn_base,
+                            in_ln_w,
                             prev_x=px,
                             prev_post=pp,
                             prev_comb=pc,
-                            hc_eps=float(layer.attn_hc.hc_eps),
-                            norm_eps=float(layer.input_layernorm.eps),
-                            iters=int(layer.attn_hc.iters),
+                            hc_eps=attn_hc_eps,
+                            norm_eps=in_ln_eps,
+                            iters=attn_iters,
                             capture_aux=want_aux,
                         )
                     else:
                         hc1 = ops.dsv41_hc_fused(
                             streams,
                             pre_mix,
-                            layer.attn_hc.fn,
-                            layer.attn_hc.scale,
-                            layer.attn_hc.base,
-                            layer.input_layernorm.weight,
-                            hc_eps=float(layer.attn_hc.hc_eps),
-                            norm_eps=float(layer.input_layernorm.eps),
-                            iters=int(layer.attn_hc.iters),
+                            attn_fn,
+                            attn_scale,
+                            attn_base,
+                            in_ln_w,
+                            hc_eps=attn_hc_eps,
+                            norm_eps=in_ln_eps,
+                            iters=attn_iters,
                             capture_aux=want_aux,
                         )
                     streams, h_attn_in, attn_pre, attn_post, attn_comb = hc1[:5]
@@ -399,7 +482,7 @@ class _PagedTextModel(nn.Module):
                     if want_aux:
                         captured_aux.append(hc1[5])
 
-                    h_attn = layer.self_attn(
+                    h_attn = self_attn(
                         h_attn_in,
                         start_pos=0,
                         window_idx=dummy_window_idx,
@@ -409,31 +492,82 @@ class _PagedTextModel(nn.Module):
                     hc2 = ops.dsv41_hc_fused(
                         streams,
                         attn_pre,
-                        layer.ffn_hc.fn,
-                        layer.ffn_hc.scale,
-                        layer.ffn_hc.base,
-                        layer.post_attention_layernorm.weight,
+                        ffn_fn,
+                        ffn_scale,
+                        ffn_base,
+                        post_ln_w,
                         prev_x=h_attn,
                         prev_post=attn_post,
                         prev_comb=attn_comb,
-                        hc_eps=float(layer.ffn_hc.hc_eps),
-                        norm_eps=float(layer.post_attention_layernorm.eps),
-                        iters=int(layer.ffn_hc.iters),
+                        hc_eps=ffn_hc_eps,
+                        norm_eps=post_ln_eps,
+                        iters=ffn_iters,
                         capture_aux=False,
                     )
                     streams, h_ffn_in, ffn_pre, ffn_post, ffn_comb = hc2[:5]
-                    h_ffn = layer.mlp(h_ffn_in, input_ids=active_inputs)
+                    h_ffn = mlp(h_ffn_in, input_ids=active_inputs)
                     pending_prev = (h_ffn, ffn_post, ffn_comb)
                     pre_mix = ffn_pre
                     if (
-                        int(streams.shape[1]) <= 80
+                        layer_idx in async_layers
                         and not ced_skip_all
-                        and layer.layer_idx in self._decode_async_layers
+                        and int(streams.shape[1]) <= 80
                     ):
                         mx.async_eval(streams, pre_mix, h_ffn, ffn_post, ffn_comb)
-                    elif int(streams.shape[1]) >= 1024 and (layer.layer_idx & 7) == 7:
+                    elif (layer_idx & 7) == 7 and int(streams.shape[1]) >= 1024:
                         mx.eval(streams, pre_mix, h_ffn, ffn_post, ffn_comb)
-                else:
+            else:
+                for layer in inner.pipeline_layers:
+                    if ced_start is not None and layer.layer_idx == ced_start and (
+                        ced_skip_all or ced_compact
+                    ):
+                        if (
+                            layer.engram is not None
+                            and inputs is not None
+                            and inner._engram_token_map is not None
+                        ):
+                            streams = layer.engram(
+                                streams,
+                                inputs,
+                                step_cache,
+                                token_map=inner._engram_token_map,
+                            )
+                        attn_wrapper = layer.self_attn
+                        if ced_skip_all:
+                            if (
+                                isinstance(attn_wrapper, _PagedAttention)
+                                and attn_wrapper._is_kv_source
+                            ):
+                                normed = k_mod.hc_collapse_rmsnorm(
+                                    streams,
+                                    pre_mix,
+                                    layer.input_layernorm.weight,
+                                    eps=layer.input_layernorm.eps,
+                                )
+                                attn_wrapper._compress_and_write_full(normed[0], shared)
+                            inner._last_dspark_aux = []
+                            inner._last_dspark_ced_skipped = True
+                            return mx.zeros((batch, length, args.hidden_size), dtype=h.dtype)
+
+                        assert keep_idx_mx is not None and keep_rows_np is not None
+                        if isinstance(attn_wrapper, _PagedAttention) and attn_wrapper._is_kv_source:
+                            h_comp_full = k_mod.hc_collapse_rmsnorm(
+                                streams,
+                                pre_mix,
+                                layer.input_layernorm.weight,
+                                eps=layer.input_layernorm.eps,
+                            )
+                            attn_wrapper._compress_and_write_full(h_comp_full[0], shared)
+                            shared.setdefault("_compress_done_layers", set()).add(layer.layer_idx)
+
+                        streams = streams[:, keep_idx_mx, :, :]
+                        pre_mix = pre_mix[:, keep_idx_mx, :]
+                        if inputs is not None:
+                            active_inputs = inputs[:, keep_idx_mx]
+                        k_len = int(keep_rows_np.size)
+                        dummy_window_idx = mx.zeros((batch, k_len, 0), dtype=mx.int32)
+                        runtime.enter_compacted_decoder(keep_rows_np)
+
                     streams, pre_mix = layer(
                         streams,
                         pre_mix,
@@ -552,6 +686,12 @@ class _PagedMoE(nn.Module):
 
         sharding_group = inner.sharding_group
         is_sharded = sharding_group is not None and sharding_group.size() > 1
+        gp_w = gp["weight"] if custom_mxfp4_ok else None
+        gp_s = gp["scales"] if custom_mxfp4_ok else None
+        up_w = up["weight"] if custom_mxfp4_ok else None
+        up_s = up["scales"] if custom_mxfp4_ok else None
+        dp_w = dp["weight"] if custom_mxfp4_ok else None
+        dp_s = dp["scales"] if custom_mxfp4_ok else None
 
         set_attr = object.__setattr__
         set_attr(self, "_inner_ref", inner)
@@ -559,6 +699,8 @@ class _PagedMoE(nn.Module):
         set_attr(self, "_l_mod", l_mod)
         set_attr(self, "_in_dim", in_dim)
         set_attr(self, "_gate", gate)
+        set_attr(self, "_gate_w", gate.weight)
+        set_attr(self, "_gate_bias", getattr(gate, "e_score_correction_bias", None))
         set_attr(self, "_router_ok", router_ok)
         set_attr(self, "_score_fn_id", score_fn_id)
         set_attr(self, "_bias_vl", bias_vl)
@@ -574,6 +716,12 @@ class _PagedMoE(nn.Module):
         set_attr(self, "_gp", gp)
         set_attr(self, "_up", up)
         set_attr(self, "_dp", dp)
+        set_attr(self, "_gp_w", gp_w)
+        set_attr(self, "_gp_s", gp_s)
+        set_attr(self, "_up_w", up_w)
+        set_attr(self, "_up_s", up_s)
+        set_attr(self, "_dp_w", dp_w)
+        set_attr(self, "_dp_s", dp_s)
         set_attr(self, "_num_experts", num_experts)
         set_attr(self, "_top_k", top_k)
         set_attr(self, "_limit", limit)
@@ -596,13 +744,12 @@ class _PagedMoE(nn.Module):
     def _route_gate(
         self, flat: mx.array, input_ids: mx.array | None
     ) -> tuple[mx.array, mx.array]:
-        gate = self._gate
         if self._router_ok and flat.dtype in (mx.bfloat16, mx.float16):
             has_vl = self._has_vl_cfg and input_ids is not None
             return self._ops.dsv41_router_gate_topk(
                 flat,
-                gate.weight,
-                gate.e_score_correction_bias,
+                self._gate_w,
+                self._gate_bias,
                 bias_vl=self._bias_vl if has_vl else None,
                 input_ids=input_ids.reshape(-1) if has_vl else None,
                 top_k=self._top_k,
@@ -612,7 +759,7 @@ class _PagedMoE(nn.Module):
                 norm_topk_prob=self._norm_topk_prob,
                 route_scale=self._route_scale,
             )
-        return gate(flat, input_ids=input_ids)
+        return self._gate(flat, input_ids=input_ids)
 
     def __call__(
         self, x: mx.array, input_ids: mx.array | None = None
@@ -658,16 +805,15 @@ class _PagedMoE(nn.Module):
         dn_tiles_x = self._dn_tiles_256 if use_dn_256 else self._dn_tiles_64
         dn_threads = 256 if use_dn_256 else 64
 
-        gp, up, dp = self._gp, self._up, self._dp
         c_exp, c_pairs, p_to_out, indirect_args = ops.dsv41_moe_group_routes_indirect(
             indices, self._num_experts, gu_tiles_x, dn_tiles_x
         )
         inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
             flat,
-            gp["weight"],
-            gp["scales"],
-            up["weight"],
-            up["scales"],
+            self._gp_w,
+            self._gp_s,
+            self._up_w,
+            self._up_s,
             c_exp,
             c_pairs,
             self._top_k,
@@ -676,8 +822,8 @@ class _PagedMoE(nn.Module):
         )
         expert_out = ops.dsv41_mxfp4_moe_down(
             inter,
-            dp["weight"],
-            dp["scales"],
+            self._dp_w,
+            self._dp_s,
             c_exp,
             c_pairs,
             indirect_args=indirect_args,
@@ -720,6 +866,17 @@ class _PagedAttention(nn.Module):
         sharding_group = inner.sharding_group
         is_sharded = sharding_group is not None and sharding_group.size() > 1
         ced_start = runtime.plan.ced_decoder_start
+        win_name = runtime.plan.window_name(layer_id)
+        groups_map = getattr(runtime, "_groups", {})
+        win_group = groups_map.get(win_name)
+        oa_w = o_a["weight"] if use_grouped_oa else None
+        oa_s = o_a["scales"] if (use_grouped_oa and oa_is_qswitch) else None
+        oa_b = o_a.get("biases") if (use_grouped_oa and oa_is_qswitch) else None
+        oa_gs = o_a.group_size if (use_grouped_oa and oa_is_qswitch) else 0
+        oa_bits = o_a.bits if (use_grouped_oa and oa_is_qswitch) else 0
+        oa_mode = o_a.mode if (use_grouped_oa and oa_is_qswitch) else ""
+        oa_gscale = o_a.global_scale if (use_grouped_oa and oa_is_qswitch) else None
+        oa_wt = None if (not use_grouped_oa or oa_is_qswitch) else oa_w.swapaxes(-1, -2)
 
         set_attr = object.__setattr__
         set_attr(self, "runtime", runtime)
@@ -727,6 +884,10 @@ class _PagedAttention(nn.Module):
         set_attr(self, "_ops", ops)
         set_attr(self, "_l_mod", l_mod)
         set_attr(self, "_fused_qk", getattr(inner, "_q_a_kv_fused", None))
+        set_attr(self, "_q_a_norm", inner.q_a_norm)
+        set_attr(self, "_q_b_proj", inner.q_b_proj)
+        set_attr(self, "_kv_norm_w", inner.kv_norm.weight)
+        set_attr(self, "_o_b_proj", inner.o_b_proj)
         set_attr(self, "_q_lora_rank", int(inner.q_lora_rank))
         set_attr(self, "_num_heads", int(inner.num_heads))
         set_attr(self, "_head_dim", int(inner.head_dim))
@@ -740,7 +901,9 @@ class _PagedAttention(nn.Module):
         set_attr(self, "_ratio", inner.ratio)
         set_attr(self, "_is_kv_source", bool(inner.is_kv_source))
         set_attr(self, "_is_index_source", bool(inner.is_index_source))
-        set_attr(self, "_win_name", runtime.plan.window_name(layer_id))
+        set_attr(self, "_indexer", getattr(inner, "indexer", None))
+        set_attr(self, "_win_name", win_name)
+        set_attr(self, "_win_group", win_group)
         set_attr(self, "_sliding_window", int(runtime.plan.sliding_window))
         set_attr(
             self,
@@ -749,6 +912,14 @@ class _PagedAttention(nn.Module):
         )
         set_attr(self, "_use_grouped_oa", use_grouped_oa)
         set_attr(self, "_oa_is_qswitch", oa_is_qswitch)
+        set_attr(self, "_oa_w", oa_w)
+        set_attr(self, "_oa_s", oa_s)
+        set_attr(self, "_oa_b", oa_b)
+        set_attr(self, "_oa_gs", oa_gs)
+        set_attr(self, "_oa_bits", oa_bits)
+        set_attr(self, "_oa_mode", oa_mode)
+        set_attr(self, "_oa_gscale", oa_gscale)
+        set_attr(self, "_oa_wt", oa_wt)
         set_attr(self, "_sharding_group", sharding_group)
         set_attr(self, "_is_sharded", is_sharded)
 
@@ -811,8 +982,8 @@ class _PagedAttention(nn.Module):
             q_raw = attn.q_a_proj(x_2d)
             kv_raw = attn.kv_proj(x_2d)
 
-        q_residual = attn.q_a_norm(q_raw)
-        q = attn.q_b_proj(q_residual).reshape(t_count, self._num_heads, self._head_dim)
+        q_residual = self._q_a_norm(q_raw)
+        q = self._q_b_proj(q_residual).reshape(t_count, self._num_heads, self._head_dim)
         q_in = q if q.dtype == runtime_dtype else q.astype(runtime_dtype)
         q = ops.dsv41_paged_rope(
             q_in,
@@ -823,13 +994,15 @@ class _PagedAttention(nn.Module):
             inverse=False,
         )
 
-        win_group = runtime._groups[self._win_name]
+        win_group = self._win_group
+        if win_group is None:
+            win_group = runtime._groups[self._win_name]
         win_slot_mapping, win_block_tables = runtime._group_meta(win_group)
         win_view = runtime.window_views[self.layer_id]
         kv_in = kv_raw if kv_raw.dtype == runtime_dtype else kv_raw.astype(runtime_dtype)
         updated_win = ops.dsv41_kv_norm_rope_write_window(
             kv_in,
-            attn.kv_norm.weight,
+            self._kv_norm_w,
             win_view,
             win_slot_mapping,
             query_pos,
@@ -888,28 +1061,27 @@ class _PagedAttention(nn.Module):
             out_groups=self._o_groups if self._use_grouped_oa else 0,
         )
         if self._use_grouped_oa:
-            o_a = attn.o_a_proj
             if self._oa_is_qswitch:
                 out_grouped = mx.quantized_matmul(
                     out,
-                    o_a["weight"],
-                    o_a["scales"],
-                    o_a.get("biases"),
+                    self._oa_w,
+                    self._oa_s,
+                    self._oa_b,
                     transpose=True,
-                    group_size=o_a.group_size,
-                    bits=o_a.bits,
-                    mode=o_a.mode,
-                    global_scale=o_a.global_scale,
+                    group_size=self._oa_gs,
+                    bits=self._oa_bits,
+                    mode=self._oa_mode,
+                    global_scale=self._oa_gscale,
                 ).swapaxes(0, 1)
             else:
-                out_grouped = (out @ o_a["weight"].swapaxes(-1, -2)).swapaxes(0, 1)
+                out_grouped = (out @ self._oa_wt).swapaxes(0, 1)
         else:
             out_grouped = self._l_mod.apply_o_a_proj(
                 attn.o_a_proj,
                 out.astype(x_2d.dtype).reshape(t_count, self._o_groups, -1),
                 attn._group_ids,
             )
-        result = attn.o_b_proj(out_grouped.reshape(1, t_count, -1))
+        result = self._o_b_proj(out_grouped.reshape(1, t_count, -1))
         if self._is_sharded:
             result = mx.distributed.all_sum(result, group=self._sharding_group)
         return result
@@ -1135,12 +1307,11 @@ class _PagedAttention(nn.Module):
         shared: dict[str, Any],
     ) -> None:
         del single_offset
-        attn = self._inner_ref
-        indexer = attn.indexer
+        indexer = self._indexer
         t_count = int(x_2d.shape[0])
         full_cache = shared.get("full_cache")
         full_bt = shared.get("full_block_tables")
-        max_entries = max_end_pos // attn.ratio
+        max_entries = max_end_pos // self._ratio
 
         if full_cache is None or full_bt is None or max_entries <= 0:
             shared["topk_idx"] = mx.zeros((t_count, 0), dtype=mx.int32)
@@ -1149,29 +1320,58 @@ class _PagedAttention(nn.Module):
                 shared["cand_block_size"] = 0
             return
 
-        ops = get_ops()
+        block = indexer.candidate_block_size
+        num_cand_blocks_total = (
+            (max_entries + block - 1) // block if block > 0 else 0
+        )
+        needs_candidate_pruning = (
+            indexer.is_candidate_source
+            and indexer.candidate_topk_blocks > 0
+            and num_cand_blocks_total > indexer.candidate_topk_blocks
+        )
+        if (
+            indexer.is_candidate_source
+            and indexer.candidate_topk_blocks > 0
+            and not needs_candidate_pruning
+        ):
+            shared["cand_blocks"] = None
+            shared["cand_block_size"] = 0
+
+        cand_blocks = shared.get("cand_blocks")
+        cand_block_size = int(shared.get("cand_block_size", 0))
+        has_pruned_candidates = (
+            not indexer.is_candidate_source
+            and cand_blocks is not None
+            and cand_block_size > 0
+        )
+        if (
+            max_entries <= indexer.index_topk
+            and not needs_candidate_pruning
+            and not has_pruned_candidates
+        ):
+            lens = ((query_pos + 1) // self._ratio)[:, None]
+            entries = mx.arange(max_entries, dtype=mx.int32)[None, :]
+            shared["topk_idx"] = mx.where(entries < lens, entries, -1)
+            return
+
+        ops = self._ops
         iq = indexer.q_b_proj(q_residual).reshape(
             t_count, indexer.num_heads, indexer.head_dim
         )
         iq = ops.dsv41_paged_rope(
             iq.astype(self.runtime.dtype),
             query_pos,
-            attn.rope._freqs,
+            self._rope_freqs,
             scale=1.0,
-            mscale=float(attn.rope.mscale),
+            mscale=self._rope_mscale,
             inverse=False,
         )
         weights = indexer.weights_proj(x_2d).astype(mx.float32) * (
             (indexer.num_heads**-0.5) * (indexer.head_dim**-0.5)
         )
 
-        cand_blocks = shared.get("cand_blocks")
-        cand_block_size = int(shared.get("cand_block_size", 0))
-        if (
-            not indexer.is_candidate_source
-            and cand_blocks is not None
-            and cand_block_size > 0
-        ):
+        if has_pruned_candidates:
+            assert cand_blocks is not None
             k_blocks = int(cand_blocks.shape[1])
             total_cand = k_blocks * cand_block_size
             k = min(indexer.index_topk, total_cand, max_entries)
@@ -1194,7 +1394,7 @@ class _PagedAttention(nn.Module):
                     req_ids_per_tok[lo:hi],
                     query_pos[lo:hi],
                     cand_blocks[lo:hi],
-                    attn.ratio,
+                    self._ratio,
                     cand_block_size,
                     max_entries,
                 )
@@ -1214,10 +1414,7 @@ class _PagedAttention(nn.Module):
             if (t_count > _INDEXER_SCORE_CHUNK_ROWS and max_entries > 4096)
             else t_count
         )
-        select_candidates = (
-            indexer.is_candidate_source and indexer.candidate_topk_blocks > 0
-        )
-        block = indexer.candidate_block_size
+        select_candidates = needs_candidate_pruning
         topk_parts = []
         cand_blk_parts: list[mx.array] = []
 
@@ -1237,7 +1434,7 @@ class _PagedAttention(nn.Module):
                     full_bt,
                     req_sub,
                     pos_sub,
-                    attn.ratio,
+                    self._ratio,
                     max_entries,
                 )
             else:
@@ -1248,11 +1445,11 @@ class _PagedAttention(nn.Module):
                     full_bt,
                     req_sub,
                     pos_sub,
-                    attn.ratio,
+                    self._ratio,
                     max_entries,
                 )
 
-            lens_sub = ((pos_sub + 1) // attn.ratio)[:, None]
+            lens_sub = ((pos_sub + 1) // self._ratio)[:, None]
             if k == max_entries:
                 chosen_sub = mx.broadcast_to(
                     mx.arange(max_entries, dtype=mx.int32)[None, :], (slice_t, max_entries)

@@ -4,9 +4,11 @@
 
 #include "ops_internal.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
@@ -32,6 +34,9 @@ bool kv_refresh_stop = false;
 NS::SharedPtr<MTL::ResidencySet> kv_set;
 size_t kv_owners = 0;
 bool kv_requested = false;
+uint64_t kv_epoch = 1;
+std::atomic<uint64_t> kv_ready_epoch{0};
+std::vector<MTL::CommandQueue*> kv_attached_queues;
 
 constexpr auto kKVResidencyRefreshInterval = std::chrono::milliseconds(5000);
 
@@ -71,6 +76,8 @@ void stop_kv_refresh_thread(std::unique_lock<std::mutex>& lock) {
 struct KVResidencyThreadGuard {
   ~KVResidencyThreadGuard() {
     std::unique_lock lock(kv_mutex);
+    kv_ready_epoch.store(0, std::memory_order_release);
+    kv_attached_queues.clear();
     stop_kv_refresh_thread(lock);
   }
 } kv_refresh_guard;
@@ -137,6 +144,12 @@ class KVCacheResidency {
     }
     kv_set->commit();
     if (--kv_owners == 0) {
+      kv_ready_epoch.store(0, std::memory_order_release);
+      ++kv_epoch;
+      for (auto* q : kv_attached_queues) {
+        q->removeResidencySet(kv_set.get());
+      }
+      kv_attached_queues.clear();
       if (kv_requested) {
         kv_set->endResidency();
         kv_requested = false;
@@ -170,24 +183,47 @@ void request_kv_residency() {
   if (kv_owners && !kv_requested) {
     kv_set->requestResidency();
     kv_requested = true;
+    kv_ready_epoch.store(kv_epoch, std::memory_order_release);
     ensure_kv_refresh_thread_locked();
   }
 }
 
 }  // namespace
 
-// Declares the set on each command buffer that runs a KV kernel. A requested
-// set alone can be evicted by another process's GPU memory; a declared one
-// must be resident before the command buffer runs, as MLX's own sets are.
+// Attaches the shared KV residency set to each CommandQueue once per lifecycle
+// and declares it on the in-progress CommandBuffer, keeping steady-state
+// kernel encoding lock-free.
 metal::CommandEncoder& kv_cache_command_encoder(Stream stream) {
+  static thread_local int tl_stream_idx = -1;
+  static thread_local uint64_t tl_epoch = 0;
   auto& encoder = metal::get_command_encoder(stream);
+  uint64_t ready = kv_ready_epoch.load(std::memory_order_acquire);
+  if (ready != 0 && tl_epoch == ready && tl_stream_idx == stream.index) {
+    return encoder;
+  }
   std::lock_guard lock(kv_mutex);
   if (kv_owners) {
     if (!kv_requested) {
       kv_set->requestResidency();
       kv_requested = true;
+      kv_ready_epoch.store(kv_epoch, std::memory_order_release);
     }
-    encoder.get_command_buffer()->useResidencySet(kv_set.get());
+    auto* cbuf = encoder.get_command_buffer();
+    auto* q = cbuf->commandQueue();
+    bool found = false;
+    for (auto* aq : kv_attached_queues) {
+      if (aq == q) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      q->addResidencySet(kv_set.get());
+      cbuf->useResidencySet(kv_set.get());
+      kv_attached_queues.push_back(q);
+    }
+    tl_stream_idx = stream.index;
+    tl_epoch = kv_epoch;
   }
   return encoder;
 }
