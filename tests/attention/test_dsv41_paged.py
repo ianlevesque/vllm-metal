@@ -1773,8 +1773,8 @@ class TestDSV41FusedKernels:
             full_d0 = _run_step(
                 paged_full, runtime_full, decode_reqs=[("r0", tokens[4:5], bt_full, 4, 1)]
             )
-            assert np.array_equal(np.asarray(got_p0), np.asarray(full_p0))
-            assert np.array_equal(np.asarray(got_d0), np.asarray(full_d0))
+            assert mx.array_equal(got_p0, full_p0)
+            assert mx.array_equal(got_d0, full_d0)
             np.testing.assert_allclose(
                 np.asarray(got_p0[0].astype(mx.float32)),
                 np.asarray(ref_p0[0].astype(mx.float32)),
@@ -1797,7 +1797,7 @@ class TestDSV41FusedKernels:
                 paged_full, runtime_full, prefill_reqs=[("r0", tokens[5:14], bt_full, 5)]
             )
             mx.eval(ref_p1)
-            assert np.array_equal(np.asarray(got_p1), np.asarray(full_p1))
+            assert mx.array_equal(got_p1, full_p1)
             np.testing.assert_allclose(
                 np.asarray(got_p1[0].astype(mx.float32)),
                 np.asarray(ref_p1[0].astype(mx.float32)),
@@ -1817,8 +1817,8 @@ class TestDSV41FusedKernels:
                 paged_full, runtime_full, decode_reqs=[("r0", tokens[21:22], bt_full, 21, 1)]
             )
             mx.eval(ref_p2, ref_d2)
-            assert np.array_equal(np.asarray(got_p2), np.asarray(full_p2))
-            assert np.array_equal(np.asarray(got_d2), np.asarray(full_d2))
+            assert mx.array_equal(got_p2, full_p2)
+            assert mx.array_equal(got_d2, full_d2)
             np.testing.assert_allclose(
                 np.asarray(got_p2[0].astype(mx.float32)),
                 np.asarray(ref_p2[0].astype(mx.float32)),
