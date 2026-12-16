@@ -922,6 +922,7 @@ class _PagedAttention(nn.Module):
         set_attr(self, "_oa_wt", oa_wt)
         set_attr(self, "_sharding_group", sharding_group)
         set_attr(self, "_is_sharded", is_sharded)
+        set_attr(self, "_comp_kv_gate_cache", None)
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -1146,8 +1147,31 @@ class _PagedAttention(nn.Module):
                     f"DSV41 paged compression only supports ratio 1 or 2, got {ratio}"
                 )
             h_f32 = x_2d.astype(mx.float32)
-            kv_all = comp.kv_proj(h_f32)
-            gate_all = comp.gate_proj(h_f32)
+            if (
+                isinstance(comp.kv_proj, nn.Linear)
+                and isinstance(comp.gate_proj, nn.Linear)
+                and "bias" not in comp.kv_proj
+                and "bias" not in comp.gate_proj
+            ):
+                kv_w = comp.kv_proj.weight
+                gate_w = comp.gate_proj.weight
+                cache_key = (id(kv_w), id(gate_w))
+                cached_w = self._comp_kv_gate_cache
+                if cached_w is not None and cached_w[0] == cache_key:
+                    w_cat_t = cached_w[1]
+                else:
+                    w_cat_t = mx.contiguous(
+                        mx.concatenate([kv_w, gate_w], axis=0).astype(mx.float32).T
+                    )
+                    mx.eval(w_cat_t)
+                    object.__setattr__(self, "_comp_kv_gate_cache", (cache_key, w_cat_t))
+                kv_gate = h_f32 @ w_cat_t
+                split_dim = int(kv_w.shape[0])
+                kv_all = kv_gate[:, :split_dim]
+                gate_all = kv_gate[:, split_dim:]
+            else:
+                kv_all = comp.kv_proj(h_f32)
+                gate_all = comp.gate_proj(h_f32)
 
             pair_kvs: list[mx.array] = []
             pair_gates: list[mx.array] = []
@@ -1349,9 +1373,20 @@ class _PagedAttention(nn.Module):
             and not needs_candidate_pruning
             and not has_pruned_candidates
         ):
-            lens = ((query_pos + 1) // self._ratio)[:, None]
-            entries = mx.arange(max_entries, dtype=mx.int32)[None, :]
-            shared["topk_idx"] = mx.where(entries < lens, entries, -1)
+            def _build_trivial_topk() -> mx.array:
+                lens = ((query_pos + 1) // self._ratio)[:, None]
+                entries = mx.arange(max_entries, dtype=mx.int32)[None, :]
+                return mx.where(entries < lens, entries, -1)
+
+            shared["topk_idx"] = self.runtime._per_forward(
+                (
+                    "trivial_topk",
+                    self._ratio,
+                    max_entries,
+                    self.runtime._compacted_token_meta is not None,
+                ),
+                _build_trivial_topk,
+            )
             return
 
         ops = self._ops

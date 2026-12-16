@@ -1738,6 +1738,7 @@ class DSparkEmbeddedProposer:
             and "bias" not in markov_head_lin
             and markov_head_lin.weight.dtype in (mx.bfloat16, mx.float16, mx.float32)
         )
+        hidden_nb = mx.contiguous(hidden.swapaxes(0, 1))
         if sharded_vocab:
             assert group is not None
             world, rank = group.size(), group.rank()
@@ -1745,33 +1746,30 @@ class DSparkEmbeddedProposer:
             offset = rank * local_v
             valid_cols = max(0, min(local_v, vocab_size - offset))
             base_local = target.lm_head._project_local(
-                hidden.reshape(-1, hidden.shape[-1])
-            ).reshape(b, n_draft, local_v)
-            use_fused = can_fuse_markov and base_local.dtype in (
-                mx.bfloat16,
-                mx.float16,
-                mx.float32,
+                hidden_nb.reshape(-1, hidden.shape[-1])
+            ).reshape(n_draft, b, local_v)
+            use_unfused_markov = (
+                can_fuse_markov
+                and base_local.dtype in (mx.bfloat16, mx.float16, mx.float32)
             )
-            if not use_fused:
-                base_local = base_local.astype(mx.float32)
+            base_local = base_local.astype(mx.float32)
             for i in range(n_draft):
                 m_emb = mtp.markov_head.embed_tokens(prev)
                 markov_embeds.append(m_emb[:, None, :])
-                if use_fused:
-                    top2_loc = ops.dsv41_markov_top2_argmax(
-                        base_local[:, i, :],
-                        m_emb,
-                        markov_head_lin.weight,
-                        vocab_offset=offset,
-                        valid_cols=valid_cols,
+                if use_unfused_markov:
+                    assert markov_head_lin is not None
+                    bias_local = (
+                        m_emb.astype(markov_head_lin.weight.dtype)
+                        @ markov_head_lin.weight.T
                     )
+                    step_local = base_local[i] + bias_local.astype(mx.float32)
                 else:
-                    step_local = base_local[:, i, :] + mtp.markov_head.bias(
+                    step_local = base_local[i] + mtp.markov_head.bias(
                         m_emb
                     ).astype(mx.float32)
-                    top2_loc = ops.dsv41_top2_argmax(
-                        step_local, vocab_offset=offset, valid_cols=valid_cols
-                    )
+                top2_loc = ops.dsv41_top2_argmax(
+                    step_local, vocab_offset=offset, valid_cols=valid_cols
+                )
                 gathered = mx.distributed.all_gather(top2_loc, group=group).reshape(
                     world, b, 3
                 )
@@ -1781,7 +1779,7 @@ class DSparkEmbeddedProposer:
                 margins_list.append(margin[:, None])
                 out_toks.append(prev[:, None])
         else:
-            base_logits = target.lm_head(hidden)
+            base_logits = target.lm_head(hidden_nb)
             if (
                 base_logits.shape[-1] != vocab_size
                 and group is not None
@@ -1791,35 +1789,35 @@ class DSparkEmbeddedProposer:
                 local_v = base_logits.shape[-1]
                 gathered = mx.distributed.all_gather(base_logits, group=group)
                 base_logits = (
-                    gathered.reshape(world, b, n_draft, local_v)
+                    gathered.reshape(world, n_draft, b, local_v)
                     .transpose(1, 2, 0, 3)
-                    .reshape(b, n_draft, world * local_v)
+                    .reshape(n_draft, b, world * local_v)
                 )[:, :, :vocab_size]
-            use_fused = (
+            use_unfused_markov = (
                 can_fuse_markov
                 and base_logits.dtype in (mx.bfloat16, mx.float16, mx.float32)
                 and int(markov_head_lin.weight.shape[0]) >= vocab_size
             )
-            if not use_fused:
-                base_logits = base_logits.astype(mx.float32)
+            base_logits = base_logits.astype(mx.float32)
             for i in range(n_draft):
                 m_emb = mtp.markov_head.embed_tokens(prev)
                 markov_embeds.append(m_emb[:, None, :])
-                if use_fused:
-                    top2 = ops.dsv41_markov_top2_argmax(
-                        base_logits[:, i, :],
-                        m_emb,
-                        markov_head_lin.weight,
-                        vocab_offset=0,
-                        valid_cols=vocab_size,
+                if use_unfused_markov:
+                    assert markov_head_lin is not None
+                    mw = (
+                        markov_head_lin.weight
+                        if int(markov_head_lin.weight.shape[0]) == vocab_size
+                        else markov_head_lin.weight[:vocab_size]
                     )
+                    bias_local = m_emb.astype(mw.dtype) @ mw.T
+                    step_logits = base_logits[i] + bias_local.astype(mx.float32)
                 else:
-                    step_logits = base_logits[:, i, :] + mtp.markov_head.bias(
+                    step_logits = base_logits[i] + mtp.markov_head.bias(
                         m_emb
                     ).astype(mx.float32)
-                    top2 = ops.dsv41_top2_argmax(
-                        step_logits, vocab_offset=0, valid_cols=vocab_size
-                    )
+                top2 = ops.dsv41_top2_argmax(
+                    step_logits, vocab_offset=0, valid_cols=vocab_size
+                )
                 top1_val = top2[:, 0].view(mx.float32)
                 prev = top2[:, 1]
                 top2_val = top2[:, 2].view(mx.float32)

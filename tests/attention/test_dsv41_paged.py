@@ -2011,3 +2011,156 @@ def test_wave9_kernel_and_contiguous_parity() -> None:
         atol=2e-2,
         rtol=2e-2,
     )
+
+
+def test_wave13_moe_gu_tg256_mv_and_compressor_trivial_topk() -> None:
+    ops = get_ops()
+    mx.random.seed(1313)
+
+    # 1. Exercise indirect tg256 gate_up_swiglu across MV=1,2,3,4 on aligned N=64 and tail N=10.
+    k_in, num_exp, top_k = 64, 4, 2
+    for n_mid in (64, 10):
+        gp_w = mx.random.randint(0, 2**31 - 1, shape=(num_exp, n_mid, k_in // 8), dtype=mx.uint32)
+        gp_s = mx.random.randint(122, 129, shape=(num_exp, n_mid, k_in // 32), dtype=mx.uint8)
+        up_w = mx.random.randint(0, 2**31 - 1, shape=(num_exp, n_mid, k_in // 8), dtype=mx.uint32)
+        up_s = mx.random.randint(122, 129, shape=(num_exp, n_mid, k_in // 32), dtype=mx.uint8)
+        gp_f = mx.dequantize(gp_w, gp_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
+        up_f = mx.dequantize(up_w, up_s, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
+
+        for mv in (1, 2, 3, 4):
+            t_tok = max(2, mv)  # ensure MV <= 4 chunk hits t_tok>=2 -> indirect tg256
+            x = (mx.random.normal((t_tok, k_in)) * 0.4).astype(mx.bfloat16)
+            # Force all first `mv` tokens onto expert 0 slot 0 so chunk 0 has n_valid == mv (plus expert 1 tail).
+            inds_rows = [[0, 1] for _ in range(mv)] + [[2, 3] for _ in range(t_tok - mv)]
+            inds = mx.array(inds_rows, dtype=mx.uint32)
+            c_exp, c_pairs, _p2o, ind_args = ops.dsv41_moe_group_routes_indirect(
+                inds, num_exp, (n_mid + 31) // 32, (k_in + 63) // 64
+            )
+            got = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+                x, gp_w, gp_s, up_w, up_s, c_exp, c_pairs, top_k, 10.0, indirect_args=ind_args
+            )
+            xf = x.astype(mx.float32)
+            g_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, gp_f[inds]), None, 10.0)
+            u_ref = mx.clip(mx.einsum("tk,tenk->ten", xf, up_f[inds]), -10.0, 10.0)
+            ref = (nn.silu(g_ref) * u_ref).reshape(t_tok * top_k, n_mid)
+            mx.eval(got, ref)
+            np.testing.assert_allclose(
+                np.asarray(got.astype(mx.float32)),
+                np.asarray(ref),
+                atol=3e-2,
+                rtol=2e-2,
+            )
+
+    # 2. Trivial top-k memoization within a forward pass & ratio=2 fused kv+gate projection parity.
+    args = _make_tiny_args(with_engram=False)
+    args.index_source_layer_ids = (1, 2, 3, 5)  # two ratio=2 sources and two ratio=1 sources
+    args.kv_source_layer_ids = (1, 3)
+    args.index_topk = 16
+    paged = Model(args)
+    _init_weights(paged, seed=137)
+    runtime = _build_runtime(paged, block_size=16, max_len=64, num_blocks=64)
+    bt = _alloc_tables(runtime, 0, 16)
+    try:
+        seq = [1, 2, 3, 4, 5, 6]
+        prepare_grouped([], [(bt, len(seq), 0)], runtime.kv_group_block_sizes())
+        ctx = runtime.context
+        runtime.populate_step_context(req_ids=["r0"], ctx=ctx)
+        req_ids_per_tok, query_pos, max_end_pos, _ = runtime._token_meta()
+
+        # Verify trivial_topk memo returns exact cached array object on second same-ratio layer.
+        x_in = (mx.random.normal((1, len(seq), args.hidden_size)) * 0.1).astype(mx.bfloat16)
+        q_res = (mx.random.normal((len(seq), args.q_lora_rank)) * 0.1).astype(mx.bfloat16)
+        l1 = paged.model._inner.layers[1].self_attn
+        l2 = paged.model._inner.layers[2].self_attn
+        shared_a: dict[str, object] = {}
+        l1._compress_and_write_full(x_in[0], shared_a)
+        l1._run_indexer(
+            x_in[0],
+            q_res,
+            query_pos=query_pos,
+            req_ids_per_tok=req_ids_per_tok,
+            max_end_pos=max_end_pos,
+            single_offset=None,
+            shared=shared_a,
+        )
+        tk_1 = shared_a["topk_idx"]
+        shared_a.pop("topk_idx")
+        l2._run_indexer(
+            x_in[0],
+            q_res,
+            query_pos=query_pos,
+            req_ids_per_tok=req_ids_per_tok,
+            max_end_pos=max_end_pos,
+            single_offset=None,
+            shared=shared_a,
+        )
+        assert shared_a["topk_idx"] is tk_1
+
+        # Verify compacted decoder does not reuse uncompacted trivial_topk memo.
+        runtime.enter_compacted_decoder(np.array([4, 5], dtype=np.int32))
+        rids_c, qpos_c, max_end_c, _ = runtime._token_meta()
+        l3 = paged.model._inner.layers[3].self_attn
+        l5 = paged.model._inner.layers[5].self_attn
+        shared_c: dict[str, object] = {
+            "full_cache": shared_a["full_cache"],
+            "full_block_tables": shared_a["full_block_tables"],
+        }
+        l3._run_indexer(
+            x_in[0, 4:6],
+            q_res[4:6],
+            query_pos=qpos_c,
+            req_ids_per_tok=rids_c,
+            max_end_pos=max_end_c,
+            single_offset=None,
+            shared=shared_c,
+        )
+        tk_3 = shared_c["topk_idx"]
+        assert tk_3.shape[0] == 2
+        l5._run_indexer(
+            x_in[0, 4:6],
+            q_res[4:6],
+            query_pos=qpos_c,
+            req_ids_per_tok=rids_c,
+            max_end_pos=max_end_c,
+            single_offset=None,
+            shared=shared_c,
+        )
+        assert shared_c["topk_idx"] is tk_3
+
+        # Verify fused ratio=2 compressor matches unfused kv_proj/gate_proj and invalidates on weight replacement.
+        runtime.exit_compacted_decoder()
+        runtime._even_proj_by_req.clear()
+        comp = l1._inner_ref.compressor
+        saved_views = [v.astype(mx.uint8) for v in runtime.full_views]
+        shared_fused: dict[str, object] = {}
+        l1._compress_and_write_full(x_in[0], shared_fused)
+        fused_full = runtime.full_views[runtime._full_view_idx[1]]
+
+        runtime.full_views = [v.astype(mx.uint8) for v in saved_views]
+        runtime._even_proj_by_req.clear()
+        orig_kv_call = comp.kv_proj
+        orig_gate_call = comp.gate_proj
+        comp.kv_proj = lambda t, _m=orig_kv_call: _m(t)
+        comp.gate_proj = lambda t, _m=orig_gate_call: _m(t)
+        shared_unfused: dict[str, object] = {}
+        l1._compress_and_write_full(x_in[0], shared_unfused)
+        unfused_full = runtime.full_views[runtime._full_view_idx[1]]
+        mx.eval(fused_full, unfused_full)
+        assert mx.array_equal(fused_full, unfused_full)
+        comp.kv_proj = orig_kv_call
+        comp.gate_proj = orig_gate_call
+
+        # Replacing weight invalidates _comp_kv_gate_cache (negate rather than scale since kv_norm is scale-invariant).
+        comp.kv_proj.weight = -comp.kv_proj.weight
+        runtime.full_views = [v.astype(mx.uint8) for v in saved_views]
+        runtime._even_proj_by_req.clear()
+        shared_updated: dict[str, object] = {}
+        l1._compress_and_write_full(x_in[0], shared_updated)
+        updated_full = runtime.full_views[runtime._full_view_idx[1]]
+        mx.eval(updated_full)
+        assert l1._comp_kv_gate_cache is not None
+        assert l1._comp_kv_gate_cache[0][0] == id(comp.kv_proj.weight)
+        assert not mx.array_equal(updated_full, fused_full)
+    finally:
+        clear_context()
+        runtime.release_kv_memory()

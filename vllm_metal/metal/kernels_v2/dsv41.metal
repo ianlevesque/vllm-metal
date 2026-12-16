@@ -1513,7 +1513,7 @@ template [[host_name("dsv41_mxfp4_moe_down_half")]]
     const device uint8_t *, const device int *, const device int *,
     constant int &, constant int &, uint3, uint, uint);
 
-template <typename T, int MV>
+template <typename T, int MV, bool UNROLL_R>
 inline void dsv41_moe_gu_tg256_body(
     device T *out,
     const device T *x,
@@ -1572,16 +1572,16 @@ inline void dsv41_moe_gu_tg256_body(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (valid_rows > 0 && int(lane) * 16 < rem) {
-      float xv[MV][16];
+      const int lb = int(lane) * 16;
+      if (UNROLL_R && valid_rows == 4) {
+        float xv[MV][16];
 #pragma clang loop unroll(full)
-      for (int m = 0; m < MV; ++m) {
+        for (int m = 0; m < MV; ++m) {
 #pragma clang loop unroll(full)
-        for (int i = 0; i < 16; ++i) {
-          xv[m][i] = float(sh_x[m][int(lane) * 16 + i]);
+          for (int i = 0; i < 16; ++i) {
+            xv[m][i] = float(sh_x[m][lb + i]);
+          }
         }
-      }
-
-      if (valid_rows == 4) {
 #pragma clang loop unroll(full)
         for (int r = 0; r < 4; ++r) {
           const uint2 gq = gwp[r * w_vec_words];
@@ -1635,6 +1635,8 @@ inline void dsv41_moe_gu_tg256_body(
           }
         }
       } else {
+        // Skip xv[MV][16] and row unrolling for MV >= 3 so 256-thread TGs stay register-resident.
+#pragma clang loop unroll(disable)
         for (int r = 0; r < valid_rows; ++r) {
           const uint2 gq = gwp[r * w_vec_words];
           const uint2 uq = uwp[r * w_vec_words];
@@ -1653,15 +1655,7 @@ inline void dsv41_moe_gu_tg256_body(
           for (int i = 0; i < 8; ++i) {
 #pragma clang loop unroll(full)
             for (int m = 0; m < MV; ++m) {
-              dg[m] = fma(xv[m][i], w8[i], dg[m]);
-            }
-          }
-          dsv41_unpack_fp4x8(gq.y, w8);
-#pragma clang loop unroll(full)
-          for (int i = 0; i < 8; ++i) {
-#pragma clang loop unroll(full)
-            for (int m = 0; m < MV; ++m) {
-              dg[m] = fma(xv[m][8 + i], w8[i], dg[m]);
+              dg[m] = fma(float(sh_x[m][lb + i]), w8[i], dg[m]);
             }
           }
           dsv41_unpack_fp4x8(uq.x, w8);
@@ -1669,7 +1663,15 @@ inline void dsv41_moe_gu_tg256_body(
           for (int i = 0; i < 8; ++i) {
 #pragma clang loop unroll(full)
             for (int m = 0; m < MV; ++m) {
-              du[m] = fma(xv[m][i], w8[i], du[m]);
+              du[m] = fma(float(sh_x[m][lb + i]), w8[i], du[m]);
+            }
+          }
+          dsv41_unpack_fp4x8(gq.y, w8);
+#pragma clang loop unroll(full)
+          for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+            for (int m = 0; m < MV; ++m) {
+              dg[m] = fma(float(sh_x[m][lb + 8 + i]), w8[i], dg[m]);
             }
           }
           dsv41_unpack_fp4x8(uq.y, w8);
@@ -1677,7 +1679,7 @@ inline void dsv41_moe_gu_tg256_body(
           for (int i = 0; i < 8; ++i) {
 #pragma clang loop unroll(full)
             for (int m = 0; m < MV; ++m) {
-              du[m] = fma(xv[m][8 + i], w8[i], du[m]);
+              du[m] = fma(float(sh_x[m][lb + 8 + i]), w8[i], du[m]);
             }
           }
 #pragma clang loop unroll(full)
@@ -1764,22 +1766,22 @@ dsv41_mxfp4_moe_gate_up_swiglu_tg256(
   threadgroup T sh_x[4][512];
   switch (n_valid) {
     case 1:
-      dsv41_moe_gu_tg256_body<T, 1>(
+      dsv41_moe_gu_tg256_body<T, 1, true>(
           out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
           valid_rows, K, N, limit, tid, lane, sh_x);
       break;
     case 2:
-      dsv41_moe_gu_tg256_body<T, 2>(
+      dsv41_moe_gu_tg256_body<T, 2, true>(
           out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
           valid_rows, K, N, limit, tid, lane, sh_x);
       break;
     case 3:
-      dsv41_moe_gu_tg256_body<T, 3>(
+      dsv41_moe_gu_tg256_body<T, 3, false>(
           out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
           valid_rows, K, N, limit, tid, lane, sh_x);
       break;
     case 4:
-      dsv41_moe_gu_tg256_body<T, 4>(
+      dsv41_moe_gu_tg256_body<T, 4, false>(
           out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
           valid_rows, K, N, limit, tid, lane, sh_x);
       break;

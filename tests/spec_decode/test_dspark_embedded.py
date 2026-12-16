@@ -1512,4 +1512,155 @@ def test_wave12_c2_scale_b4_dead_tau_and_async_propose(
     assert counts_b4 == [2, 2, 2, 2]
 
 
+def test_wave13_markov_readout_multibatch_unsharded_and_sharded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
+
+    args = _make_tiny_args(with_mtp=True)
+    args.dspark_block_size = 5
+    model_full = Model(args)
+    _init_weights(model_full, seed=131)
+
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=False,
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+    )
+    stub_runner_full = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=256, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model_full,
+        _spec_decode_controller=ctrl,
+    )
+    proposer_full = DSparkEmbeddedProposer(stub_runner_full)  # type: ignore[arg-type]
+
+    mx.random.seed(139)
+    b, n_draft = 4, 5
+    head_hidden = (mx.random.normal((b, n_draft, args.hidden_size)) * 0.25).astype(mx.bfloat16)
+    hidden = (mx.random.normal((b, n_draft, args.hidden_size)) * 0.25).astype(mx.bfloat16)
+    anchors = mx.array([3, 17, 29, 41], dtype=mx.int32)
+    mx.eval(head_hidden, hidden, anchors)
+
+    # 1. Verify unsharded unfused path matches explicit base_logits + markov_head.bias reference.
+    ops = get_ops()
+    got_toks, got_conf, got_margins = proposer_full._markov_readout(
+        head_hidden, hidden, anchors, n_draft=n_draft
+    )
+    base_logits_ref = model_full.lm_head(hidden).astype(mx.float32)
+    prev_ref = anchors
+    ref_toks_l: list[mx.array] = []
+    ref_emb_l: list[mx.array] = []
+    ref_marg_l: list[mx.array] = []
+    for i in range(n_draft):
+        m_emb = model_full.mtp.markov_head.embed_tokens(prev_ref)
+        ref_emb_l.append(m_emb[:, None, :])
+        step_logits = base_logits_ref[:, i, :] + model_full.mtp.markov_head.bias(m_emb).astype(mx.float32)
+        top2 = ops.dsv41_top2_argmax(step_logits, vocab_offset=0, valid_cols=args.vocab_size)
+        t1 = top2[:, 0].view(mx.float32)
+        prev_ref = top2[:, 1]
+        t2 = top2[:, 2].view(mx.float32)
+        ref_marg_l.append(mx.clip(mx.maximum(t1 - t2, 0.0), 0.0, 64.0)[:, None])
+        ref_toks_l.append(prev_ref[:, None])
+    ref_toks = mx.concatenate(ref_toks_l, axis=1)
+    ref_marg = mx.concatenate(ref_marg_l, axis=1)
+    ref_conf = model_full.mtp.confidence_head(head_hidden, mx.concatenate(ref_emb_l, axis=1))
+    mx.eval(got_toks, got_conf, got_margins, ref_toks, ref_conf, ref_marg)
+    assert got_toks.shape == (b, n_draft)
+    assert mx.array_equal(got_toks, ref_toks)
+    assert got_margins is not None
+    assert mx.allclose(got_margins, ref_marg, atol=1e-5, rtol=1e-5)
+    assert mx.allclose(got_conf, ref_conf, atol=1e-5, rtol=1e-5)
+
+    # 2. Verify TP=2 sharded vocab path matches unsharded reference exactly across b=4, n_draft=5.
+    half_v = args.vocab_size // 2
+    assert isinstance(model_full.lm_head, PackedBF16LMHead)
+    from mlx_lm.models.deepseek_v41.packed_bf16 import unpack_bf16_weight
+
+    full_head_bf16 = unpack_bf16_weight(
+        model_full.lm_head.weight,
+        model_full.lm_head.exponent_base,
+        model_full.lm_head.row_offsets,
+        model_full.lm_head.exception_entries,
+    )
+    full_mk_w = model_full.mtp.markov_head.head.weight
+
+    shard_models = []
+    for r in range(2):
+        m_r = Model(args)
+        _init_weights(m_r, seed=131)
+        m_r.lm_head.local_vocab_size = half_v
+        m_r.lm_head.sharding_group = SimpleNamespace(size=lambda: 2, rank=lambda _r=r: _r)
+        m_r.lm_head.load_bf16(full_head_bf16[r * half_v : (r + 1) * half_v])
+        m_r.mtp.markov_head.head = nn.Linear(args.dspark_markov_rank, half_v, bias=False)
+        m_r.mtp.markov_head.head.weight = full_mk_w[r * half_v : (r + 1) * half_v]
+        m_r.mtp.sharding_group = SimpleNamespace(size=lambda: 2, rank=lambda _r=r: _r)
+        shard_models.append(m_r)
+
+    hidden_nb = mx.contiguous(hidden.swapaxes(0, 1))
+    base_shards = [
+        m_r.lm_head._project_local(hidden_nb.reshape(-1, args.hidden_size))
+        .reshape(n_draft, b, half_v)
+        .astype(mx.float32)
+        for m_r in shard_models
+    ]
+    step_counter = [0]
+
+    def _fake_all_gather(local_top2: mx.array, group: object = None) -> mx.array:
+        del group
+        step_i = step_counter[0]
+        step_counter[0] += 1
+        # local_top2 is rank 0's output; compute rank 1's output for the same step.
+        m_emb = shard_models[1].mtp.markov_head.embed_tokens(
+            anchors if step_i == 0 else prev_list[-1]
+        )
+        bias_1 = (
+            m_emb.astype(shard_models[1].mtp.markov_head.head.weight.dtype)
+            @ shard_models[1].mtp.markov_head.head.weight.T
+        )
+        top2_r1 = ops.dsv41_top2_argmax(
+            base_shards[1][step_i] + bias_1.astype(mx.float32),
+            vocab_offset=half_v,
+            valid_cols=half_v,
+        )
+        combined = mx.concatenate([local_top2, top2_r1], axis=0)
+        from vllm_metal.v1.spec_decode.dspark_embedded import _resolve_sharded_top2_margin
+
+        win, _ = _resolve_sharded_top2_margin(
+            combined.reshape(2, b, 3), vocab_size=args.vocab_size
+        )
+        prev_list.append(win)
+        return combined
+
+    prev_list: list[mx.array] = []
+    stub_runner_r0 = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=256, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=shard_models[0],
+        _spec_decode_controller=ctrl,
+    )
+    proposer_r0 = DSparkEmbeddedProposer(stub_runner_r0)  # type: ignore[arg-type]
+    monkeypatch.setattr(mx.distributed, "all_gather", _fake_all_gather)
+    sharded_toks, sharded_conf, sharded_marg = proposer_r0._markov_readout(
+        head_hidden, hidden, anchors, n_draft=n_draft
+    )
+    mx.eval(sharded_toks, sharded_conf, sharded_marg)
+    assert mx.array_equal(sharded_toks, ref_toks)
+    assert sharded_marg is not None
+    assert mx.allclose(sharded_marg, ref_marg, atol=1e-4, rtol=1e-4)
+    assert mx.allclose(sharded_conf, ref_conf, atol=1e-5, rtol=1e-5)
+
+
+
 
