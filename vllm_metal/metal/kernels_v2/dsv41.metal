@@ -1730,6 +1730,149 @@ inline void dsv41_moe_gu_tg256_body(
   }
 }
 
+template <typename T, int MV>
+inline void dsv41_moe_gu_sub16_tg256_body(
+    device T *out,
+    const device T *x,
+    const device uint32_t *gate_w,
+    const device uint8_t *gate_s,
+    const device uint32_t *up_w,
+    const device uint8_t *up_s,
+    int exp_id,
+    thread const int *ps,
+    thread const int *toks,
+    int out_row,
+    int valid_rows,
+    int K,
+    int N,
+    float limit,
+    uint tid,
+    uint sub_lane,
+    threadgroup T (*sh_x)[264]) {
+  const int w_words = K >> 3;
+  const int s_groups = K >> 5;
+  const int safe_row = (valid_rows > 0) ? out_row : 0;
+  const device uint32_t *gwp =
+      gate_w + (int64_t(exp_id) * N + safe_row) * w_words + int(sub_lane);
+  const device uint32_t *uwp =
+      up_w + (int64_t(exp_id) * N + safe_row) * w_words + int(sub_lane);
+  const device uint8_t *gsp =
+      gate_s + (int64_t(exp_id) * N + safe_row) * s_groups + (int(sub_lane) >> 2);
+  const device uint8_t *usp =
+      up_s + (int64_t(exp_id) * N + safe_row) * s_groups + (int(sub_lane) >> 2);
+
+  float ga[MV][2];
+  float ua[MV][2];
+#pragma clang loop unroll(full)
+  for (int m = 0; m < MV; ++m) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 2; ++r) {
+      ga[m][r] = 0.0f;
+      ua[m][r] = 0.0f;
+    }
+  }
+
+  for (int kt = 0; kt < K; kt += 256) {
+    const int rem = min(256, K - kt);
+#pragma clang loop unroll(full)
+    for (int m = 0; m < MV; ++m) {
+      if (int(tid) < rem) {
+        sh_x[m][tid] = x[int64_t(toks[m]) * K + kt + int(tid)];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid_rows > 0) {
+#pragma clang loop unroll(full)
+      for (int ks = 0; ks < 256; ks += 128) {
+        if (ks + int(sub_lane) * 8 < rem) {
+          float xv[MV][8];
+          const int lb = ks + int(sub_lane) * 8;
+#pragma clang loop unroll(full)
+          for (int m = 0; m < MV; ++m) {
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+              xv[m][i] = float(sh_x[m][lb + i]);
+            }
+          }
+
+#pragma clang loop unroll(full)
+          for (int r = 0; r < 2; ++r) {
+            if (valid_rows == 2 || r < valid_rows) {
+              const uint32_t gq = gwp[r * w_words];
+              const uint32_t uq = uwp[r * w_words];
+              const float gsc = dsv41_decode_ue8m0(gsp[r * s_groups]) * 16384.0f;
+              const float usc = dsv41_decode_ue8m0(usp[r * s_groups]) * 16384.0f;
+              float w8[8];
+              float dg[MV];
+              float du[MV];
+#pragma clang loop unroll(full)
+              for (int m = 0; m < MV; ++m) {
+                dg[m] = 0.0f;
+                du[m] = 0.0f;
+              }
+              dsv41_unpack_fp4x8(gq, w8);
+#pragma clang loop unroll(full)
+              for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+                for (int m = 0; m < MV; ++m) {
+                  dg[m] = fma(xv[m][i], w8[i], dg[m]);
+                }
+              }
+              dsv41_unpack_fp4x8(uq, w8);
+#pragma clang loop unroll(full)
+              for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+                for (int m = 0; m < MV; ++m) {
+                  du[m] = fma(xv[m][i], w8[i], du[m]);
+                }
+              }
+#pragma clang loop unroll(full)
+              for (int m = 0; m < MV; ++m) {
+                ga[m][r] = fma(dg[m], gsc, ga[m][r]);
+                ua[m][r] = fma(du[m], usc, ua[m][r]);
+              }
+            }
+          }
+        }
+        gwp += 16;
+        uwp += 16;
+        gsp += 4;
+        usp += 4;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+#pragma clang loop unroll(full)
+  for (int m = 0; m < MV; ++m) {
+    device T *dst = (valid_rows > 0) ? (out + int64_t(ps[m]) * N + out_row) : nullptr;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 2; ++r) {
+      float gv = ga[m][r];
+      float uv = ua[m][r];
+      gv += simd_shuffle_xor(gv, 8u);
+      gv += simd_shuffle_xor(gv, 4u);
+      gv += simd_shuffle_xor(gv, 2u);
+      gv += simd_shuffle_xor(gv, 1u);
+      uv += simd_shuffle_xor(uv, 8u);
+      uv += simd_shuffle_xor(uv, 4u);
+      uv += simd_shuffle_xor(uv, 2u);
+      uv += simd_shuffle_xor(uv, 1u);
+      if (sub_lane == 0u && valid_rows > 0 && r < valid_rows) {
+        if (limit > 0.0f) {
+          gv = min(gv, limit);
+          uv = clamp(uv, -limit, limit);
+        }
+        const float sig = (gv >= 0.0f)
+            ? (1.0f / (1.0f + metal::exp(-gv)))
+            : (metal::exp(gv) / (1.0f + metal::exp(gv)));
+        dst[r] = T((gv * sig) * uv);
+      }
+    }
+  }
+}
+
 template <typename T>
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 dsv41_mxfp4_moe_gate_up_swiglu_tg256(
@@ -1773,7 +1916,13 @@ dsv41_mxfp4_moe_gate_up_swiglu_tg256(
   }
   const int out_row = int(tg_pos.x) * 32 + int(sg) * 4;
   const int valid_rows = (out_row < N) ? min(4, N - out_row) : 0;
+  const uint half_sg = tid >> 4;
+  const uint sub_lane = tid & 15u;
+  const int out_row_16 = int(tg_pos.x) * 32 + int(half_sg) * 2;
+  const int valid_rows_16 = (out_row_16 < N) ? min(2, N - out_row_16) : 0;
   threadgroup T sh_x[4][578];
+  threadgroup T (*sh_x_264)[264] =
+      reinterpret_cast<threadgroup T (*)[264]>(&sh_x[0][0]);
   switch (n_valid) {
     case 1:
       dsv41_moe_gu_tg256_body<T, 1, true>(
@@ -1786,14 +1935,14 @@ dsv41_mxfp4_moe_gate_up_swiglu_tg256(
           valid_rows, K, N, limit, tid, lane, sh_x);
       break;
     case 3:
-      dsv41_moe_gu_tg256_body<T, 3, false>(
-          out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
-          valid_rows, K, N, limit, tid, lane, sh_x);
+      dsv41_moe_gu_sub16_tg256_body<T, 3>(
+          out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row_16,
+          valid_rows_16, K, N, limit, tid, sub_lane, sh_x_264);
       break;
     case 4:
-      dsv41_moe_gu_tg256_body<T, 4, false>(
-          out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
-          valid_rows, K, N, limit, tid, lane, sh_x);
+      dsv41_moe_gu_sub16_tg256_body<T, 4>(
+          out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row_16,
+          valid_rows_16, K, N, limit, tid, sub_lane, sh_x_264);
       break;
   }
 }

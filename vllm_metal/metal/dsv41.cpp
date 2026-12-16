@@ -1534,9 +1534,9 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
       return;
     }
 
-    const int bm = (t_toks <= 16) ? 4 : ((t_toks <= 32) ? 8 : 16);
-    const int split_k = 1;
-    const int k_chunk = (h_dim + 7) & ~7;
+    const int bm = (t_toks <= 4) ? 4 : ((t_toks <= 16) ? 8 : 16);
+    const int split_k = (h_dim >= 2048) ? 8 : ((h_dim >= 512) ? 2 : 1);
+    const int k_chunk = (((h_dim + split_k - 1) / split_k) + 7) & ~7;
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string k_gemm_name = "dsv41_router_gemm_" +
