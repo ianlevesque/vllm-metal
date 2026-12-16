@@ -1447,3 +1447,69 @@ def test_wave10_zero_copy_mixed_draft_verify_and_metal_step_cost(
     assert c8 - c7 == pytest.approx(c9 - c8, rel=1e-12, abs=1e-12)
 
 
+def test_wave12_c2_scale_b4_dead_tau_and_async_propose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_metal.v1.spec_decode.dspark_embedded import _step_cost_factor
+
+    # Verify c2_scale applies strictly to num_reqs in {2, 3} while leaving c1 and BS>=4 untouched.
+    assert _step_cost_factor(6, num_reqs=2, row_cost=0.013, k_draft=5, c1_scale=3.45, c2_scale=4.04) == pytest.approx(
+        1.0 + 6.0 * (0.013 * 4.04), rel=1e-12
+    )
+    assert _step_cost_factor(8, num_reqs=3, row_cost=0.013, k_draft=5, c1_scale=3.45, c2_scale=4.04) == pytest.approx(
+        1.0 + 8.0 * (0.013 * 4.04), rel=1e-12
+    )
+    assert _step_cost_factor(4, num_reqs=1, row_cost=0.013, k_draft=5, c1_scale=3.45, c2_scale=4.04) == pytest.approx(
+        1.0 + 4.0 * (0.013 * 3.45), rel=1e-12
+    )
+    assert _step_cost_factor(12, num_reqs=4, row_cost=0.013, k_draft=5, c1_scale=3.45, c2_scale=4.04) == pytest.approx(
+        _step_cost_factor(12, num_reqs=4, row_cost=0.013, k_draft=5, c1_scale=3.45, c2_scale=0.0),
+        rel=1e-12,
+    )
+    assert _step_cost_factor(6, num_reqs=2, row_cost=0.013, k_draft=5, c1_scale=3.45, c2_scale=0.0) == pytest.approx(
+        1.0 + 6.0 * (0.013 * (1.0 + 0.76 / 2.0)), rel=1e-12
+    )
+
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_ROW_COST", "0.013")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C1_SCALE", "3.45")
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_C2_SCALE", "4.04")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", "0.12")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4", "0.06")
+
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=121)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=512, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+
+    # pos 0: 0.40, pos 1: 0.20 -> survival = 0.08 (cut under TAU=0.12 for BS=2, admitted under TAU_B4=0.06 for BS=4).
+    p_row = [0.40, 0.20, 0.01, 0.01, 0.01]
+    counts_b2 = proposer._allocate_adaptive_counts(
+        ["r0", "r1"], np.array([p_row, p_row], dtype=np.float64), [5, 5]
+    )
+    assert counts_b2 == [1, 1]
+
+    counts_b4 = proposer._allocate_adaptive_counts(
+        ["r0", "r1", "r2", "r3"], np.array([p_row] * 4, dtype=np.float64), [5, 5, 5, 5]
+    )
+    assert counts_b4 == [2, 2, 2, 2]
+
+
+

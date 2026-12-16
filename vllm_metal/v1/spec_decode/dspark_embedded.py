@@ -340,6 +340,7 @@ def _step_cost_factor(
     row_cost: float,
     k_draft: int,
     c1_scale: float = _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE,
+    c2_scale: float = 0.0,
 ) -> float:
     """Piecewise verification step cost model ported from ``spark_ds41``."""
     r = float(total_rows)
@@ -357,12 +358,15 @@ def _step_cost_factor(
             + (row_cost * _CALIBRATED_HIGH_ROW_COST_SCALE) * r3
             + (row_cost * _CALIBRATED_WIDE_ROW_COST_SCALE) * r4
         )
-    req_scale = (
-        1.0 + _SMALL_BATCH_L2_ROW_COST_BONUS / float(num_reqs)
-        if num_reqs < _SMALL_BATCH_COALESCE_REQS
-        else 1.0
-    )
-    eff_rc = row_cost * req_scale
+    if 2 <= num_reqs <= 3 and c2_scale > 0.0:
+        eff_rc = row_cost * c2_scale
+    else:
+        req_scale = (
+            1.0 + _SMALL_BATCH_L2_ROW_COST_BONUS / float(num_reqs)
+            if num_reqs < _SMALL_BATCH_COALESCE_REQS
+            else 1.0
+        )
+        eff_rc = row_cost * req_scale
 
     def _piecewise(x: float) -> float:
         x1 = min(x, float(_HIGH_ROW_COST_KNEE))
@@ -575,8 +579,14 @@ class DSparkEmbeddedProposer:
                 str(_SINGLE_REQ_CALIBRATED_ROW_COST_SCALE),
             )
         )
+        self.c2_scale = float(
+            os.environ.get("VLLM_METAL_ADAPTIVE_C2_SCALE", "0.0")
+        )
         self.dead_rows_tau = float(
             os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU", str(_DEFAULT_DEAD_ROWS_TAU))
+        )
+        self.dead_rows_tau_b4 = float(
+            os.environ.get("VLLM_METAL_DSPARK_DEAD_ROWS_TAU_B4", "-1.0")
         )
         self.max_draft_b2 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B2", "0"))
         self.max_draft_b4 = int(os.environ.get("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0"))
@@ -894,7 +904,11 @@ class DSparkEmbeddedProposer:
         b = len(req_ids)
         if b == 0:
             return []
-        dead_tau = float(getattr(self, "dead_rows_tau", _DEFAULT_DEAD_ROWS_TAU))
+        dead_tau_b4 = float(getattr(self, "dead_rows_tau_b4", -1.0))
+        if b >= 4 and dead_tau_b4 >= 0.0:
+            dead_tau = dead_tau_b4
+        else:
+            dead_tau = float(getattr(self, "dead_rows_tau", _DEFAULT_DEAD_ROWS_TAU))
         candidates: list[tuple[float, int]] = []
         for idx, (limit, p_row) in enumerate(zip(limits, probs, strict=True)):
             s = 1.0
@@ -910,6 +924,7 @@ class DSparkEmbeddedProposer:
         if b >= 4 and max_verify_b4 > b:
             total_avail = min(total_avail, max_verify_b4 - b)
         c1_scale = getattr(self, "c1_scale", _SINGLE_REQ_CALIBRATED_ROW_COST_SCALE)
+        c2_scale = float(getattr(self, "c2_scale", 0.0))
         online_cost = getattr(self, "_online_cost", None)
         eff_row_cost = (
             online_cost.row_cost(b) if online_cost is not None else self.row_cost
@@ -921,6 +936,7 @@ class DSparkEmbeddedProposer:
             row_cost=eff_row_cost,
             k_draft=self.num_draft_tokens,
             c1_scale=c1_scale,
+            c2_scale=c2_scale,
         )
         cum_gain = float(b)
         for m in range(1, total_avail + 1):
@@ -931,6 +947,7 @@ class DSparkEmbeddedProposer:
                 row_cost=eff_row_cost,
                 k_draft=self.num_draft_tokens,
                 c1_scale=c1_scale,
+                c2_scale=c2_scale,
             )
             if util > best_util:
                 best_util = util
@@ -1340,6 +1357,8 @@ class DSparkEmbeddedProposer:
                 float(attn.rope.mscale),
             )
         self._valid_ends.update(updates)
+        if self.mtp_views:
+            mx.async_eval(*self.mtp_views)
 
     @staticmethod
     def _contiguous_pairs(slices: list[slice]) -> list[tuple[int, int]]:
@@ -1681,6 +1700,7 @@ class DSparkEmbeddedProposer:
         hidden = mx.fast.rms_norm(
             head_hidden, self.mtp.norm.weight, float(self.mtp.norm.eps)
         )
+        mx.async_eval(head_hidden, hidden)
         return self._markov_readout(head_hidden, hidden, anchor_mx, n_draft=n_draft)
 
     def _markov_readout(
