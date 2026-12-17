@@ -859,7 +859,7 @@ class _PagedMoE(nn.Module):
             m_rows = int(flat.shape[0])
             if (
                 self._sh_gu_nax_ok
-                and 1 <= m_rows <= 32
+                and 1 <= m_rows <= 16
                 and flat.dtype in (mx.bfloat16, mx.float16)
             ):
                 inter = self._ops.dsv41_mxfp8_swiglu_qmv(
@@ -884,12 +884,11 @@ class _PagedMoE(nn.Module):
             dn = getattr(sh, "down_proj", None)
             if (
                 self._sh_dn_nax_ok
-                and 5 <= m_rows <= 32
+                and 4 <= m_rows <= 16
                 and inter.dtype in (mx.bfloat16, mx.float16)
             ):
-                dn_wk = 8 if m_rows <= 16 else 4
                 return self._ops.dsv41_mxfp8_qmv(
-                    inter, dn.weight, dn.scales, dn_wk, False
+                    inter, dn.weight, dn.scales, 8, False
                 )
             if (
                 isinstance(dn, nn.QuantizedLinear)
@@ -1176,7 +1175,7 @@ class _PagedAttention(nn.Module):
         if fused_qk is not None:
             if (
                 self._fqk_nax_ok
-                and 5 <= t_count <= 32
+                and 4 <= t_count <= 16
                 and x_2d.dtype in (mx.bfloat16, mx.float16)
             ):
                 qkv = ops.dsv41_mxfp8_qmv(
@@ -1201,7 +1200,7 @@ class _PagedAttention(nn.Module):
         q_residual = self._q_a_norm(q_raw)
         if (
             self._qb_nax_ok
-            and 5 <= t_count <= 32
+            and 4 <= t_count <= 16
             and q_residual.dtype in (mx.bfloat16, mx.float16)
         ):
             q = ops.dsv41_mxfp8_qmv(
@@ -1316,7 +1315,7 @@ class _PagedAttention(nn.Module):
         ob_in = out_grouped.reshape(1, t_count, -1)
         if (
             self._ob_nax_ok
-            and 5 <= t_count <= 32
+            and 4 <= t_count <= 16
             and ob_in.dtype in (mx.bfloat16, mx.float16)
         ):
             result = ops.dsv41_mxfp8_qmv(ob_in, self._ob_w, self._ob_s, 4, False)

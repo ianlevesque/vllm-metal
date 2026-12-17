@@ -1997,7 +1997,7 @@ class DSparkEmbeddedProposer:
                 x_2d = x.reshape(b_toks, -1)
                 if (
                     fqk_nax_ok
-                    and 5 <= b_toks <= 32
+                    and 4 <= b_toks <= 16
                     and x_2d.dtype in (mx.bfloat16, mx.float16)
                 ):
                     qkv = ops.dsv41_mxfp8_qmv(
@@ -2022,7 +2022,7 @@ class DSparkEmbeddedProposer:
             q_res = q_a_norm(q_raw)
             if (
                 qb_nax_ok
-                and 5 <= b_toks <= 32
+                and 4 <= b_toks <= 16
                 and q_res.dtype in (mx.bfloat16, mx.float16)
             ):
                 q_flat = ops.dsv41_mxfp8_qmv(
@@ -2113,7 +2113,7 @@ class DSparkEmbeddedProposer:
             ob_in = out_g.reshape(b, block_size, -1)
             if (
                 ob_nax_ok
-                and 5 <= b_toks <= 32
+                and 4 <= b_toks <= 16
                 and ob_in.dtype in (mx.bfloat16, mx.float16)
             ):
                 h = ops.dsv41_mxfp8_qmv(ob_in, o_b_proj.weight, o_b_proj.scales, 4, False)
@@ -2199,7 +2199,7 @@ class DSparkEmbeddedProposer:
             ops = get_ops()
             if (
                 cache[3]
-                and 4 <= m_rows <= 32
+                and 4 <= m_rows <= 16
                 and x_2d.dtype in (mx.bfloat16, mx.float16)
                 and _dsv41_nax_qmv_enabled(ops)
             ):
