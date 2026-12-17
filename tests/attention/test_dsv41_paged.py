@@ -3459,3 +3459,124 @@ def test_wave37_nax_qmv_2d_and_fused_swiglu() -> None:
                     f"exact_swiglu_qmv mismatch dt={dt} lim={lim} M={m_rows}: {diff_sw}"
                 )
                 assert mx.array_equal(got, ref)
+
+
+def test_wave39_hybrid_bm4_nax_mxfp4_moe() -> None:
+    ops = get_ops()
+    assert bool(ops.nax_ready()), "Expected NAX kernel library to be active on M5 Ultra"
+
+    mx.random.seed(3901)
+
+    # 1. Mixed count_e in {0, 1, 4, 5, 8, 15, 16, 17, 20, 25} on TP=2 (K=5120, N=576)
+    #    where inter_dim=576 tests down-proj K % 128 == 64 tail guarding,
+    #    and edge shapes (total16==0, total4==0, unaligned N=131).
+    routes = (
+        [0] * 25
+        + [1] * 20
+        + [2] * 17
+        + [3] * 16
+        + [4] * 15
+        + [5] * 8
+        + [6] * 5
+        + [7] * 4
+        + [8] * 1
+        + [9] * 1
+    )
+    assert len(routes) == 112  # 28 tokens * top_k=4 -> 112 pairs (11 experts total)
+    inds_mixed = mx.array(routes, dtype=mx.int32).reshape(28, 4)
+    inds_all_bm4 = mx.array(
+        [[0, 1, 2, 3], [0, 1, 2, 4]], dtype=mx.int32
+    )  # counts <= 2 -> total16 == 0
+    inds_all_nax = mx.array(
+        [[0, 1, 2, 3]] * 5, dtype=mx.int32
+    )  # each count == 5 -> total4 == 0
+
+    for label, k_in, n_inter, e_cnt, top_k, inds in (
+        ("tp2_mixed", 5120, 576, 16, 4, inds_mixed),
+        ("odd_tail", 160, 131, 12, 4, inds_mixed),
+        ("all_bm4", 256, 64, 8, 4, inds_all_bm4),
+        ("all_nax", 256, 64, 8, 4, inds_all_nax),
+    ):
+        for dt in (mx.bfloat16, mx.float16):
+            t_toks = int(inds.shape[0])
+            x = (mx.random.normal((t_toks, k_in)) * 0.15).astype(dt)
+            gw_f = (mx.random.normal((e_cnt, n_inter, k_in)) * 0.04).astype(dt)
+            uw_f = (mx.random.normal((e_cnt, n_inter, k_in)) * 0.04).astype(dt)
+            dw_f = (mx.random.normal((e_cnt, k_in, n_inter)) * 0.04).astype(dt)
+            gw, gs = mx.quantize(gw_f, group_size=32, bits=4, mode="mxfp4")
+            uw, us = mx.quantize(uw_f, group_size=32, bits=4, mode="mxfp4")
+            dw, ds = mx.quantize(dw_f, group_size=32, bits=4, mode="mxfp4")
+            scores = mx.full((t_toks, top_k), 1.0 / top_k, dtype=mx.float32)
+
+            ce_ref, cp_ref, p2o_ref, ia_ref = ops.dsv41_moe_group_routes_indirect(
+                inds, e_cnt, (n_inter + 31) // 32, (k_in + 63) // 64
+            )
+            ce_hyb, cp_hyb, p2o_hyb, ia_hyb = ops.dsv41_moe_group_routes_indirect(
+                inds,
+                e_cnt,
+                (n_inter + 31) // 32,
+                (k_in + 63) // 64,
+                nax_gu_tiles_x=(n_inter + 15) // 16,
+                nax_dn_tiles_x=(k_in + 31) // 32,
+                nax_min_routes=5,
+            )
+            mx.eval(
+                x, gw, gs, uw, us, dw, ds, scores, ce_ref, cp_ref, p2o_ref, ia_ref,
+                ce_hyb, cp_hyb, p2o_hyb, ia_hyb,
+            )
+            assert ia_ref.shape == (6,)
+            assert ia_hyb.shape == (12,)
+
+            for lim in (10.0, 0.0):
+                inter_ref = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+                    x, gw, gs, uw, us, ce_ref, cp_ref, top_k, lim, indirect_args=ia_ref
+                )
+                inter_hyb = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+                    x, gw, gs, uw, us, ce_hyb, cp_hyb, top_k, lim, indirect_args=ia_hyb
+                )
+                dn_ref = ops.dsv41_mxfp4_moe_down(
+                    inter_ref, dw, ds, ce_ref, cp_ref, indirect_args=ia_ref, kernel_threads=256
+                )
+                dn_hyb = ops.dsv41_mxfp4_moe_down(
+                    inter_hyb, dw, ds, ce_hyb, cp_hyb, indirect_args=ia_hyb, kernel_threads=256
+                )
+                out_ref = ops.dsv41_moe_combine(dn_ref, scores, p2o_ref)
+                out_hyb = ops.dsv41_moe_combine(dn_hyb, scores, p2o_hyb)
+                mx.eval(inter_ref, inter_hyb, out_ref, out_hyb)
+                np.testing.assert_allclose(
+                    np.asarray(inter_hyb.astype(mx.float32)),
+                    np.asarray(inter_ref.astype(mx.float32)),
+                    atol=5e-2,
+                    rtol=3e-2,
+                    err_msg=f"gate_up {label} dt={dt} lim={lim}",
+                )
+                np.testing.assert_allclose(
+                    np.asarray(out_hyb.astype(mx.float32)),
+                    np.asarray(out_ref.astype(mx.float32)),
+                    atol=8e-2,
+                    rtol=3e-2,
+                    err_msg=f"down {label} dt={dt} lim={lim}",
+                )
+
+    # 2. Verify dsv41_router_topk_group_fast vs dsv41_moe_group_routes_indirect with NAX enabled.
+    for e_cnt, top_k in ((384, 6), (128, 3)):
+        x_r = (mx.random.normal((6, 5120)) * 0.2).astype(mx.bfloat16)
+        w_r = (mx.random.normal((e_cnt, 5120)) * 0.05).astype(mx.bfloat16)
+        b_r = (mx.random.normal((e_cnt,)) * 0.02).astype(mx.float32)
+        chosen, w_exp = ops.dsv41_router_gate_topk(
+            x_r, w_r, b_r, top_k=top_k, score_func=0, gate_temp=1.0, norm_topk_prob=True, route_scale=2.5
+        )
+        r_ce, r_cp, r_p2o, r_ia = ops.dsv41_moe_group_routes_indirect(
+            chosen, e_cnt, 18, 80, nax_gu_tiles_x=36, nax_dn_tiles_x=160, nax_min_routes=5
+        )
+        gw, g_ce, g_cp, g_p2o, g_ia = ops.dsv41_router_gate_topk_grouped(
+            x_r, w_r, b_r, 18, 80, top_k=top_k, score_func=0, gate_temp=1.0,
+            norm_topk_prob=True, route_scale=2.5, nax_gu_tiles_x=36, nax_dn_tiles_x=160,
+            nax_min_routes=5,
+        )
+        mx.eval(w_exp, r_ce, r_cp, r_p2o, r_ia, gw, g_ce, g_cp, g_p2o, g_ia)
+        assert np.array_equal(np.asarray(gw), np.asarray(w_exp))
+        assert np.array_equal(np.asarray(g_ce), np.asarray(r_ce))
+        assert np.array_equal(np.asarray(g_cp), np.asarray(r_cp))
+        assert np.array_equal(np.asarray(g_p2o), np.asarray(r_p2o))
+        assert np.array_equal(np.asarray(g_ia), np.asarray(r_ia))

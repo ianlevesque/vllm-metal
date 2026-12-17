@@ -626,6 +626,8 @@ NB_MODULE(_paged_ops, m) {
   m.def("dsv41_moe_group_routes_indirect", &dsv41_moe_group_routes_indirect_fn,
         nb::arg("inds"), nb::arg("num_experts"),
         nb::arg("gu_tiles_x"), nb::arg("dn_tiles_x"),
+        nb::arg("nax_gu_tiles_x") = 0, nb::arg("nax_dn_tiles_x") = 0,
+        nb::arg("nax_min_routes") = 5,
         "Deterministic MoE route deduplication returning an indirect dispatch buffer.");
 
   m.def("dsv41_mxfp4_moe_gate_up_swiglu", &dsv41_mxfp4_moe_gate_up_swiglu_fn,
@@ -679,6 +681,8 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("top_k") = 6, nb::arg("image_token_id") = -1,
         nb::arg("score_func") = 0, nb::arg("gate_temp") = 1.0f,
         nb::arg("norm_topk_prob") = true, nb::arg("route_scale") = 1.0f,
+        nb::arg("nax_gu_tiles_x") = 0, nb::arg("nax_dn_tiles_x") = 0,
+        nb::arg("nax_min_routes") = 5,
         "Fused router projection + top-k gating + MoE indirect route grouping.");
 
   m.def("dsv41_markov_top2_argmax", &dsv41_markov_top2_argmax_fn,

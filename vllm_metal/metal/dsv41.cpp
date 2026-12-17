@@ -716,13 +716,19 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
       int num_experts,
       bool write_indirect = false,
       int gu_tiles_x = 0,
-      int dn_tiles_x = 0)
+      int dn_tiles_x = 0,
+      int nax_gu_tiles_x = 0,
+      int nax_dn_tiles_x = 0,
+      int nax_min_routes = 5)
       : Primitive(stream),
         p_(p),
         num_experts_(num_experts),
         write_indirect_(write_indirect),
         gu_tiles_x_(gu_tiles_x),
-        dn_tiles_x_(dn_tiles_x) {}
+        dn_tiles_x_(dn_tiles_x),
+        nax_gu_tiles_x_(nax_gu_tiles_x),
+        nax_dn_tiles_x_(nax_dn_tiles_x),
+        nax_min_routes_(nax_min_routes) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("DSV41MoeGroupRoutes only supports GPU");
@@ -758,6 +764,9 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
     enc.set_bytes(gu_tiles_x_, 7);
     enc.set_bytes(dn_tiles_x_, 8);
     enc.set_bytes(write_indirect_i, 9);
+    enc.set_bytes(nax_gu_tiles_x_, 10);
+    enc.set_bytes(nax_dn_tiles_x_, 11);
+    enc.set_bytes(nax_min_routes_, 12);
     enc.dispatch_threadgroups(
         MTL::Size::Make(1, 1, 1),
         MTL::Size::Make(512, 1, 1));
@@ -770,7 +779,10 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
     return rhs && rhs->p_ == p_ && rhs->num_experts_ == num_experts_ &&
         rhs->write_indirect_ == write_indirect_ &&
         rhs->gu_tiles_x_ == gu_tiles_x_ &&
-        rhs->dn_tiles_x_ == dn_tiles_x_;
+        rhs->dn_tiles_x_ == dn_tiles_x_ &&
+        rhs->nax_gu_tiles_x_ == nax_gu_tiles_x_ &&
+        rhs->nax_dn_tiles_x_ == nax_dn_tiles_x_ &&
+        rhs->nax_min_routes_ == nax_min_routes_;
   }
 
  private:
@@ -779,6 +791,9 @@ class DSV41MoeGroupRoutesPrimitive : public Primitive {
   bool write_indirect_;
   int gu_tiles_x_;
   int dn_tiles_x_;
+  int nax_gu_tiles_x_;
+  int nax_dn_tiles_x_;
+  int nax_min_routes_;
 };
 
 class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
@@ -820,6 +835,7 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
 
     auto s = stream();
     auto& d = metal::device(s.device);
+    const std::string t_suffix = dsv41_kernel_suffix(x.dtype());
     const std::string kname =
         std::string(use_sub16_k1024
                         ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_k1024_"
@@ -830,7 +846,7 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
                                       : (use_tg256
                                              ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_"
                                              : "dsv41_mxfp4_moe_gate_up_swiglu_")))) +
-        dsv41_kernel_suffix(x.dtype());
+        t_suffix;
     auto* lib = d.get_library("paged_mla_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
 
@@ -850,6 +866,7 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
     enc.set_bytes(limit_, 11);
 
     const int threads = use_tg256 ? 256 : 64;
+    const bool use_nax_moe = has_indirect_ && inputs[7].shape(0) >= 12;
     if (has_indirect_) {
       const array& indirect_args = inputs[7];
       enc.dispatch_threadgroups(
@@ -859,6 +876,32 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
       enc.dispatch_threadgroups(
           MTL::Size::Make(tiles_x, p, 1),
           MTL::Size::Make(threads, 1, 1));
+    }
+    if (use_nax_moe) {
+      if (!nax_lib_ready_ || !nax_enabled_) {
+        throw std::runtime_error(
+            "DSV41Mxfp4MoeGateUpSwiglu: NAX indirect args require NAX library");
+      }
+      const std::string nax_name =
+          "dsv41_mxfp4_moe_gate_up_swiglu_nax_" + t_suffix;
+      auto* nax_lib = d.get_library("paged_attention_nax_kern");
+      auto* k_nax = d.get_kernel(nax_name, nax_lib, nax_name, {});
+      enc.set_compute_pipeline_state(k_nax);
+      enc.set_output_array(out, 0);
+      enc.set_input_array(x, 1);
+      enc.set_input_array(gate_w, 2);
+      enc.set_input_array(gate_s, 3);
+      enc.set_input_array(up_w, 4);
+      enc.set_input_array(up_s, 5);
+      enc.set_input_array(chunk_expert, 6);
+      enc.set_input_array(chunk_pairs, 7);
+      enc.set_bytes(p, 8);
+      enc.set_bytes(k, 9);
+      enc.set_bytes(n, 10);
+      enc.set_bytes(top_k_, 11);
+      enc.set_bytes(limit_, 12);
+      enc.dispatch_threadgroups(
+          inputs[7], 24, MTL::Size::Make(128, 1, 1));
     }
   }
 
@@ -909,13 +952,14 @@ class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
 
     auto s = stream();
     auto& d = metal::device(s.device);
+    const std::string t_suffix = dsv41_kernel_suffix(inter.dtype());
     const std::string kname =
         std::string(use_tg256_k1152
                         ? "dsv41_mxfp4_moe_down_tg256_k1152_"
                         : (use_tg256
                                ? "dsv41_mxfp4_moe_down_tg256_"
                                : "dsv41_mxfp4_moe_down_")) +
-        dsv41_kernel_suffix(inter.dtype());
+        t_suffix;
     auto* lib = d.get_library("paged_mla_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
 
@@ -931,6 +975,7 @@ class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
     enc.set_bytes(n, 7);
 
     const int threads = use_tg256 ? 256 : 64;
+    const bool use_nax_moe = has_indirect_ && inputs[5].shape(0) >= 12;
     if (has_indirect_) {
       const array& indirect_args = inputs[5];
       enc.dispatch_threadgroups(
@@ -940,6 +985,29 @@ class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
       enc.dispatch_threadgroups(
           MTL::Size::Make(tiles_x, p, 1),
           MTL::Size::Make(threads, 1, 1));
+    }
+    if (use_nax_moe) {
+      if (!nax_lib_ready_ || !nax_enabled_) {
+        throw std::runtime_error(
+            "DSV41Mxfp4MoeDown: NAX indirect args require NAX library");
+      }
+      const int nax_wk = (k <= 576) ? 2 : 4;
+      const std::string nax_name =
+          "dsv41_mxfp4_moe_down_nax_wk" + std::to_string(nax_wk) + "_" + t_suffix;
+      auto* nax_lib = d.get_library("paged_attention_nax_kern");
+      auto* k_nax = d.get_kernel(nax_name, nax_lib, nax_name, {});
+      enc.set_compute_pipeline_state(k_nax);
+      enc.set_output_array(out, 0);
+      enc.set_input_array(inter, 1);
+      enc.set_input_array(down_w, 2);
+      enc.set_input_array(down_s, 3);
+      enc.set_input_array(chunk_expert, 4);
+      enc.set_input_array(chunk_pairs, 5);
+      enc.set_bytes(p, 6);
+      enc.set_bytes(k, 7);
+      enc.set_bytes(n, 8);
+      enc.dispatch_threadgroups(
+          inputs[5], 36, MTL::Size::Make(nax_wk * 32, 1, 1));
     }
   }
 
@@ -1726,7 +1794,10 @@ class DSV41RouterGateTopkGroupedPrimitive : public Primitive {
       float route_scale,
       bool use_vl,
       int gu_tiles_x,
-      int dn_tiles_x)
+      int dn_tiles_x,
+      int nax_gu_tiles_x = 0,
+      int nax_dn_tiles_x = 0,
+      int nax_min_routes = 5)
       : Primitive(stream),
         top_k_(top_k),
         image_token_id_(image_token_id),
@@ -1736,7 +1807,10 @@ class DSV41RouterGateTopkGroupedPrimitive : public Primitive {
         route_scale_(route_scale),
         use_vl_(use_vl),
         gu_tiles_x_(gu_tiles_x),
-        dn_tiles_x_(dn_tiles_x) {}
+        dn_tiles_x_(dn_tiles_x),
+        nax_gu_tiles_x_(nax_gu_tiles_x),
+        nax_dn_tiles_x_(nax_dn_tiles_x),
+        nax_min_routes_(nax_min_routes) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("DSV41RouterGateTopkGrouped only supports GPU");
@@ -1815,6 +1889,9 @@ class DSV41RouterGateTopkGroupedPrimitive : public Primitive {
       enc.set_bytes(use_vl_i, 14);
       enc.set_bytes(gu_tiles_x_, 15);
       enc.set_bytes(dn_tiles_x_, 16);
+      enc.set_bytes(nax_gu_tiles_x_, 17);
+      enc.set_bytes(nax_dn_tiles_x_, 18);
+      enc.set_bytes(nax_min_routes_, 19);
       enc.dispatch_threadgroups(
           MTL::Size::Make(1, 1, 1),
           MTL::Size::Make(512, 1, 1));
@@ -1857,6 +1934,9 @@ class DSV41RouterGateTopkGroupedPrimitive : public Primitive {
       enc.set_bytes(gu_tiles_x_, 7);
       enc.set_bytes(dn_tiles_x_, 8);
       enc.set_bytes(write_indirect_i, 9);
+      enc.set_bytes(nax_gu_tiles_x_, 10);
+      enc.set_bytes(nax_dn_tiles_x_, 11);
+      enc.set_bytes(nax_min_routes_, 12);
       enc.dispatch_threadgroups(
           MTL::Size::Make(1, 1, 1),
           MTL::Size::Make(512, 1, 1));
@@ -1875,7 +1955,10 @@ class DSV41RouterGateTopkGroupedPrimitive : public Primitive {
         rhs->route_scale_ == route_scale_ &&
         rhs->use_vl_ == use_vl_ &&
         rhs->gu_tiles_x_ == gu_tiles_x_ &&
-        rhs->dn_tiles_x_ == dn_tiles_x_;
+        rhs->dn_tiles_x_ == dn_tiles_x_ &&
+        rhs->nax_gu_tiles_x_ == nax_gu_tiles_x_ &&
+        rhs->nax_dn_tiles_x_ == nax_dn_tiles_x_ &&
+        rhs->nax_min_routes_ == nax_min_routes_;
   }
 
  private:
@@ -1888,6 +1971,9 @@ class DSV41RouterGateTopkGroupedPrimitive : public Primitive {
   bool use_vl_;
   int gu_tiles_x_;
   int dn_tiles_x_;
+  int nax_gu_tiles_x_;
+  int nax_dn_tiles_x_;
+  int nax_min_routes_;
 };
 
 class DSV41MarkovTop2ArgmaxPrimitive : public UnaryPrimitive {
@@ -2831,7 +2917,8 @@ std::tuple<array, array, array> dsv41_moe_group_routes_fn(
 }
 
 std::tuple<array, array, array, array> dsv41_moe_group_routes_indirect_fn(
-    const array& inds, int num_experts, int gu_tiles_x, int dn_tiles_x) {
+    const array& inds, int num_experts, int gu_tiles_x, int dn_tiles_x,
+    int nax_gu_tiles_x, int nax_dn_tiles_x, int nax_min_routes) {
   if (inds.ndim() != 2 || (inds.dtype() != uint32 && inds.dtype() != int32)) {
     throw std::invalid_argument(
         "dsv41_moe_group_routes_indirect: inds must be 2-D [T, top_k] uint32 or int32");
@@ -2840,16 +2927,31 @@ std::tuple<array, array, array, array> dsv41_moe_group_routes_indirect_fn(
     throw std::invalid_argument(
         "dsv41_moe_group_routes_indirect: num_experts must be in 1..512");
   }
-  if (gu_tiles_x < 0 || dn_tiles_x < 0) {
+  if (gu_tiles_x < 0 || dn_tiles_x < 0 || nax_gu_tiles_x < 0 ||
+      nax_dn_tiles_x < 0) {
     throw std::invalid_argument(
         "dsv41_moe_group_routes_indirect: tile counts must be non-negative");
   }
+  const bool nax_on = (nax_gu_tiles_x > 0) && (nax_dn_tiles_x > 0);
+  const int indirect_len = nax_on ? 12 : 6;
   const int p = static_cast<int>(inds.shape(0) * inds.shape(1));
   if (p > 512) {
     throw std::invalid_argument(
         "dsv41_moe_group_routes_indirect: total routes T * top_k must be <= 512");
   }
   if (p == 0) {
+    if (nax_on) {
+      uint32_t init[12] = {
+          static_cast<uint32_t>(gu_tiles_x), 0u, 1u,
+          static_cast<uint32_t>(dn_tiles_x), 0u, 1u,
+          static_cast<uint32_t>(nax_gu_tiles_x), 0u, 1u,
+          static_cast<uint32_t>(nax_dn_tiles_x), 0u, 1u};
+      return {
+          zeros({0}, int32),
+          zeros({0}, int32),
+          zeros({0}, int32),
+          array(init, {12}, uint32)};
+    }
     uint32_t init[6] = {
         static_cast<uint32_t>(gu_tiles_x), 0u, 1u,
         static_cast<uint32_t>(dn_tiles_x), 0u, 1u};
@@ -2864,9 +2966,10 @@ std::tuple<array, array, array, array> dsv41_moe_group_routes_indirect_fn(
       ? contiguous_if_needed(inds)
       : contiguous_if_needed(astype(inds, uint32, s));
   auto prim = std::make_shared<DSV41MoeGroupRoutesPrimitive>(
-      s, p, num_experts, true, gu_tiles_x, dn_tiles_x);
+      s, p, num_experts, true, gu_tiles_x, dn_tiles_x,
+      nax_gu_tiles_x, nax_dn_tiles_x, nax_min_routes);
   auto outputs = array::make_arrays(
-      {Shape{p}, Shape{p * 4}, Shape{p}, Shape{6}},
+      {Shape{p}, Shape{p * 4}, Shape{p}, Shape{indirect_len}},
       {int32, int32, int32, uint32},
       std::move(prim),
       {inds_u32});
@@ -3482,7 +3585,10 @@ std::tuple<array, array, array, array, array> dsv41_router_gate_topk_grouped_fn(
     int score_func,
     float gate_temp,
     bool norm_topk_prob,
-    float route_scale) {
+    float route_scale,
+    int nax_gu_tiles_x,
+    int nax_dn_tiles_x,
+    int nax_min_routes) {
   if (x.ndim() != 2 || weight.ndim() != 2 ||
       x.shape(1) <= 0 || (x.shape(1) % 8) != 0 ||
       weight.shape(1) != x.shape(1)) {
@@ -3497,10 +3603,13 @@ std::tuple<array, array, array, array, array> dsv41_router_gate_topk_grouped_fn(
     throw std::invalid_argument(
         "dsv41_router_gate_topk_grouped: E must be in 1..512 and top_k in 1..min(8, E)");
   }
-  if (gu_tiles_x < 0 || dn_tiles_x < 0) {
+  if (gu_tiles_x < 0 || dn_tiles_x < 0 || nax_gu_tiles_x < 0 ||
+      nax_dn_tiles_x < 0) {
     throw std::invalid_argument(
         "dsv41_router_gate_topk_grouped: tile counts must be non-negative");
   }
+  const bool nax_on = (nax_gu_tiles_x > 0) && (nax_dn_tiles_x > 0);
+  const int indirect_len = nax_on ? 12 : 6;
   const int p = t_toks * top_k;
   if (p > 512) {
     throw std::invalid_argument(
@@ -3523,6 +3632,19 @@ std::tuple<array, array, array, array, array> dsv41_router_gate_topk_grouped_fn(
     }
   }
   if (t_toks == 0) {
+    if (nax_on) {
+      uint32_t init[12] = {
+          static_cast<uint32_t>(gu_tiles_x), 0u, 1u,
+          static_cast<uint32_t>(dn_tiles_x), 0u, 1u,
+          static_cast<uint32_t>(nax_gu_tiles_x), 0u, 1u,
+          static_cast<uint32_t>(nax_dn_tiles_x), 0u, 1u};
+      return {
+          zeros({0, top_k}, float32),
+          zeros({0}, int32),
+          zeros({0}, int32),
+          zeros({0}, int32),
+          array(init, {12}, uint32)};
+    }
     uint32_t init[6] = {
         static_cast<uint32_t>(gu_tiles_x), 0u, 1u,
         static_cast<uint32_t>(dn_tiles_x), 0u, 1u};
@@ -3553,9 +3675,10 @@ std::tuple<array, array, array, array, array> dsv41_router_gate_topk_grouped_fn(
   }
   auto prim = std::make_shared<DSV41RouterGateTopkGroupedPrimitive>(
       s, top_k, image_token_id, score_func, gate_temp,
-      norm_topk_prob, route_scale, use_vl, gu_tiles_x, dn_tiles_x);
+      norm_topk_prob, route_scale, use_vl, gu_tiles_x, dn_tiles_x,
+      nax_gu_tiles_x, nax_dn_tiles_x, nax_min_routes);
   auto outputs = array::make_arrays(
-      {Shape{t_toks, top_k}, Shape{p}, Shape{p * 4}, Shape{p}, Shape{6}},
+      {Shape{t_toks, top_k}, Shape{p}, Shape{p * 4}, Shape{p}, Shape{indirect_len}},
       {float32, int32, int32, int32, uint32},
       std::move(prim),
       std::move(prim_inputs));

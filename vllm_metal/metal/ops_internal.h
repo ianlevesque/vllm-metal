@@ -284,7 +284,8 @@ std::tuple<array, array, array> dsv41_moe_group_routes_fn(
     const array& inds, int num_experts);
 
 std::tuple<array, array, array, array> dsv41_moe_group_routes_indirect_fn(
-    const array& inds, int num_experts, int gu_tiles_x, int dn_tiles_x);
+    const array& inds, int num_experts, int gu_tiles_x, int dn_tiles_x,
+    int nax_gu_tiles_x = 0, int nax_dn_tiles_x = 0, int nax_min_routes = 5);
 
 array dsv41_mxfp4_moe_gate_up_swiglu_fn(
     const array& x, const array& gate_w, const array& gate_s,
@@ -325,7 +326,8 @@ std::tuple<array, array, array, array, array> dsv41_router_gate_topk_grouped_fn(
     const array* bias_vl = nullptr, const array* input_ids = nullptr,
     int top_k = 6, int image_token_id = -1, int score_func = 0,
     float gate_temp = 1.0f, bool norm_topk_prob = true,
-    float route_scale = 1.0f);
+    float route_scale = 1.0f,
+    int nax_gu_tiles_x = 0, int nax_dn_tiles_x = 0, int nax_min_routes = 5);
 
 array dsv41_markov_top2_argmax_fn(
     const array& base_logits, const array& m_emb, const array& markov_weight,

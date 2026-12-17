@@ -1134,6 +1134,108 @@ inline void dsv41_unpack_fp4x8(uint32_t q, thread float *w8) {
   w8[7] = float(v3.y);
 }
 
+inline void dsv41_moe_pack_routes(
+    device int *chunk_expert,
+    device int *chunk_pairs,
+    device uint32_t *indirect_args,
+    const threadgroup int *sh_expert,
+    threadgroup int *sh_sg4,
+    threadgroup int *sh_sg16,
+    int count_e,
+    bool active_expert,
+    int idx,
+    uint sg,
+    uint lane,
+    int P,
+    int gu_tiles_x,
+    int dn_tiles_x,
+    bool write_indirect,
+    int nax_gu_tiles_x,
+    int nax_dn_tiles_x,
+    int nax_min_routes) {
+  const bool nax_on =
+      write_indirect && (nax_gu_tiles_x > 0) && (nax_dn_tiles_x > 0);
+  const int min_r = max(5, min(16, nax_min_routes));
+  int nax_e = 0;
+  int bm4_e = 0;
+  if (nax_on) {
+    const int q16 = count_e >> 4;
+    const int rem = count_e & 15;
+    nax_e = q16 + ((rem >= min_r) ? 1 : 0);
+    bm4_e = (rem >= min_r) ? 0 : ((rem + 3) >> 2);
+  } else {
+    bm4_e = (count_e + 3) >> 2;
+  }
+
+  const int sg_excl4 = simd_prefix_exclusive_sum(bm4_e);
+  const int sg_excl16 = simd_prefix_exclusive_sum(nax_e);
+  if (lane == 31u) {
+    sh_sg4[sg] = sg_excl4 + bm4_e;
+    sh_sg16[sg] = sg_excl16 + nax_e;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const int v4 = (lane < 16u) ? sh_sg4[lane] : 0;
+    const int p4 = simd_prefix_exclusive_sum(v4);
+    const int v16 = (lane < 16u) ? sh_sg16[lane] : 0;
+    const int p16 = simd_prefix_exclusive_sum(v16);
+    if (lane < 16u) {
+      sh_sg4[lane] = p4;
+      sh_sg16[lane] = p16;
+    }
+    if (write_indirect && lane == 15u) {
+      const uint total4 = uint(p4 + v4);
+      indirect_args[0] = uint32_t(gu_tiles_x);
+      indirect_args[1] = total4;
+      indirect_args[2] = 1u;
+      indirect_args[3] = uint32_t(dn_tiles_x);
+      indirect_args[4] = total4;
+      indirect_args[5] = 1u;
+      if (nax_on) {
+        const uint total16 = uint(p16 + v16);
+        indirect_args[6] = uint32_t(nax_gu_tiles_x);
+        indirect_args[7] = total16;
+        indirect_args[8] = 1u;
+        indirect_args[9] = uint32_t(nax_dn_tiles_x);
+        indirect_args[10] = total16;
+        indirect_args[11] = 1u;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (!active_expert || (bm4_e == 0 && nax_e == 0)) {
+    return;
+  }
+  const int c4_start = sh_sg4[sg] + sg_excl4;
+  const int c16_start = sh_sg16[sg] + sg_excl16;
+  const int nax_pairs = nax_e * 16;
+  for (int c = 0; c < nax_e; ++c) {
+    chunk_expert[P - 1 - (c16_start + c)] = idx;
+  }
+  for (int c = 0; c < bm4_e; ++c) {
+    chunk_expert[c4_start + c] = idx;
+  }
+  int seen = 0;
+  for (int p = 0; p < P; ++p) {
+    if (sh_expert[p] == idx) {
+      if (seen < nax_pairs) {
+        const int c_nax = c16_start + (seen >> 4);
+        const int slot = 4 * P - 16 * (c_nax + 1) + (seen & 15);
+        chunk_pairs[slot] = p;
+      } else {
+        const int tail = seen - nax_pairs;
+        const int slot = (c4_start + (tail >> 2)) * 4 + (tail & 3);
+        chunk_pairs[slot] = p;
+      }
+      seen += 1;
+      if (seen == count_e) {
+        break;
+      }
+    }
+  }
+}
+
 [[kernel, max_total_threads_per_threadgroup(512)]] void dsv41_moe_group_routes(
     device int *chunk_expert [[buffer(0)]],
     device int *chunk_pairs [[buffer(1)]],
@@ -1145,12 +1247,15 @@ inline void dsv41_unpack_fp4x8(uint32_t q, thread float *w8) {
     constant int &gu_tiles_x [[buffer(7)]],
     constant int &dn_tiles_x [[buffer(8)]],
     constant int &write_indirect [[buffer(9)]],
+    constant int &nax_gu_tiles_x [[buffer(10)]],
+    constant int &nax_dn_tiles_x [[buffer(11)]],
+    constant int &nax_min_routes [[buffer(12)]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup int sh_expert[512];
   threadgroup atomic_int sh_counts[512];
-  threadgroup int sh_sg_totals[16];
+  threadgroup int sh_sg_totals[32];
 
   const int idx = int(tid);
   atomic_store_explicit(&sh_counts[idx], 0, memory_order_relaxed);
@@ -1165,7 +1270,7 @@ inline void dsv41_unpack_fp4x8(uint32_t q, thread float *w8) {
       atomic_fetch_add_explicit(&sh_counts[e], 1, memory_order_relaxed);
     }
   }
-  if (idx < 16) {
+  if (idx < 32) {
     sh_sg_totals[idx] = 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1173,49 +1278,25 @@ inline void dsv41_unpack_fp4x8(uint32_t q, thread float *w8) {
   const int count_e = (idx < num_experts)
       ? atomic_load_explicit(&sh_counts[idx], memory_order_relaxed)
       : 0;
-  const int chunks_e = (count_e + 3) >> 2;
-
-  // Two-level inclusive/exclusive prefix sum across 512 threads (16 simdgroups).
-  const int sg_excl = simd_prefix_exclusive_sum(chunks_e);
-  if (lane == 31u) {
-    sh_sg_totals[sg] = sg_excl + chunks_e;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0u) {
-    const int sgv = (lane < 16u) ? sh_sg_totals[lane] : 0;
-    const int sgp = simd_prefix_exclusive_sum(sgv);
-    if (lane < 16u) {
-      sh_sg_totals[lane] = sgp;
-    }
-    if (write_indirect != 0 && lane == 15u) {
-      const uint total_chunks = uint(sgp + sgv);
-      indirect_args[0] = uint32_t(gu_tiles_x);
-      indirect_args[1] = total_chunks;
-      indirect_args[2] = 1u;
-      indirect_args[3] = uint32_t(dn_tiles_x);
-      indirect_args[4] = total_chunks;
-      indirect_args[5] = 1u;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  const int c_start = sh_sg_totals[sg] + sg_excl;
-  if (idx < num_experts && chunks_e > 0) {
-    for (int c = 0; c < chunks_e; ++c) {
-      chunk_expert[c_start + c] = idx;
-    }
-    int seen = 0;
-    for (int p = 0; p < P; ++p) {
-      if (sh_expert[p] == idx) {
-        const int slot = (c_start + (seen >> 2)) * 4 + (seen & 3);
-        chunk_pairs[slot] = p;
-        seen += 1;
-        if (seen == count_e) {
-          break;
-        }
-      }
-    }
-  }
+  dsv41_moe_pack_routes(
+      chunk_expert,
+      chunk_pairs,
+      indirect_args,
+      sh_expert,
+      sh_sg_totals,
+      sh_sg_totals + 16,
+      count_e,
+      idx < num_experts,
+      idx,
+      sg,
+      lane,
+      P,
+      gu_tiles_x,
+      dn_tiles_x,
+      write_indirect != 0,
+      nax_gu_tiles_x,
+      nax_dn_tiles_x,
+      nax_min_routes);
 }
 
 template <typename T>
@@ -4835,12 +4916,15 @@ dsv41_router_topk_group_fast(
     constant int &use_vl [[buffer(14)]],
     constant int &gu_tiles_x [[buffer(15)]],
     constant int &dn_tiles_x [[buffer(16)]],
+    constant int &nax_gu_tiles_x [[buffer(17)]],
+    constant int &nax_dn_tiles_x [[buffer(18)]],
+    constant int &nax_min_routes [[buffer(19)]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup int sh_expert[512];
   threadgroup atomic_int sh_counts[512];
-  threadgroup int sh_sg_totals[16];
+  threadgroup int sh_sg_totals[32];
 
   const int idx = int(tid);
   const int P = T_toks * TOPK_FIXED;
@@ -4851,7 +4935,7 @@ dsv41_router_topk_group_fast(
     *reinterpret_cast<device int4 *>(chunk_pairs + idx * 4) =
         int4(-1, -1, -1, -1);
   }
-  if (idx < 16) {
+  if (idx < 32) {
     sh_sg_totals[idx] = 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4950,47 +5034,25 @@ dsv41_router_topk_group_fast(
   const int count_e = (idx < E_FIXED)
       ? atomic_load_explicit(&sh_counts[idx], memory_order_relaxed)
       : 0;
-  const int chunks_e = (count_e + 3) >> 2;
-  const int sg_excl = simd_prefix_exclusive_sum(chunks_e);
-  if (lane == 31u) {
-    sh_sg_totals[sg] = sg_excl + chunks_e;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0u) {
-    const int sgv = (lane < 16u) ? sh_sg_totals[lane] : 0;
-    const int sgp = simd_prefix_exclusive_sum(sgv);
-    if (lane < 16u) {
-      sh_sg_totals[lane] = sgp;
-    }
-    if (lane == 15u) {
-      const uint total_chunks = uint(sgp + sgv);
-      indirect_args[0] = uint32_t(gu_tiles_x);
-      indirect_args[1] = total_chunks;
-      indirect_args[2] = 1u;
-      indirect_args[3] = uint32_t(dn_tiles_x);
-      indirect_args[4] = total_chunks;
-      indirect_args[5] = 1u;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  const int c_start = sh_sg_totals[sg] + sg_excl;
-  if (idx < E_FIXED && chunks_e > 0) {
-    for (int c = 0; c < chunks_e; ++c) {
-      chunk_expert[c_start + c] = idx;
-    }
-    int seen = 0;
-    for (int p = 0; p < P; ++p) {
-      if (sh_expert[p] == idx) {
-        const int slot = (c_start + (seen >> 2)) * 4 + (seen & 3);
-        chunk_pairs[slot] = p;
-        seen += 1;
-        if (seen == count_e) {
-          break;
-        }
-      }
-    }
-  }
+  dsv41_moe_pack_routes(
+      chunk_expert,
+      chunk_pairs,
+      indirect_args,
+      sh_expert,
+      sh_sg_totals,
+      sh_sg_totals + 16,
+      count_e,
+      idx < E_FIXED,
+      idx,
+      sg,
+      lane,
+      P,
+      gu_tiles_x,
+      dn_tiles_x,
+      true,
+      nax_gu_tiles_x,
+      nax_dn_tiles_x,
+      nax_min_routes);
 }
 
 template [[host_name("dsv41_router_topk_group_fast_sig_sk8_384_6")]]
@@ -4999,56 +5061,64 @@ template [[host_name("dsv41_router_topk_group_fast_sig_sk8_384_6")]]
     const device float *, const device float *, const device float *,
     const device int *, constant int &, constant int &, constant float &,
     constant int &, constant float &, constant int &, constant int &,
-    constant int &, uint, uint, uint);
+    constant int &, constant int &, constant int &, constant int &,
+    uint, uint, uint);
 template [[host_name("dsv41_router_topk_group_fast_sig_sk8_128_3")]]
 [[kernel]] void dsv41_router_topk_group_fast<128, 3, 0, 8>(
     device float *, device int *, device int *, device int *, device uint32_t *,
     const device float *, const device float *, const device float *,
     const device int *, constant int &, constant int &, constant float &,
     constant int &, constant float &, constant int &, constant int &,
-    constant int &, uint, uint, uint);
+    constant int &, constant int &, constant int &, constant int &,
+    uint, uint, uint);
 template [[host_name("dsv41_router_topk_group_fast_sp_sk8_384_6")]]
 [[kernel]] void dsv41_router_topk_group_fast<384, 6, 2, 8>(
     device float *, device int *, device int *, device int *, device uint32_t *,
     const device float *, const device float *, const device float *,
     const device int *, constant int &, constant int &, constant float &,
     constant int &, constant float &, constant int &, constant int &,
-    constant int &, uint, uint, uint);
+    constant int &, constant int &, constant int &, constant int &,
+    uint, uint, uint);
 template [[host_name("dsv41_router_topk_group_fast_sp_sk8_128_3")]]
 [[kernel]] void dsv41_router_topk_group_fast<128, 3, 2, 8>(
     device float *, device int *, device int *, device int *, device uint32_t *,
     const device float *, const device float *, const device float *,
     const device int *, constant int &, constant int &, constant float &,
     constant int &, constant float &, constant int &, constant int &,
-    constant int &, uint, uint, uint);
+    constant int &, constant int &, constant int &, constant int &,
+    uint, uint, uint);
 template [[host_name("dsv41_router_topk_group_fast_sig_sk1_384_6")]]
 [[kernel]] void dsv41_router_topk_group_fast<384, 6, 0, 1>(
     device float *, device int *, device int *, device int *, device uint32_t *,
     const device float *, const device float *, const device float *,
     const device int *, constant int &, constant int &, constant float &,
     constant int &, constant float &, constant int &, constant int &,
-    constant int &, uint, uint, uint);
+    constant int &, constant int &, constant int &, constant int &,
+    uint, uint, uint);
 template [[host_name("dsv41_router_topk_group_fast_sig_sk1_128_3")]]
 [[kernel]] void dsv41_router_topk_group_fast<128, 3, 0, 1>(
     device float *, device int *, device int *, device int *, device uint32_t *,
     const device float *, const device float *, const device float *,
     const device int *, constant int &, constant int &, constant float &,
     constant int &, constant float &, constant int &, constant int &,
-    constant int &, uint, uint, uint);
+    constant int &, constant int &, constant int &, constant int &,
+    uint, uint, uint);
 template [[host_name("dsv41_router_topk_group_fast_sp_sk1_384_6")]]
 [[kernel]] void dsv41_router_topk_group_fast<384, 6, 2, 1>(
     device float *, device int *, device int *, device int *, device uint32_t *,
     const device float *, const device float *, const device float *,
     const device int *, constant int &, constant int &, constant float &,
     constant int &, constant float &, constant int &, constant int &,
-    constant int &, uint, uint, uint);
+    constant int &, constant int &, constant int &, constant int &,
+    uint, uint, uint);
 template [[host_name("dsv41_router_topk_group_fast_sp_sk1_128_3")]]
 [[kernel]] void dsv41_router_topk_group_fast<128, 3, 2, 1>(
     device float *, device int *, device int *, device int *, device uint32_t *,
     const device float *, const device float *, const device float *,
     const device int *, constant int &, constant int &, constant float &,
     constant int &, constant float &, constant int &, constant int &,
-    constant int &, uint, uint, uint);
+    constant int &, constant int &, constant int &, constant int &,
+    uint, uint, uint);
 
 // ---------------------------------------------------------------------------
 // 11. Fused Markov Bias GEMV + Base Logits Add + Rowwise Top-2 Argmax

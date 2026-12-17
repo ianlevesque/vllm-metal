@@ -721,6 +721,7 @@ class _PagedMoE(nn.Module):
         limit = 0.0
         gu_tiles_256 = gu_tiles_64 = 0
         dn_tiles_256 = dn_tiles_64 = 0
+        nax_gu_tiles = nax_dn_tiles = 0
         dn_256_ok = False
         if switch_mlp is not None:
             gp = getattr(switch_mlp, "gate_proj", None)
@@ -761,6 +762,8 @@ class _PagedMoE(nn.Module):
                     dn_256_ok = inter_dim <= 1152 and (inter_dim % 32) == 0
                     dn_tiles_256 = (in_dim + 63) // 64
                     dn_tiles_64 = (in_dim + 7) // 8
+                    nax_gu_tiles = (inter_dim + 15) // 16
+                    nax_dn_tiles = (in_dim + 31) // 32
 
         sharding_group = inner.sharding_group
         is_sharded = sharding_group is not None and sharding_group.size() > 1
@@ -771,6 +774,15 @@ class _PagedMoE(nn.Module):
         dp_w = dp["weight"] if custom_mxfp4_ok else None
         dp_s = dp["scales"] if custom_mxfp4_ok else None
         nax_qmv_ok = _dsv41_nax_qmv_enabled(ops)
+        nax_moe_ok = (
+            custom_mxfp4_ok
+            and os.environ.get("VLLM_METAL_NAX_MOE", "1") != "0"
+            and hasattr(ops, "nax_ready")
+            and bool(ops.nax_ready())
+        )
+        nax_moe_min_routes = max(
+            5, int(os.environ.get("VLLM_METAL_NAX_MOE_MIN_ROUTES", "5"))
+        )
         sh_f = getattr(shared_experts, "_gate_up_fused", None)
         sh_dn = getattr(shared_experts, "down_proj", None)
         sh_limit = float(
@@ -817,6 +829,10 @@ class _PagedMoE(nn.Module):
         set_attr(self, "_dn_256_ok", dn_256_ok)
         set_attr(self, "_dn_tiles_256", dn_tiles_256)
         set_attr(self, "_dn_tiles_64", dn_tiles_64)
+        set_attr(self, "_nax_gu_tiles", nax_gu_tiles)
+        set_attr(self, "_nax_dn_tiles", nax_dn_tiles)
+        set_attr(self, "_nax_moe_ok", nax_moe_ok)
+        set_attr(self, "_nax_moe_min_routes", nax_moe_min_routes)
         set_attr(self, "_sharding_group", sharding_group)
         set_attr(self, "_is_sharded", is_sharded)
         set_attr(self, "_sh_limit", sh_limit)
@@ -954,6 +970,14 @@ class _PagedMoE(nn.Module):
         use_dn_256 = use_256 and self._dn_256_ok
         dn_tiles_x = self._dn_tiles_256 if use_dn_256 else self._dn_tiles_64
         dn_threads = 256 if use_dn_256 else 64
+        use_nax_moe = (
+            self._nax_moe_ok
+            and (t_tokens * self._top_k) >= self._nax_moe_min_routes
+            and bool(ops.nax_ready())
+        )
+        nax_gu_tiles = self._nax_gu_tiles if use_nax_moe else 0
+        nax_dn_tiles = self._nax_dn_tiles if use_nax_moe else 0
+        nax_min_routes = self._nax_moe_min_routes if use_nax_moe else 5
 
         if self._router_ok and t_tokens <= 10 and flat.dtype in (mx.bfloat16, mx.float16):
             has_vl = self._has_vl_cfg and input_ids is not None
@@ -972,13 +996,22 @@ class _PagedMoE(nn.Module):
                     gate_temp=self._gate_temp,
                     norm_topk_prob=self._norm_topk_prob,
                     route_scale=self._route_scale,
+                    nax_gu_tiles_x=nax_gu_tiles,
+                    nax_dn_tiles_x=nax_dn_tiles,
+                    nax_min_routes=nax_min_routes,
                 )
             )
         else:
             indices, weights = self._route_gate(flat, input_ids)
             c_exp, c_pairs, p_to_out, indirect_args = (
                 ops.dsv41_moe_group_routes_indirect(
-                    indices, self._num_experts, gu_tiles_x, dn_tiles_x
+                    indices,
+                    self._num_experts,
+                    gu_tiles_x,
+                    dn_tiles_x,
+                    nax_gu_tiles_x=nax_gu_tiles,
+                    nax_dn_tiles_x=nax_dn_tiles,
+                    nax_min_routes=nax_min_routes,
                 )
             )
         inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
