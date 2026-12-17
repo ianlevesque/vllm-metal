@@ -1259,6 +1259,11 @@ inline void dsv41_moe_pack_routes(
 
   const int idx = int(tid);
   atomic_store_explicit(&sh_counts[idx], 0, memory_order_relaxed);
+  if (idx < 32) {
+    sh_sg_totals[idx] = 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
   if (idx < P) {
     const int e = int(inds[idx]);
     sh_expert[idx] = e;
@@ -1269,9 +1274,6 @@ inline void dsv41_moe_pack_routes(
     if (uint(e) < uint(num_experts)) {
       atomic_fetch_add_explicit(&sh_counts[e], 1, memory_order_relaxed);
     }
-  }
-  if (idx < 32) {
-    sh_sg_totals[idx] = 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
