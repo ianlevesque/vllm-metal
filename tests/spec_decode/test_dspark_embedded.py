@@ -2514,7 +2514,7 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
         assert out1 is not None
 
         # Step 2 (steady-state decode): verify overlapped async_eval flushes for
-        # ingest, MTP layer 0, and readout pre-eval, plus a single mx.eval covering
+        # ingest and MTP layer 0 (readout pre-eval removed), plus a single mx.eval covering
         # only draft outputs + mtp_views (not all target storage buffers).
         st.token_ids.append(9)
         seg = PagedDecodeSegment(
@@ -2567,7 +2567,6 @@ def test_wave21_deferred_ingest_flush_single_eval_in_propose(
         expected_async = [len(proposer.mtp_views or ())]
         if len(proposer.mtp.layers) > 1:
             expected_async.append(5 if proposer.mtp.args.hc_mult == 4 else 2)
-        expected_async.append(2)
         assert async_calls == expected_async
         assert len(sync_calls) == 1
         assert len(sync_calls[0]) == 3 + len(proposer.mtp_views or ())
