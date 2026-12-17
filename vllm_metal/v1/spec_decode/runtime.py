@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -90,6 +90,8 @@ class PreparedStochVerify:
     draws_all: mx.array
     unif_draws_mx: mx.array | None
     use_block_verification: bool
+    row_overflow: mx.array | None = None
+    overflow_fallback: Callable[[], tuple[mx.array, mx.array, mx.array]] | None = None
 
     @property
     def eval_arrays(self) -> tuple[mx.array, ...]:
@@ -100,6 +102,8 @@ class PreparedStochVerify:
             self.res_sum_all,
             self.draws_all,
         ]
+        if self.row_overflow is not None:
+            arrs.append(self.row_overflow)
         if self.unif_draws_mx is not None:
             arrs.append(self.unif_draws_mx)
         return tuple(arrs)
@@ -388,22 +392,25 @@ class SpeculativeDecodeController:
 
         self._validate_greedy_sampling(decode_reqs)
 
-    def _build_filtered_stoch_inputs(
+    def _collect_stoch_rows(
         self,
-        logits: mx.array,
+        logits_2d: mx.array,
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         decode_segments: Sequence[PagedDecodeSegment],
         stoch_indices: Sequence[int],
+        vocab_size: int,
     ) -> tuple[
         mx.array,
+        list[float],
+        list[int],
+        list[float],
+        list[float],
         list[int],
         list[int],
         list[int],
         list[int],
         list[tuple[int, int, int]],
     ]:
-        vocab = int(logits.shape[-1])
-        logits_2d = logits[0]
         row_slices: list[mx.array] = []
         row_temps: list[float] = []
         row_topk: list[int] = []
@@ -431,7 +438,7 @@ class SpeculativeDecodeController:
             row_slices.append(logits_2d[segment.start_row : segment.start_row + n_rows])
             temp_f = float(sp.temperature)
             tk = int(sp.top_k)
-            tk = tk if 0 < tk < vocab else 0
+            tk = tk if 0 < tk < vocab_size else 0
             tp = float(sp.top_p)
             row_temps.extend([temp_f] * n_rows)
             row_topk.extend([tk] * n_rows)
@@ -448,17 +455,59 @@ class SpeculativeDecodeController:
             cur_row += n_rows
 
         if is_contiguous:
-            packed_logits = (
+            packed = (
                 logits_2d
                 if first_start == 0 and cur_row == int(logits_2d.shape[0])
                 else logits_2d[first_start : first_start + cur_row]
             )
         else:
-            packed_logits = (
+            packed = (
                 row_slices[0]
                 if len(row_slices) == 1
                 else mx.concatenate(row_slices, axis=0)
             )
+        return (
+            packed,
+            row_temps,
+            row_topk,
+            row_topp,
+            row_minp,
+            row_draft_toks,
+            draft_row_offsets,
+            draft_tok_flat,
+            bonus_row_offsets,
+            seg_row_spans,
+        )
+
+    def _build_filtered_stoch_inputs(
+        self,
+        logits: mx.array,
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_segments: Sequence[PagedDecodeSegment],
+        stoch_indices: Sequence[int],
+    ) -> tuple[
+        mx.array,
+        list[int],
+        list[int],
+        list[int],
+        list[int],
+        list[tuple[int, int, int]],
+    ]:
+        vocab = int(logits.shape[-1])
+        (
+            packed_logits,
+            row_temps,
+            row_topk,
+            row_topp,
+            row_minp,
+            row_draft_toks,
+            draft_row_offsets,
+            draft_tok_flat,
+            bonus_row_offsets,
+            seg_row_spans,
+        ) = self._collect_stoch_rows(
+            logits[0], decode_reqs, decode_segments, stoch_indices, vocab
+        )
         filtered = get_ops().sampling_filter(
             packed_logits,
             mx.array(row_temps, dtype=mx.float32),
@@ -567,6 +616,162 @@ class SpeculativeDecodeController:
             logits, decode_reqs, decode_segments, step_seed=step_seed
         )
 
+    def prepare_stoch_verify_sharded(
+        self,
+        local_logits: mx.array,
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        local_vocab_offset: int,
+        vocab_size: int,
+        tp_group: Any | None = None,
+        all_gather_fn: Callable[[mx.array], mx.array] | None = None,
+        step_seed: int | None = None,
+    ) -> PreparedStochVerify | None:
+        """Prepare vocab-sharded stochastic verification without full-vocab ``all_gather``."""
+        if not decode_segments:
+            return None
+        self._validate_verify_inputs(decode_reqs, decode_segments)
+        stoch_indices: list[int] = []
+        for idx, (_, req_state) in enumerate(decode_reqs):
+            sp = req_state.sampling_params
+            if (
+                sp.temperature < GREEDY_TEMPERATURE_EPS
+                or getattr(req_state, "generator", None) is not None
+            ):
+                return None
+            stoch_indices.append(idx)
+        if not stoch_indices:
+            return None
+
+        gather_fn = (
+            all_gather_fn
+            if all_gather_fn is not None
+            else (lambda arr: mx.distributed.all_gather(arr, group=tp_group))
+        )
+        if all_gather_fn is None and tp_group is None:
+            raise ValueError("tp_group or all_gather_fn is required")
+
+        (
+            packed_local_logits,
+            row_temps,
+            row_topk,
+            row_topp,
+            row_minp,
+            row_draft_toks,
+            draft_row_offsets,
+            _,
+            bonus_row_offsets,
+            seg_row_spans,
+        ) = self._collect_stoch_rows(
+            local_logits[0],
+            decode_reqs,
+            decode_segments,
+            stoch_indices,
+            vocab_size,
+        )
+
+        seed_u32 = (
+            (int(step_seed) & 0xFFFFFFFF)
+            if step_seed is not None
+            else random.getrandbits(32)
+        )
+        unif_key = (
+            mx.random.key((seed_u32 ^ 0x9E3779B9) & 0xFFFFFFFF)
+            if step_seed is not None
+            else None
+        )
+        n_draft_rows = len(draft_row_offsets)
+        unif_draws_mx = (
+            mx.random.uniform(shape=(n_draft_rows,), dtype=mx.float32, key=unif_key)
+            if n_draft_rows > 0 and unif_key is not None
+            else None
+        )
+
+        m_rows = int(packed_local_logits.shape[0])
+        v_local = int(packed_local_logits.shape[1])
+        draft_arr = mx.array(row_draft_toks, dtype=mx.int32)
+        temps_arr = mx.array(row_temps, dtype=mx.float32)
+        ops = get_ops()
+        all_unfiltered = all(
+            tk == 0 and tp >= 1.0 and mp <= 0.0
+            for tk, tp, mp in zip(row_topk, row_topp, row_minp, strict=True)
+        )
+
+        row_overflow: mx.array | None = None
+        overflow_fallback: Callable[[], tuple[mx.array, mx.array, mx.array]] | None = (
+            None
+        )
+        if all_unfiltered:
+            pkt = ops.dsv41_stoch_verify_shard_unfiltered(
+                packed_local_logits,
+                draft_arr,
+                temps_arr,
+                int(local_vocab_offset),
+                int(vocab_size),
+                seed_u32,
+            )
+            gathered = gather_fn(pkt).reshape(-1, m_rows, 5)
+            p_accept_all, res_sum_all, draws_all = (
+                ops.dsv41_stoch_verify_merge_unfiltered(
+                    gathered, draft_arr, int(vocab_size)
+                )
+            )
+        else:
+            topk_arr = mx.array(row_topk, dtype=mx.int32)
+            topp_arr = mx.array(row_topp, dtype=mx.float32)
+            minp_arr = mx.array(row_minp, dtype=mx.float32)
+            pkt = ops.dsv41_stoch_verify_shard_topk_packet(
+                packed_local_logits,
+                draft_arr,
+                temps_arr,
+                int(local_vocab_offset),
+                int(vocab_size),
+            )
+            gathered = gather_fn(pkt).reshape(-1, m_rows, 2054)
+            p_accept_all, res_sum_all, draws_all, row_overflow = (
+                ops.dsv41_stoch_verify_merge_tp2(
+                    gathered,
+                    draft_arr,
+                    topk_arr,
+                    topp_arr,
+                    minp_arr,
+                    int(vocab_size),
+                    seed_u32,
+                )
+            )
+
+            def _fallback() -> tuple[mx.array, mx.array, mx.array]:
+                full_logits = (
+                    gather_fn(packed_local_logits)
+                    .reshape(-1, m_rows, v_local)
+                    .transpose(1, 0, 2)
+                    .reshape(m_rows, -1)[:, :vocab_size]
+                )
+                filtered = ops.sampling_filter(
+                    full_logits, temps_arr, topk_arr, topp_arr, minp_arr
+                )
+                return ops.dsv41_stoch_verify(filtered, draft_arr, seed_u32)
+
+            overflow_fallback = _fallback
+
+        return PreparedStochVerify(
+            decode_segments=tuple(decode_segments),
+            stoch_indices=tuple(stoch_indices),
+            greedy_indices=(),
+            greedy_token_arrays=(),
+            draft_row_offsets=tuple(draft_row_offsets),
+            bonus_row_offsets=tuple(bonus_row_offsets),
+            seg_row_spans=tuple(seg_row_spans),
+            p_accept_all=p_accept_all,
+            res_sum_all=res_sum_all,
+            draws_all=draws_all,
+            unif_draws_mx=unif_draws_mx,
+            use_block_verification=self.use_block_verification,
+            row_overflow=row_overflow,
+            overflow_fallback=overflow_fallback,
+        )
+
     def finish_stoch_verify(self, prepared: PreparedStochVerify) -> list[list[int]]:
         """Evaluate prepared stochastic verification arrays and resolve output IDs."""
         mx.eval(*prepared.eval_arrays)
@@ -584,9 +789,22 @@ class SpeculativeDecodeController:
             if prepared.unif_draws_mx is not None
             else None
         )
-        p_all_host: list[float] = prepared.p_accept_all.tolist()  # type: ignore[assignment]
-        r_all_host: list[float] = prepared.res_sum_all.tolist()  # type: ignore[assignment]
-        d_all_host: list[int] = prepared.draws_all.tolist()  # type: ignore[assignment]
+        if prepared.row_overflow is not None and any(
+            int(flag) != 0 for flag in prepared.row_overflow.tolist()
+        ):
+            if prepared.overflow_fallback is None:
+                raise RuntimeError(
+                    "Sharded stochastic verification overflowed without fallback"
+                )
+            p_fb, r_fb, d_fb = prepared.overflow_fallback()
+            mx.eval(p_fb, r_fb, d_fb)
+            p_all_host: list[float] = p_fb.tolist()  # type: ignore[assignment]
+            r_all_host: list[float] = r_fb.tolist()  # type: ignore[assignment]
+            d_all_host: list[int] = d_fb.tolist()  # type: ignore[assignment]
+        else:
+            p_all_host = prepared.p_accept_all.tolist()  # type: ignore[assignment]
+            r_all_host = prepared.res_sum_all.tolist()  # type: ignore[assignment]
+            d_all_host = prepared.draws_all.tolist()  # type: ignore[assignment]
         p_accept_host = [p_all_host[r] for r in prepared.draft_row_offsets]
         res_sum_host = [r_all_host[r] for r in prepared.draft_row_offsets]
         res_draws_host = [d_all_host[r] for r in prepared.draft_row_offsets]

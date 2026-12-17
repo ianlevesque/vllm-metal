@@ -3188,3 +3188,276 @@ def test_wave34_greedy_bonus_scale_b4_only_affects_greedy_bs4(
         feats_st, greedy_mask=[False] * 4, greedy_bonus_scale=0.0, stoch_bonus_scale=0.55
     )
     np.testing.assert_allclose(p_b4_stoch, expected_st, atol=1e-12, rtol=1e-12)
+
+
+def test_wave41_vocab_sharded_stoch_verify_parity() -> None:
+    from vllm_metal.v1.model_runner import MetalModelRunner
+    from vllm_metal.v1.spec_decode.runtime import (
+        PagedDecodeSegment,
+        SpeculativeDecodeController,
+    )
+
+    ops = get_ops()
+    rng = np.random.default_rng(20261217)
+    v_local = 64640
+
+    for vocab_size in (129280, 129275):
+        # Construct 7 rows exercising shard-0 peak, shard-1 peak, moderate tail,
+        # bimodal tie cluster (>1024 in one 1/16-logit bin), and padded tail.
+        m_rows = 7
+        logits_np = rng.normal(loc=-4.0, scale=0.8, size=(m_rows, 2 * v_local)).astype(
+            np.float32
+        )
+        hot_vals = np.linspace(8.0, 2.0, 40, dtype=np.float32)
+        for r in range(m_rows):
+            s0_cols = rng.choice(v_local, size=20, replace=False)
+            s1_cols = v_local + rng.choice(
+                min(v_local, vocab_size - v_local), size=20, replace=False
+            )
+            logits_np[r, s0_cols] = hot_vals[0::2] + 0.1 * r
+            logits_np[r, s1_cols] = hot_vals[1::2] - 0.05 * r
+        # Row 5: force > 1024 elements in the top 1/16-logit bin on shard 0 to exercise radix+tie path.
+        logits_np[5, 1000:2600] = 6.25
+        logits_np[5, 100] = 7.5
+        if vocab_size < 2 * v_local:
+            # Verify padded tail cols beyond vocab_size are masked cleanly even if large.
+            logits_np[:, vocab_size:] = 50.0
+
+        logits_bf16 = mx.array(logits_np, dtype=mx.bfloat16)
+        full_valid = logits_bf16[:, :vocab_size]
+        s0 = logits_bf16[:, :v_local]
+        s1 = logits_bf16[:, v_local:]
+
+        # 1. Compare op-level min_p + top_k + top_p against sampling_filter + dsv41_stoch_verify.
+        drafts_op = np.array(
+            [10, v_local + 15, 3, -1, 100, 1200, v_local + 25], dtype=np.int32
+        )
+        # Ensure drafts test valid shard0/shard1/pruned/bonus hits.
+        top_idx_0 = int(np.argmax(logits_np[0, :vocab_size]))
+        drafts_op[0] = top_idx_0
+        top_idx_1 = int(np.argmax(logits_np[1, :vocab_size]))
+        drafts_op[1] = top_idx_1
+        # Force row 1 draft to shard 1 top token if needed.
+        shard1_top = v_local + int(np.argmax(logits_np[1, v_local:vocab_size]))
+        drafts_op[1] = shard1_top
+        temps_op = mx.array([1.0, 0.8, 1.0, 1.2, 0.9, 1.0, 1.0], dtype=mx.float32)
+        topk_op = mx.array([0, 50, 0, 128, 0, 0, 64], dtype=mx.int32)
+        topp_op = mx.array([0.95, 0.90, 0.95, 0.95, 0.95, 0.95, 0.92], dtype=mx.float32)
+        minp_op = mx.array([0.0, 0.0, 0.05, 0.0, 0.05, 0.0, 0.02], dtype=mx.float32)
+        draft_mx = mx.array(drafts_op, dtype=mx.int32)
+
+        filt_ref = ops.sampling_filter(full_valid, temps_op, topk_op, topp_op, minp_op)
+        p_ref, r_ref, d_ref = ops.dsv41_stoch_verify(filt_ref, draft_mx, 424242)
+
+        pkt0 = ops.dsv41_stoch_verify_shard_topk_packet(s0, draft_mx, temps_op, 0, vocab_size)
+        pkt1 = ops.dsv41_stoch_verify_shard_topk_packet(s1, draft_mx, temps_op, v_local, vocab_size)
+        gathered_pkt = mx.stack([pkt0, pkt1], axis=0)
+        p_sh, r_sh, d_sh, ov_sh = ops.dsv41_stoch_verify_merge_tp2(
+            gathered_pkt, draft_mx, topk_op, topp_op, minp_op, vocab_size, 424242
+        )
+        mx.eval(p_ref, r_ref, d_ref, p_sh, r_sh, d_sh, ov_sh)
+        assert ov_sh.tolist() == [0] * m_rows
+        np.testing.assert_allclose(np.array(p_sh.tolist()), np.array(p_ref.tolist()), atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(np.array(r_sh.tolist()), np.array(r_ref.tolist()), atol=1e-5, rtol=1e-5)
+        assert d_sh.tolist() == d_ref.tolist()
+
+        # 2. Controller-level parity: unfiltered (top_p=1.0), default (top_p=0.95), top_k+top_p,
+        # and both use_block_verification modes across shard 0 & shard 1.
+        segs = (
+            PagedDecodeSegment("r0", (1, top_idx_0, shard1_top, 3), start_row=0, num_query_tokens=4, draft_token_ids=(top_idx_0, shard1_top, 3), cache_start_pos=8, block_ids=((0,),)),
+            PagedDecodeSegment("r1", (5, 100, 1200), start_row=4, num_query_tokens=3, draft_token_ids=(100, 1200), cache_start_pos=12, block_ids=((1,),)),
+        )
+        for sp_kwargs in (
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 0},
+            {"temperature": 0.7, "top_p": 1.0, "top_k": 0},
+            {"temperature": 1.0, "top_p": 0.95, "top_k": 0},
+            {"temperature": 0.8, "top_p": 0.90, "top_k": 50},
+        ):
+            reqs = [("r0", _req_state(**sp_kwargs)), ("r1", _req_state(**sp_kwargs))]
+            for use_block in (False, True):
+                ctrl = SpeculativeDecodeController(
+                    allow_stochastic=True, use_block_verification=use_block
+                )
+                ref_prep = ctrl.prepare_stoch_verify(
+                    full_valid[None], reqs, segs, step_seed=987654
+                )
+                assert ref_prep is not None
+                ref_toks = ctrl.finish_stoch_verify(ref_prep)
+
+                # Helper gather simulating rank-0 + rank-1 all_gather on the same step inputs.
+                row_drafts = [*segs[0].draft_token_ids, -1, *segs[1].draft_token_ids, -1]
+                row_temps = [float(sp_kwargs["temperature"])] * m_rows
+
+                def _gather_sim(
+                    arr0: mx.array,
+                    *,
+                    _s1=s1,
+                    _row_drafts=row_drafts,
+                    _row_temps=row_temps,
+                ) -> mx.array:
+                    if arr0.shape[-1] == 5:
+                        pkt_b = ops.dsv41_stoch_verify_shard_unfiltered(
+                            _s1,
+                            mx.array(_row_drafts, dtype=mx.int32),
+                            mx.array(_row_temps, dtype=mx.float32),
+                            v_local,
+                            vocab_size,
+                            987654,
+                        )
+                        return mx.stack([arr0, pkt_b], axis=0)
+                    pkt_b = ops.dsv41_stoch_verify_shard_topk_packet(
+                        _s1,
+                        mx.array(_row_drafts, dtype=mx.int32),
+                        mx.array(_row_temps, dtype=mx.float32),
+                        v_local,
+                        vocab_size,
+                    )
+                    return mx.stack([arr0, pkt_b], axis=0)
+
+                sh_prep = ctrl.prepare_stoch_verify_sharded(
+                    s0[None],
+                    reqs,
+                    segs,
+                    local_vocab_offset=0,
+                    vocab_size=vocab_size,
+                    all_gather_fn=_gather_sim,
+                    step_seed=987654,
+                )
+                assert sh_prep is not None
+                sh_toks = ctrl.finish_stoch_verify(sh_prep)
+                mx.eval(
+                    ref_prep.p_accept_all,
+                    ref_prep.res_sum_all,
+                    sh_prep.p_accept_all,
+                    sh_prep.res_sum_all,
+                )
+                np.testing.assert_allclose(
+                    np.array(sh_prep.p_accept_all.tolist()),
+                    np.array(ref_prep.p_accept_all.tolist()),
+                    atol=1e-5,
+                    rtol=1e-5,
+                )
+                np.testing.assert_allclose(
+                    np.array(sh_prep.res_sum_all.tolist()),
+                    np.array(ref_prep.res_sum_all.tolist()),
+                    atol=1e-5,
+                    rtol=1e-5,
+                )
+                assert sh_prep.draws_all.tolist() == ref_prep.draws_all.tolist()
+                assert sh_toks == ref_toks
+
+    # 3. Flat uniform distribution (>1024 kept by top_p=0.95) triggers overflow fallback cleanly.
+    flat_logits = mx.zeros((1, 2, 2 * v_local), dtype=mx.bfloat16)
+    flat_segs = (
+        PagedDecodeSegment("r0", (1, 2), start_row=0, num_query_tokens=2, draft_token_ids=(2,), cache_start_pos=4, block_ids=((0,),)),
+    )
+    flat_reqs = [("r0", _req_state(temperature=1.0, top_p=0.95))]
+    ctrl = SpeculativeDecodeController(allow_stochastic=True, use_block_verification=True)
+    ref_flat = ctrl.prepare_stoch_verify(flat_logits[:, :, :129280], flat_reqs, flat_segs, step_seed=31415)
+    assert ref_flat is not None
+    exp_flat = ctrl.finish_stoch_verify(ref_flat)
+
+    fallback_calls = 0
+
+    def _flat_gather(arr: mx.array) -> mx.array:
+        nonlocal fallback_calls
+        if arr.shape[-1] == 2054:
+            pkt1 = ops.dsv41_stoch_verify_shard_topk_packet(
+                flat_logits[0, :, v_local:],
+                mx.array([2, -1], dtype=mx.int32),
+                mx.array([1.0, 1.0], dtype=mx.float32),
+                v_local,
+                129280,
+            )
+            return mx.stack([arr, pkt1], axis=0)
+        fallback_calls += 1
+        return mx.stack([arr, flat_logits[0, :, v_local:]], axis=0)
+
+    sh_flat = ctrl.prepare_stoch_verify_sharded(
+        flat_logits[:, :, :v_local],
+        flat_reqs,
+        flat_segs,
+        local_vocab_offset=0,
+        vocab_size=129280,
+        all_gather_fn=_flat_gather,
+        step_seed=31415,
+    )
+    assert sh_flat is not None
+    got_flat = ctrl.finish_stoch_verify(sh_flat)
+    assert sh_flat.row_overflow is not None and sh_flat.row_overflow.tolist() == [1, 1]
+    assert fallback_calls == 1
+    assert got_flat == exp_flat
+
+    # 4. MetalModelRunner._can_use_vocab_parallel_stoch gating checks.
+    runner = MetalModelRunner.__new__(MetalModelRunner)
+    runner.tp = SimpleNamespace(size=2, rank=0)  # type: ignore[assignment]
+    runner._selective_logits_supported = True
+    runner._forward_model = object()
+    runner._spec_decode_controller = ctrl
+    runner._model_adapter = SimpleNamespace(  # type: ignore[assignment]
+        supports_vocab_parallel_logits=lambda _m: True
+    )
+    sched_ok = SimpleNamespace(has_structured_output_requests=False)
+    segs_ok = (
+        PagedDecodeSegment("r0", (1, 2), 0, 2, (2,), 4, ((0,),)),
+    )
+    reqs_stoch = [("r0", _req_state(temperature=1.0, top_p=0.95))]
+    assert runner._can_use_vocab_parallel_stoch(
+        sched_ok,  # type: ignore[arg-type]
+        reqs_stoch,  # type: ignore[arg-type]
+        [],
+        segs_ok,
+        use_vp_greedy=False,
+        collect_target_hidden_states=False,
+        needs_prompt_logprob_rows=False,
+    )
+    assert not runner._can_use_vocab_parallel_stoch(
+        sched_ok,  # type: ignore[arg-type]
+        [("r0", _req_state(temperature=0.0)), ("r1", _req_state(temperature=1.0, top_p=0.95))],  # type: ignore[arg-type]
+        [],
+        segs_ok,
+        use_vp_greedy=False,
+        collect_target_hidden_states=False,
+        needs_prompt_logprob_rows=False,
+    )
+    st_pen = _req_state(temperature=1.0, top_p=0.95)
+    st_pen.sampling_params.presence_penalty = 0.2
+    assert not runner._can_use_vocab_parallel_stoch(
+        sched_ok,  # type: ignore[arg-type]
+        [("r0", st_pen)],  # type: ignore[arg-type]
+        [],
+        segs_ok,
+        use_vp_greedy=False,
+        collect_target_hidden_states=False,
+        needs_prompt_logprob_rows=False,
+    )
+    st_lp = _req_state(temperature=1.0, top_p=0.95)
+    st_lp.sampling_params.logprobs = 1
+    assert not runner._can_use_vocab_parallel_stoch(
+        sched_ok,  # type: ignore[arg-type]
+        [("r0", st_lp)],  # type: ignore[arg-type]
+        [],
+        segs_ok,
+        use_vp_greedy=False,
+        collect_target_hidden_states=False,
+        needs_prompt_logprob_rows=False,
+    )
+    assert not runner._can_use_vocab_parallel_stoch(
+        SimpleNamespace(has_structured_output_requests=True),  # type: ignore[arg-type]
+        reqs_stoch,  # type: ignore[arg-type]
+        [],
+        segs_ok,
+        use_vp_greedy=False,
+        collect_target_hidden_states=False,
+        needs_prompt_logprob_rows=False,
+    )
+    runner.tp = SimpleNamespace(size=1, rank=0)  # type: ignore[assignment]
+    assert not runner._can_use_vocab_parallel_stoch(
+        sched_ok,  # type: ignore[arg-type]
+        reqs_stoch,  # type: ignore[arg-type]
+        [],
+        segs_ok,
+        use_vp_greedy=False,
+        collect_target_hidden_states=False,
+        needs_prompt_logprob_rows=False,
+    )

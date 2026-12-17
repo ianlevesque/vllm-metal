@@ -367,6 +367,35 @@ std::tuple<array, array, array> dsv41_stoch_verify_fn(
     const array& draft_tokens,
     uint64_t seed = 0ULL);
 
+array dsv41_stoch_verify_shard_unfiltered_fn(
+    const array& local_logits,
+    const array& draft_tokens,
+    const array& temperatures,
+    int vocab_offset,
+    int vocab_size,
+    uint64_t seed = 0ULL);
+
+std::tuple<array, array, array> dsv41_stoch_verify_merge_unfiltered_fn(
+    const array& gathered,
+    const array& draft_tokens,
+    int vocab_size);
+
+array dsv41_stoch_verify_shard_topk_packet_fn(
+    const array& local_logits,
+    const array& draft_tokens,
+    const array& temperatures,
+    int vocab_offset,
+    int vocab_size);
+
+std::tuple<array, array, array, array> dsv41_stoch_verify_merge_tp2_fn(
+    const array& gathered,
+    const array& draft_tokens,
+    const array& top_k,
+    const array& top_p,
+    const array& min_p,
+    int vocab_size,
+    uint64_t seed = 0ULL);
+
 array dsv41_mxfp8_grouped_proj_fn(
     const array& x,
     const array& w,

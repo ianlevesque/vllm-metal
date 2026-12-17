@@ -951,6 +951,7 @@ class MetalModelRunner:
         collect_hidden_states: bool = False,
         logits_indices: mx.array | None = None,
         greedy_tokens_only: bool = False,
+        local_logits_only: bool = False,
     ) -> TargetModelForwardOutput:
         capture: dict[str, Any] = (
             {"aux_capture": self._aux_capture} if self._aux_capture is not None else {}
@@ -962,8 +963,34 @@ class MetalModelRunner:
             collect_hidden_states=collect_hidden_states,
             logits_indices=logits_indices,
             greedy_tokens_only=greedy_tokens_only,
+            local_logits_only=local_logits_only,
             **capture,
         )
+
+    @staticmethod
+    def _is_unmutated_sampling_params(sp: Any) -> bool:
+        if sp is None:
+            return False
+        if (
+            getattr(sp, "logprobs", None) is not None
+            or getattr(sp, "num_logprobs", None) is not None
+            or getattr(sp, "prompt_logprobs", None) is not None
+        ):
+            return False
+        if (
+            float(getattr(sp, "presence_penalty", 0.0)) != 0.0
+            or float(getattr(sp, "frequency_penalty", 0.0)) != 0.0
+            or float(getattr(sp, "repetition_penalty", 1.0)) != 1.0
+        ):
+            return False
+        if (
+            getattr(sp, "logit_bias", None)
+            or getattr(sp, "allowed_token_ids", None)
+            or getattr(sp, "bad_words_token_ids", None)
+            or int(getattr(sp, "min_tokens", 0) or 0) != 0
+        ):
+            return False
+        return True
 
     def _can_use_vocab_parallel_greedy(
         self,
@@ -989,28 +1016,54 @@ class MetalModelRunner:
         if not sampling_params_to_check:
             return False
         for sp in sampling_params_to_check:
-            if sp is None:
+            if not self._is_unmutated_sampling_params(sp):
                 return False
             if float(getattr(sp, "temperature", 1.0)) >= GREEDY_TEMPERATURE_EPS:
                 return False
-            if (
-                getattr(sp, "logprobs", None) is not None
-                or getattr(sp, "num_logprobs", None) is not None
-                or getattr(sp, "prompt_logprobs", None) is not None
-            ):
+        return True
+
+    def _can_use_vocab_parallel_stoch(
+        self,
+        scheduler_output: SchedulerOutput,
+        decode_reqs: list[tuple[str, RequestState]],
+        prefill_reqs: list[PrefillRequest],
+        decode_segments: tuple[PagedDecodeSegment, ...],
+        *,
+        use_vp_greedy: bool,
+        collect_target_hidden_states: bool,
+        needs_prompt_logprob_rows: bool,
+    ) -> bool:
+        """Whether TP=2 stochastic spec verify can bypass full-vocab logits all_gather."""
+        if self.tp is None or self.tp.size != 2:
+            return False
+        if use_vp_greedy or collect_target_hidden_states:
+            return False
+        if not self._selective_logits_supported:
+            return False
+        if prefill_reqs or not decode_reqs:
+            return False
+        if not any(segment.draft_token_ids for segment in decode_segments):
+            return False
+        if scheduler_output.has_structured_output_requests or needs_prompt_logprob_rows:
+            return False
+        if self._needs_rank1_sampling(decode_reqs, prefill_reqs):
+            return False
+        spec_controller = getattr(self, "_spec_decode_controller", None)
+        if spec_controller is None:
+            return False
+        if not self._model_adapter.supports_vocab_parallel_logits(self._forward_model):
+            return False
+        for req_id, state in decode_reqs:
+            if not spec_controller.can_verify_request(req_id, state):
                 return False
-            if (
-                float(getattr(sp, "presence_penalty", 0.0)) != 0.0
-                or float(getattr(sp, "frequency_penalty", 0.0)) != 0.0
-                or float(getattr(sp, "repetition_penalty", 1.0)) != 1.0
-            ):
+            if getattr(state, "generator", None) is not None:
                 return False
-            if (
-                getattr(sp, "logit_bias", None)
-                or getattr(sp, "allowed_token_ids", None)
-                or getattr(sp, "bad_words_token_ids", None)
-                or int(getattr(sp, "min_tokens", 0) or 0) != 0
-            ):
+            sp = getattr(state, "sampling_params", None)
+            if not self._is_unmutated_sampling_params(sp):
+                return False
+            if float(getattr(sp, "min_p", 0.0) or 0.0) != 0.0:
+                return False
+            if float(getattr(sp, "temperature", 1.0)) < GREEDY_TEMPERATURE_EPS:
                 return False
         return True
 
@@ -1779,6 +1832,8 @@ class MetalModelRunner:
 
         logits: mx.array | None = None
         greedy_token_ids: mx.array | None = None
+        local_logits: mx.array | None = None
+        local_vocab_offset = 0
         # Overwritten by the branch that runs the target forward; the other
         # branches project nothing, so the packed boundaries stand.
         logits_layout = _PagedLogitsLayout(None, cu_seqlens)
@@ -2002,15 +2057,27 @@ class MetalModelRunner:
                         prefill_reqs,
                         needs_prompt_logprob_rows=needs_prompt_logprob_rows,
                     )
+                    use_vp_stoch = self._can_use_vocab_parallel_stoch(
+                        scheduler_output,
+                        decode_reqs,
+                        prefill_reqs,
+                        decode_segments,
+                        use_vp_greedy=use_vp_greedy,
+                        collect_target_hidden_states=collect_target_hidden_states,
+                        needs_prompt_logprob_rows=needs_prompt_logprob_rows,
+                    )
                     target_output = self._target_forward(
                         input_ids,
                         cache=offset_caches,
                         collect_hidden_states=collect_target_hidden_states,
                         logits_indices=logits_layout.indices,
                         greedy_tokens_only=use_vp_greedy,
+                        local_logits_only=use_vp_stoch,
                     )
                     logits = target_output.logits
                     greedy_token_ids = target_output.greedy_token_ids
+                    local_logits = target_output.local_logits
+                    local_vocab_offset = target_output.local_vocab_offset
                     target_hidden_states = target_output.hidden_states
                     target_aux_hidden_states = target_output.aux_hidden_states
                     del target_output
@@ -2038,6 +2105,27 @@ class MetalModelRunner:
             if target_hidden_states is not None:
                 forward_outputs.append(target_hidden_states)
             self._submit_paged_forward_outputs(*forward_outputs)
+        elif local_logits is not None:
+            spec_controller = getattr(self, "_spec_decode_controller", None)
+            assert spec_controller is not None and self.tp is not None
+            lockstep_tp_spec_verify = True
+            lockstep_step_seed = self._next_lockstep_step_seed()
+            prepared_stoch_verify = spec_controller.prepare_stoch_verify_sharded(
+                local_logits,
+                decode_reqs,
+                decode_segments,
+                local_vocab_offset=local_vocab_offset,
+                vocab_size=self._vocab_size,
+                tp_group=self.tp.group,
+                step_seed=lockstep_step_seed,
+            )
+            assert prepared_stoch_verify is not None
+            forward_outputs = list(prepared_stoch_verify.eval_arrays)
+            forward_outputs.extend(target_aux_hidden_states)
+            if target_hidden_states is not None:
+                forward_outputs.append(target_hidden_states)
+            self._submit_paged_forward_outputs(*forward_outputs)
+            logits = None
         else:
             assert logits is not None
             if logits.shape[-1] > self._vocab_size:

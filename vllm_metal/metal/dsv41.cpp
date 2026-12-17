@@ -2198,6 +2198,278 @@ class DSV41StochVerifyPrimitive : public Primitive {
   uint32_t seed_hi_;
 };
 
+class DSV41StochVerifyShardUnfilteredPrimitive : public Primitive {
+ public:
+  DSV41StochVerifyShardUnfilteredPrimitive(
+      Stream stream,
+      std::string dtype_suffix,
+      int vocab_offset,
+      int vocab_size,
+      uint32_t seed_lo,
+      uint32_t seed_hi)
+      : Primitive(stream),
+        dtype_suffix_(std::move(dtype_suffix)),
+        vocab_offset_(vocab_offset),
+        vocab_size_(vocab_size),
+        seed_lo_(seed_lo),
+        seed_hi_(seed_hi) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error(
+        "dsv41_stoch_verify_shard_unfiltered only supports GPU");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    array& out = outputs[0];
+    out.set_data(allocator::malloc(out.nbytes()));
+    const array& local_logits = inputs[0];
+    const array& draft_tokens = inputs[1];
+    const array& temperatures = inputs[2];
+    const int m_rows = static_cast<int>(local_logits.shape(0));
+    const int v_local = static_cast<int>(local_logits.shape(1));
+    if (m_rows == 0 || v_local == 0) {
+      return;
+    }
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    auto* lib = d.get_library("paged_mla_kern");
+    const std::string kname =
+        "dsv41_stoch_verify_shard_unfiltered_" + dtype_suffix_;
+    auto* kernel = d.get_kernel(kname, lib, kname, {});
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(out, 0);
+    enc.set_input_array(local_logits, 1);
+    enc.set_input_array(draft_tokens, 2);
+    enc.set_input_array(temperatures, 3);
+    enc.set_bytes(v_local, 4);
+    enc.set_bytes(vocab_offset_, 5);
+    enc.set_bytes(vocab_size_, 6);
+    enc.set_bytes(seed_lo_, 7);
+    enc.set_bytes(seed_hi_, 8);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(m_rows, 1, 1), MTL::Size::Make(512, 1, 1));
+  }
+
+  const char* name() const override {
+    return "DSV41StochVerifyShardUnfiltered";
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs =
+        dynamic_cast<const DSV41StochVerifyShardUnfilteredPrimitive*>(&other);
+    return rhs && rhs->dtype_suffix_ == dtype_suffix_ &&
+        rhs->vocab_offset_ == vocab_offset_ &&
+        rhs->vocab_size_ == vocab_size_ && rhs->seed_lo_ == seed_lo_ &&
+        rhs->seed_hi_ == seed_hi_;
+  }
+
+ private:
+  std::string dtype_suffix_;
+  int vocab_offset_;
+  int vocab_size_;
+  uint32_t seed_lo_;
+  uint32_t seed_hi_;
+};
+
+class DSV41StochVerifyMergeUnfilteredPrimitive : public Primitive {
+ public:
+  DSV41StochVerifyMergeUnfilteredPrimitive(Stream stream, int vocab_size)
+      : Primitive(stream), vocab_size_(vocab_size) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error(
+        "dsv41_stoch_verify_merge_unfiltered only supports GPU");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    for (auto& o : outputs) {
+      o.set_data(allocator::malloc(o.nbytes()));
+    }
+    const array& gathered = inputs[0];
+    const array& draft_tokens = inputs[1];
+    const int world = static_cast<int>(gathered.shape(0));
+    const int m_rows = static_cast<int>(gathered.shape(1));
+    if (m_rows == 0) {
+      return;
+    }
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* kernel = d.get_kernel(
+        "dsv41_stoch_verify_merge_unfiltered",
+        lib,
+        "dsv41_stoch_verify_merge_unfiltered",
+        {});
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(outputs[0], 0);
+    enc.set_output_array(outputs[1], 1);
+    enc.set_output_array(outputs[2], 2);
+    enc.set_input_array(gathered, 3);
+    enc.set_input_array(draft_tokens, 4);
+    enc.set_bytes(world, 5);
+    enc.set_bytes(m_rows, 6);
+    enc.set_bytes(vocab_size_, 7);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(m_rows, 1, 1), MTL::Size::Make(32, 1, 1));
+  }
+
+  const char* name() const override {
+    return "DSV41StochVerifyMergeUnfiltered";
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs =
+        dynamic_cast<const DSV41StochVerifyMergeUnfilteredPrimitive*>(&other);
+    return rhs && rhs->vocab_size_ == vocab_size_;
+  }
+
+ private:
+  int vocab_size_;
+};
+
+class DSV41StochVerifyShardTopkPacketPrimitive : public Primitive {
+ public:
+  DSV41StochVerifyShardTopkPacketPrimitive(
+      Stream stream,
+      std::string dtype_suffix,
+      int vocab_offset,
+      int vocab_size)
+      : Primitive(stream),
+        dtype_suffix_(std::move(dtype_suffix)),
+        vocab_offset_(vocab_offset),
+        vocab_size_(vocab_size) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error(
+        "dsv41_stoch_verify_shard_topk_packet only supports GPU");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    array& out = outputs[0];
+    out.set_data(allocator::malloc(out.nbytes()));
+    const array& local_logits = inputs[0];
+    const array& draft_tokens = inputs[1];
+    const array& temperatures = inputs[2];
+    const int m_rows = static_cast<int>(local_logits.shape(0));
+    const int v_local = static_cast<int>(local_logits.shape(1));
+    if (m_rows == 0 || v_local == 0) {
+      return;
+    }
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    auto* lib = d.get_library("paged_mla_kern");
+    const std::string kname =
+        "dsv41_stoch_verify_shard_topk_packet_" + dtype_suffix_;
+    auto* kernel = d.get_kernel(kname, lib, kname, {});
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(out, 0);
+    enc.set_input_array(local_logits, 1);
+    enc.set_input_array(draft_tokens, 2);
+    enc.set_input_array(temperatures, 3);
+    enc.set_bytes(v_local, 4);
+    enc.set_bytes(vocab_offset_, 5);
+    enc.set_bytes(vocab_size_, 6);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(m_rows, 1, 1), MTL::Size::Make(512, 1, 1));
+  }
+
+  const char* name() const override {
+    return "DSV41StochVerifyShardTopkPacket";
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs =
+        dynamic_cast<const DSV41StochVerifyShardTopkPacketPrimitive*>(&other);
+    return rhs && rhs->dtype_suffix_ == dtype_suffix_ &&
+        rhs->vocab_offset_ == vocab_offset_ &&
+        rhs->vocab_size_ == vocab_size_;
+  }
+
+ private:
+  std::string dtype_suffix_;
+  int vocab_offset_;
+  int vocab_size_;
+};
+
+class DSV41StochVerifyMergeTp2Primitive : public Primitive {
+ public:
+  DSV41StochVerifyMergeTp2Primitive(
+      Stream stream, int vocab_size, uint32_t seed_lo, uint32_t seed_hi)
+      : Primitive(stream),
+        vocab_size_(vocab_size),
+        seed_lo_(seed_lo),
+        seed_hi_(seed_hi) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("dsv41_stoch_verify_merge_tp2 only supports GPU");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    for (auto& o : outputs) {
+      o.set_data(allocator::malloc(o.nbytes()));
+    }
+    const array& gathered = inputs[0];
+    const array& draft_tokens = inputs[1];
+    const array& top_k = inputs[2];
+    const array& top_p = inputs[3];
+    const array& min_p = inputs[4];
+    const int m_rows = static_cast<int>(gathered.shape(1));
+    if (m_rows == 0) {
+      return;
+    }
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* kernel = d.get_kernel(
+        "dsv41_stoch_verify_merge_tp2", lib, "dsv41_stoch_verify_merge_tp2", {});
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(outputs[0], 0);
+    enc.set_output_array(outputs[1], 1);
+    enc.set_output_array(outputs[2], 2);
+    enc.set_output_array(outputs[3], 3);
+    enc.set_input_array(gathered, 4);
+    enc.set_input_array(draft_tokens, 5);
+    enc.set_input_array(top_k, 6);
+    enc.set_input_array(top_p, 7);
+    enc.set_input_array(min_p, 8);
+    enc.set_bytes(m_rows, 9);
+    enc.set_bytes(vocab_size_, 10);
+    enc.set_bytes(seed_lo_, 11);
+    enc.set_bytes(seed_hi_, 12);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(m_rows, 1, 1), MTL::Size::Make(512, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41StochVerifyMergeTp2"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41StochVerifyMergeTp2Primitive*>(&other);
+    return rhs && rhs->vocab_size_ == vocab_size_ &&
+        rhs->seed_lo_ == seed_lo_ && rhs->seed_hi_ == seed_hi_;
+  }
+
+ private:
+  int vocab_size_;
+  uint32_t seed_lo_;
+  uint32_t seed_hi_;
+};
+
 class DSV41Mxfp8GroupedProjPrimitive : public Primitive {
  public:
   DSV41Mxfp8GroupedProjPrimitive(Stream stream, int bm, int split_k, bool use_nax)
@@ -4163,4 +4435,173 @@ array dsv41_indexer_cand_blocks_sorted_fn(
       int32,
       std::move(prim),
       {contiguous_if_needed(scores), contiguous_if_needed(query_pos)});
+}
+
+array dsv41_stoch_verify_shard_unfiltered_fn(
+    const array& local_logits,
+    const array& draft_tokens,
+    const array& temperatures,
+    int vocab_offset,
+    int vocab_size,
+    uint64_t seed) {
+  if (local_logits.ndim() != 2 || local_logits.shape(1) <= 0 ||
+      draft_tokens.ndim() != 1 ||
+      draft_tokens.shape(0) != local_logits.shape(0) ||
+      temperatures.ndim() != 1 ||
+      temperatures.shape(0) != local_logits.shape(0) ||
+      vocab_offset < 0 || vocab_size <= 0) {
+    throw std::invalid_argument(
+        "dsv41_stoch_verify_shard_unfiltered: invalid input shapes or vocab bounds");
+  }
+  const std::string suffix = dsv41_kernel_suffix(local_logits.dtype(), true);
+  const int m_rows = static_cast<int>(local_logits.shape(0));
+  if (m_rows == 0) {
+    return zeros({0, 5}, float32);
+  }
+  auto s = default_stream(Device::gpu);
+  array dt_in = (draft_tokens.dtype() == int32)
+      ? contiguous_if_needed(draft_tokens)
+      : contiguous_if_needed(astype(draft_tokens, int32, s));
+  array t_in = (temperatures.dtype() == float32)
+      ? contiguous_if_needed(temperatures)
+      : contiguous_if_needed(astype(temperatures, float32, s));
+  const uint32_t seed_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
+  const uint32_t seed_hi = static_cast<uint32_t>((seed >> 32) & 0xFFFFFFFFULL);
+  auto prim = std::make_shared<DSV41StochVerifyShardUnfilteredPrimitive>(
+      s, suffix, vocab_offset, vocab_size, seed_lo, seed_hi);
+  return array(
+      {m_rows, 5},
+      float32,
+      std::move(prim),
+      {contiguous_if_needed(local_logits), std::move(dt_in), std::move(t_in)});
+}
+
+std::tuple<array, array, array> dsv41_stoch_verify_merge_unfiltered_fn(
+    const array& gathered,
+    const array& draft_tokens,
+    int vocab_size) {
+  if (gathered.ndim() != 3 || gathered.shape(0) <= 0 ||
+      gathered.shape(0) > 32 || gathered.shape(2) != 5 ||
+      draft_tokens.ndim() != 1 || draft_tokens.shape(0) != gathered.shape(1) ||
+      vocab_size <= 0) {
+    throw std::invalid_argument(
+        "dsv41_stoch_verify_merge_unfiltered: expected [W<=32, M, 5] gathered and [M] draft_tokens");
+  }
+  const int m_rows = static_cast<int>(gathered.shape(1));
+  if (m_rows == 0) {
+    return {zeros({0}, float32), zeros({0}, float32), zeros({0}, int32)};
+  }
+  auto s = default_stream(Device::gpu);
+  array g_in = (gathered.dtype() == float32)
+      ? contiguous_if_needed(gathered)
+      : contiguous_if_needed(astype(gathered, float32, s));
+  array dt_in = (draft_tokens.dtype() == int32)
+      ? contiguous_if_needed(draft_tokens)
+      : contiguous_if_needed(astype(draft_tokens, int32, s));
+  auto prim =
+      std::make_shared<DSV41StochVerifyMergeUnfilteredPrimitive>(s, vocab_size);
+  auto outputs = array::make_arrays(
+      {Shape{m_rows}, Shape{m_rows}, Shape{m_rows}},
+      {float32, float32, int32},
+      std::move(prim),
+      {std::move(g_in), std::move(dt_in)});
+  return {outputs[0], outputs[1], outputs[2]};
+}
+
+array dsv41_stoch_verify_shard_topk_packet_fn(
+    const array& local_logits,
+    const array& draft_tokens,
+    const array& temperatures,
+    int vocab_offset,
+    int vocab_size) {
+  if (local_logits.ndim() != 2 || local_logits.shape(1) <= 0 ||
+      draft_tokens.ndim() != 1 ||
+      draft_tokens.shape(0) != local_logits.shape(0) ||
+      temperatures.ndim() != 1 ||
+      temperatures.shape(0) != local_logits.shape(0) ||
+      vocab_offset < 0 || vocab_size <= 0) {
+    throw std::invalid_argument(
+        "dsv41_stoch_verify_shard_topk_packet: invalid input shapes or vocab bounds");
+  }
+  const std::string suffix = dsv41_kernel_suffix(local_logits.dtype(), true);
+  const int m_rows = static_cast<int>(local_logits.shape(0));
+  constexpr int kPktStride = 2054;
+  if (m_rows == 0) {
+    return zeros({0, kPktStride}, float32);
+  }
+  auto s = default_stream(Device::gpu);
+  array dt_in = (draft_tokens.dtype() == int32)
+      ? contiguous_if_needed(draft_tokens)
+      : contiguous_if_needed(astype(draft_tokens, int32, s));
+  array t_in = (temperatures.dtype() == float32)
+      ? contiguous_if_needed(temperatures)
+      : contiguous_if_needed(astype(temperatures, float32, s));
+  auto prim = std::make_shared<DSV41StochVerifyShardTopkPacketPrimitive>(
+      s, suffix, vocab_offset, vocab_size);
+  return array(
+      {m_rows, kPktStride},
+      float32,
+      std::move(prim),
+      {contiguous_if_needed(local_logits), std::move(dt_in), std::move(t_in)});
+}
+
+std::tuple<array, array, array, array> dsv41_stoch_verify_merge_tp2_fn(
+    const array& gathered,
+    const array& draft_tokens,
+    const array& top_k,
+    const array& top_p,
+    const array& min_p,
+    int vocab_size,
+    uint64_t seed) {
+  constexpr int kPktStride = 2054;
+  if (gathered.ndim() != 3 || gathered.shape(0) != 2 ||
+      gathered.shape(2) != kPktStride || draft_tokens.ndim() != 1 ||
+      top_k.ndim() != 1 || top_p.ndim() != 1 || min_p.ndim() != 1 ||
+      vocab_size <= 0) {
+    throw std::invalid_argument(
+        "dsv41_stoch_verify_merge_tp2: expected [2, M, 2054] gathered and 1-D per-row controls");
+  }
+  const int m_rows = static_cast<int>(gathered.shape(1));
+  if (draft_tokens.shape(0) != m_rows || top_k.shape(0) != m_rows ||
+      top_p.shape(0) != m_rows || min_p.shape(0) != m_rows) {
+    throw std::invalid_argument(
+        "dsv41_stoch_verify_merge_tp2: mismatched M row count across inputs");
+  }
+  if (m_rows == 0) {
+    return {
+        zeros({0}, float32),
+        zeros({0}, float32),
+        zeros({0}, int32),
+        zeros({0}, int32)};
+  }
+  auto s = default_stream(Device::gpu);
+  array g_in = (gathered.dtype() == float32)
+      ? contiguous_if_needed(gathered)
+      : contiguous_if_needed(astype(gathered, float32, s));
+  array dt_in = (draft_tokens.dtype() == int32)
+      ? contiguous_if_needed(draft_tokens)
+      : contiguous_if_needed(astype(draft_tokens, int32, s));
+  array tk_in = (top_k.dtype() == int32)
+      ? contiguous_if_needed(top_k)
+      : contiguous_if_needed(astype(top_k, int32, s));
+  array tp_in = (top_p.dtype() == float32)
+      ? contiguous_if_needed(top_p)
+      : contiguous_if_needed(astype(top_p, float32, s));
+  array mp_in = (min_p.dtype() == float32)
+      ? contiguous_if_needed(min_p)
+      : contiguous_if_needed(astype(min_p, float32, s));
+  const uint32_t seed_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
+  const uint32_t seed_hi = static_cast<uint32_t>((seed >> 32) & 0xFFFFFFFFULL);
+  auto prim = std::make_shared<DSV41StochVerifyMergeTp2Primitive>(
+      s, vocab_size, seed_lo, seed_hi);
+  auto outputs = array::make_arrays(
+      {Shape{m_rows}, Shape{m_rows}, Shape{m_rows}, Shape{m_rows}},
+      {float32, float32, int32, int32},
+      std::move(prim),
+      {std::move(g_in),
+       std::move(dt_in),
+       std::move(tk_in),
+       std::move(tp_in),
+       std::move(mp_in)});
+  return {outputs[0], outputs[1], outputs[2], outputs[3]};
 }

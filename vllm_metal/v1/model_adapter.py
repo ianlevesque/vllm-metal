@@ -141,6 +141,8 @@ class TargetModelForwardOutput:
     hidden_states: mx.array | None = None
     aux_hidden_states: tuple[mx.array, ...] = ()
     greedy_token_ids: mx.array | None = None
+    local_logits: mx.array | None = None
+    local_vocab_offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -331,6 +333,7 @@ class ModelAdapter(Protocol):
         collect_hidden_states: bool = False,
         logits_indices: mx.array | None = None,
         greedy_tokens_only: bool = False,
+        local_logits_only: bool = False,
         aux_capture: AuxHiddenStateCapture | None = None,
     ) -> TargetModelForwardOutput:
         """Run the target text model and optionally retain target hidden states.
@@ -366,6 +369,18 @@ class ModelAdapter(Protocol):
         logits_indices: mx.array | None = None,
     ) -> mx.array:
         """Apply *model*'s ``project_greedy_tokens`` head to final or selected rows."""
+
+    def supports_vocab_parallel_logits(self, model: Any) -> bool:
+        """Whether *model* exposes an exact unscaled TP=2 local-logits head."""
+
+    def project_local_logits(
+        self,
+        model: Any,
+        hidden_states: mx.array,
+        *,
+        logits_indices: mx.array | None = None,
+    ) -> tuple[mx.array, int]:
+        """Apply *model*'s ``project_local_logits`` head and return ``(logits, offset)``."""
 
     def target_input_embeddings(self, model: Any, input_ids: mx.array) -> mx.array:
         """Return target/backbone-dim token embeddings for ``input_ids``."""
@@ -883,6 +898,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         collect_hidden_states: bool = False,
         logits_indices: mx.array | None = None,
         greedy_tokens_only: bool = False,
+        local_logits_only: bool = False,
         aux_capture: AuxHiddenStateCapture | None = None,
     ) -> TargetModelForwardOutput:
         """Run native execution with optional, separately returned auxiliary states."""
@@ -891,6 +907,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             "collect_hidden_states": collect_hidden_states,
             "logits_indices": logits_indices,
             "greedy_tokens_only": greedy_tokens_only,
+            "local_logits_only": local_logits_only,
         }
         if aux_capture is None:
             return self._target_forward(model, input_ids, **kwargs)
@@ -914,6 +931,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         collect_hidden_states: bool = False,
         logits_indices: mx.array | None = None,
         greedy_tokens_only: bool = False,
+        local_logits_only: bool = False,
     ) -> TargetModelForwardOutput:
         """Run the target model and return logits plus optional hidden states.
 
@@ -925,6 +943,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             logits_indices is None
             and not collect_hidden_states
             and not greedy_tokens_only
+            and not local_logits_only
         ):
             output = model(input_ids, cache=cache)
             return TargetModelForwardOutput(
@@ -946,6 +965,16 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                     model, hidden_states, logits_indices=logits_indices
                 ),
             )
+        if local_logits_only:
+            local_logits, local_vocab_offset = self.project_local_logits(
+                model, hidden_states, logits_indices=logits_indices
+            )
+            return TargetModelForwardOutput(
+                logits=None,
+                hidden_states=flat_hidden_states if collect_hidden_states else None,
+                local_logits=local_logits,
+                local_vocab_offset=local_vocab_offset,
+            )
         # The hidden states stay row-major over ALL input rows, so the drafter's
         # `target_hidden_row` keeps indexing the packed layout.
         return TargetModelForwardOutput(
@@ -955,18 +984,17 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             hidden_states=flat_hidden_states if collect_hidden_states else None,
         )
 
-    def supports_vocab_parallel_greedy(self, model: Any) -> bool:
-        """Whether *model* exposes an exact unscaled vocab-parallel greedy head."""
+    def _unscaled_vocab_head(self, model: Any) -> Any | None:
         text_model = self.text_model(model)
         args = getattr(text_model, "args", None)
         if hasattr(text_model, "compute_logits"):
-            return False
+            return None
         if getattr(text_model, "tie_word_embeddings", False) or getattr(
             args, "tie_word_embeddings", False
         ):
-            return False
+            return None
         if getattr(args, "output_multiplier", None) is not None:
-            return False
+            return None
         if (
             getattr(
                 text_model,
@@ -975,9 +1003,46 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             )
             is not None
         ):
-            return False
-        lm_head = getattr(text_model, "lm_head", None)
+            return None
+        return getattr(text_model, "lm_head", None)
+
+    def supports_vocab_parallel_greedy(self, model: Any) -> bool:
+        """Whether *model* exposes an exact unscaled vocab-parallel greedy head."""
+        lm_head = self._unscaled_vocab_head(model)
         return callable(getattr(lm_head, "project_greedy_tokens", None))
+
+    def supports_vocab_parallel_logits(self, model: Any) -> bool:
+        """Whether *model* exposes an exact unscaled TP=2 local-logits head."""
+        lm_head = self._unscaled_vocab_head(model)
+        group = getattr(lm_head, "sharding_group", None)
+        return (
+            callable(getattr(lm_head, "project_local_logits", None))
+            and group is not None
+            and group.size() == 2
+        )
+
+    def _project_head_method(
+        self,
+        model: Any,
+        hidden_states: mx.array,
+        method_name: str,
+        *,
+        logits_indices: mx.array | None = None,
+    ) -> tuple[Any, Any]:
+        text_model = self.text_model(model)
+        lm_head = getattr(text_model, "lm_head", None)
+        fn = getattr(lm_head, method_name, None)
+        if lm_head is None or not callable(fn):
+            raise RuntimeError(
+                f"{type(text_model).__name__}.lm_head does not implement {method_name}"
+            )
+        flat_hidden_states = self._flatten_target_hidden_states(hidden_states)
+        selected = (
+            flat_hidden_states
+            if logits_indices is None
+            else mx.take(flat_hidden_states, logits_indices, axis=0)
+        )
+        return fn(selected[None]), lm_head
 
     def project_greedy_tokens(
         self,
@@ -987,17 +1052,29 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         logits_indices: mx.array | None = None,
     ) -> mx.array:
         """Apply *model*'s ``project_greedy_tokens`` head to final or selected rows."""
-        text_model = self.text_model(model)
-        lm_head = getattr(text_model, "lm_head", None)
-        if lm_head is None or not callable(getattr(lm_head, "project_greedy_tokens", None)):
-            raise RuntimeError(
-                f"{type(text_model).__name__}.lm_head does not implement project_greedy_tokens"
-            )
-        flat_hidden_states = self._flatten_target_hidden_states(hidden_states)
-        if logits_indices is None:
-            return lm_head.project_greedy_tokens(flat_hidden_states[None])
-        selected_hidden_states = mx.take(flat_hidden_states, logits_indices, axis=0)
-        return lm_head.project_greedy_tokens(selected_hidden_states[None])
+        tokens, _ = self._project_head_method(
+            model,
+            hidden_states,
+            "project_greedy_tokens",
+            logits_indices=logits_indices,
+        )
+        return tokens
+
+    def project_local_logits(
+        self,
+        model: Any,
+        hidden_states: mx.array,
+        *,
+        logits_indices: mx.array | None = None,
+    ) -> tuple[mx.array, int]:
+        """Apply *model*'s ``project_local_logits`` head and return ``(logits, offset)``."""
+        local_logits, lm_head = self._project_head_method(
+            model,
+            hidden_states,
+            "project_local_logits",
+            logits_indices=logits_indices,
+        )
+        return local_logits, int(getattr(lm_head, "local_vocab_offset", 0))
 
     def project_logits(
         self,
