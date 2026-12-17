@@ -728,4 +728,12 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("x"), nb::arg("w"), nb::arg("scales"),
         "Split-K MMA grouped MXFP8 projection [G, T, K] @ [G, N, K]^T -> [T, G*N].");
 
+  m.def("dsv41_mxfp8_qmv", &dsv41_mxfp8_qmv_fn,
+        nb::arg("x"), nb::arg("w"), nb::arg("scales"), nb::arg("wk") = 4,
+        "2-D batched Apple NAX MXFP8 QMV projection x[..., K] @ w[N, K]^T -> x[..., N].");
+
+  m.def("dsv41_mxfp8_swiglu_qmv", &dsv41_mxfp8_swiglu_qmv_fn,
+        nb::arg("x"), nb::arg("w"), nb::arg("scales"), nb::arg("limit") = 0.0f,
+        "Fused Apple NAX MXFP8 gate+up projection + clamped SiLU(gate)*up.");
+
 }

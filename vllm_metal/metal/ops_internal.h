@@ -361,3 +361,13 @@ array dsv41_mxfp8_grouped_proj_fn(
     const array& x,
     const array& w,
     const array& scales);
+array dsv41_mxfp8_qmv_fn(
+    const array& x,
+    const array& w,
+    const array& scales,
+    int wk = 4);
+array dsv41_mxfp8_swiglu_qmv_fn(
+    const array& x,
+    const array& w,
+    const array& scales,
+    float limit = 0.0f);

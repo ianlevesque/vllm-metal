@@ -3286,3 +3286,108 @@ def test_wave36_nax_grouped_proj_and_gu_tg256_k1024() -> None:
             )
             assert diff_gu == 0.0, f"gate_up_tg256_k1024 bit mismatch dt={dt} lim={lim}: {diff_gu}"
             assert mx.array_equal(got_gu, ref_gu[:, :n_fast])
+
+
+def test_wave37_nax_qmv_2d_and_fused_swiglu() -> None:
+    ops = get_ops()
+    assert bool(ops.nax_ready()), "Expected NAX kernel library to be active on M5 Ultra"
+    mx.random.seed(3701)
+    k_dim, n_dim = 256, 64
+
+    # 1. Verify dsv41_mxfp8_qmv for wk in (4, 8), 2D and 3D inputs, bfloat16 & float16, NAX on & off.
+    for dt in (mx.bfloat16, mx.float16):
+        w_f = (mx.random.normal((n_dim, k_dim)) * 0.05).astype(dt)
+        w_q, s_q = mx.quantize(w_f, group_size=32, bits=8, mode="mxfp8")
+        mx.eval(w_q, s_q)
+        for m_rows in (0, 1, 5, 7, 14, 16, 17, 20):
+            x_2d = (mx.random.normal((m_rows, k_dim)) * 0.2).astype(dt)
+            x_3d = x_2d[None, :, :]
+            mx.eval(x_2d, x_3d)
+            ref_2d = mx.quantized_matmul(
+                x_2d, w_q, s_q, transpose=True, group_size=32, bits=8, mode="mxfp8"
+            )
+            ref_3d = ref_2d[None, :, :]
+            mx.eval(ref_2d, ref_3d)
+
+            for wk in (4, 8):
+                got_2d = ops.dsv41_mxfp8_qmv(x_2d, w_q, s_q, wk)
+                got_3d = ops.dsv41_mxfp8_qmv(x_3d, w_q, s_q, wk)
+                mx.eval(got_2d, got_3d)
+                assert got_2d.shape == (m_rows, n_dim) and got_2d.dtype == dt
+                assert got_3d.shape == (1, m_rows, n_dim) and got_3d.dtype == dt
+
+                ops.set_nax_enabled(False)
+                try:
+                    fb_2d = ops.dsv41_mxfp8_qmv(x_2d, w_q, s_q, wk)
+                    fb_3d = ops.dsv41_mxfp8_qmv(x_3d, w_q, s_q, wk)
+                    mx.eval(fb_2d, fb_3d)
+                finally:
+                    ops.set_nax_enabled(True)
+                assert fb_2d.shape == (m_rows, n_dim) and fb_2d.dtype == dt
+                assert fb_3d.shape == (1, m_rows, n_dim) and fb_3d.dtype == dt
+
+                if m_rows > 0:
+                    np.testing.assert_allclose(
+                        np.asarray(got_2d.astype(mx.float32)),
+                        np.asarray(ref_2d.astype(mx.float32)),
+                        atol=1.5e-2,
+                        rtol=1.5e-2,
+                    )
+                    np.testing.assert_allclose(
+                        np.asarray(got_3d.astype(mx.float32)),
+                        np.asarray(ref_3d.astype(mx.float32)),
+                        atol=1.5e-2,
+                        rtol=1.5e-2,
+                    )
+                    np.testing.assert_allclose(
+                        np.asarray(fb_2d.astype(mx.float32)),
+                        np.asarray(ref_2d.astype(mx.float32)),
+                        atol=1.5e-2,
+                        rtol=1.5e-2,
+                    )
+                    np.testing.assert_allclose(
+                        np.asarray(fb_3d.astype(mx.float32)),
+                        np.asarray(ref_3d.astype(mx.float32)),
+                        atol=1.5e-2,
+                        rtol=1.5e-2,
+                    )
+
+    # 2. Verify dsv41_mxfp8_swiglu_qmv against quantized_matmul + dsv41_swiglu_split.
+    h_dim = 64
+    for dt in (mx.bfloat16, mx.float16):
+        w_f = (mx.random.normal((2 * h_dim, k_dim)) * 0.05).astype(dt)
+        w_gu, s_gu = mx.quantize(w_f, group_size=32, bits=8, mode="mxfp8")
+        mx.eval(w_gu, s_gu)
+        for m_rows in (0, 1, 4, 7, 14, 17, 20):
+            x = (mx.random.normal((m_rows, k_dim)) * 0.25).astype(dt)
+            mx.eval(x)
+            for lim in (7.0, 0.0):
+                gu_ref = mx.quantized_matmul(
+                    x, w_gu, s_gu, transpose=True, group_size=32, bits=8, mode="mxfp8"
+                )
+                ref = ops.dsv41_swiglu_split(gu_ref, lim)
+                got = ops.dsv41_mxfp8_swiglu_qmv(x, w_gu, s_gu, lim)
+                mx.eval(ref, got)
+                assert got.shape == (m_rows, h_dim) and got.dtype == dt
+
+                ops.set_nax_enabled(False)
+                try:
+                    fb = ops.dsv41_mxfp8_swiglu_qmv(x, w_gu, s_gu, lim)
+                    mx.eval(fb)
+                finally:
+                    ops.set_nax_enabled(True)
+                assert fb.shape == (m_rows, h_dim) and fb.dtype == dt
+
+                if m_rows > 0:
+                    np.testing.assert_allclose(
+                        np.asarray(got.astype(mx.float32)),
+                        np.asarray(ref.astype(mx.float32)),
+                        atol=2e-2,
+                        rtol=2e-2,
+                    )
+                    np.testing.assert_allclose(
+                        np.asarray(fb.astype(mx.float32)),
+                        np.asarray(ref.astype(mx.float32)),
+                        atol=2e-2,
+                        rtol=2e-2,
+                    )

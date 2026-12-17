@@ -618,6 +618,50 @@ class _PagedTextModel(nn.Module):
         return out
 
 
+def _is_mxfp8_qlinear_nax_ok(mod: Any, *, min_out_align: int = 32) -> bool:
+    """Return True when ``mod`` is an unbiased MXFP8 projection eligible for NAX QMV."""
+    if mod is None:
+        return False
+    if isinstance(mod, nn.QuantizedLinear):
+        if (
+            ("biases" in mod)
+            or ("bias" in mod)
+            or getattr(mod, "global_scale", None) is not None
+        ):
+            return False
+    elif not (
+        hasattr(mod, "weight")
+        and hasattr(mod, "scales")
+        and not hasattr(mod, "biases")
+        and not hasattr(mod, "bias")
+        and getattr(mod, "global_scale", None) is None
+    ):
+        return False
+    w = getattr(mod, "weight", None)
+    s = getattr(mod, "scales", None)
+    if (
+        w is None
+        or s is None
+        or getattr(mod, "mode", None) != "mxfp8"
+        or getattr(mod, "bits", None) != 8
+        or getattr(mod, "group_size", None) != 32
+        or w.ndim != 2
+        or s.ndim != 2
+    ):
+        return False
+    return (int(w.shape[0]) % min_out_align) == 0 and ((int(w.shape[1]) * 4) % 128) == 0
+
+
+def _dsv41_nax_qmv_enabled(ops: Any) -> bool:
+    return (
+        os.environ.get("VLLM_METAL_NAX_QMV", "1") != "0"
+        and hasattr(ops, "dsv41_mxfp8_qmv")
+        and hasattr(ops, "dsv41_mxfp8_swiglu_qmv")
+        and hasattr(ops, "nax_ready")
+        and bool(ops.nax_ready())
+    )
+
+
 class _PagedMoE(nn.Module):
     """Paged replacement dispatching small batches via custom MXFP4 MoE Metal kernels."""
 
@@ -703,6 +747,14 @@ class _PagedMoE(nn.Module):
         up_s = up["scales"] if custom_mxfp4_ok else None
         dp_w = dp["weight"] if custom_mxfp4_ok else None
         dp_s = dp["scales"] if custom_mxfp4_ok else None
+        nax_qmv_ok = _dsv41_nax_qmv_enabled(ops)
+        sh_f = getattr(shared_experts, "_gate_up_fused", None)
+        sh_dn = getattr(shared_experts, "down_proj", None)
+        sh_limit = float(
+            getattr(getattr(shared_experts, "activation", None), "limit", limit)
+        )
+        sh_gu_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(sh_f, min_out_align=32)
+        sh_dn_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(sh_dn, min_out_align=32)
 
         set_attr = object.__setattr__
         set_attr(self, "_inner_ref", inner)
@@ -743,6 +795,9 @@ class _PagedMoE(nn.Module):
         set_attr(self, "_dn_tiles_64", dn_tiles_64)
         set_attr(self, "_sharding_group", sharding_group)
         set_attr(self, "_is_sharded", is_sharded)
+        set_attr(self, "_sh_limit", sh_limit)
+        set_attr(self, "_sh_gu_nax_ok", sh_gu_nax_ok)
+        set_attr(self, "_sh_dn_nax_ok", sh_dn_nax_ok)
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -780,20 +835,38 @@ class _PagedMoE(nn.Module):
             and hasattr(self._ops, "dsv41_swiglu_split")
             and flat.dtype in (mx.bfloat16, mx.float16, mx.float32)
         ):
-            gu = mx.quantized_matmul(
-                flat,
-                f.weight,
-                f.scales,
-                transpose=True,
-                group_size=f.group_size,
-                bits=f.bits,
-                mode=f.mode,
-            )
-            sh_limit = float(getattr(getattr(sh, "activation", None), "limit", self._limit))
-            inter = self._ops.dsv41_swiglu_split(gu, sh_limit)
-            if inter.dtype != flat.dtype:
-                inter = inter.astype(flat.dtype)
+            m_rows = int(flat.shape[0])
+            if (
+                self._sh_gu_nax_ok
+                and 1 <= m_rows <= 32
+                and flat.dtype in (mx.bfloat16, mx.float16)
+            ):
+                inter = self._ops.dsv41_mxfp8_swiglu_qmv(
+                    flat, f.weight, f.scales, self._sh_limit
+                )
+            else:
+                gu = mx.quantized_matmul(
+                    flat,
+                    f.weight,
+                    f.scales,
+                    transpose=True,
+                    group_size=f.group_size,
+                    bits=f.bits,
+                    mode=f.mode,
+                )
+                sh_limit = float(
+                    getattr(getattr(sh, "activation", None), "limit", self._limit)
+                )
+                inter = self._ops.dsv41_swiglu_split(gu, sh_limit)
+                if inter.dtype != flat.dtype:
+                    inter = inter.astype(flat.dtype)
             dn = getattr(sh, "down_proj", None)
+            if (
+                self._sh_dn_nax_ok
+                and 5 <= m_rows <= 32
+                and inter.dtype in (mx.bfloat16, mx.float16)
+            ):
+                return self._ops.dsv41_mxfp8_qmv(inter, dn.weight, dn.scales, 4)
             if (
                 isinstance(dn, nn.QuantizedLinear)
                 and ("biases" not in dn)
@@ -966,6 +1039,15 @@ class _PagedAttention(nn.Module):
             and hasattr(ops, "nax_ready")
             and bool(ops.nax_ready())
         )
+        fused_qk = getattr(inner, "_q_a_kv_fused", None)
+        nax_qmv_ok = _dsv41_nax_qmv_enabled(ops)
+        fqk_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(fused_qk, min_out_align=32)
+        qb_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(inner.q_b_proj, min_out_align=32)
+        ob_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(inner.o_b_proj, min_out_align=32)
+        qb_w = inner.q_b_proj.weight if qb_nax_ok else None
+        qb_s = inner.q_b_proj.scales if qb_nax_ok else None
+        ob_w = inner.o_b_proj.weight if ob_nax_ok else None
+        ob_s = inner.o_b_proj.scales if ob_nax_ok else None
 
         set_attr = object.__setattr__
         set_attr(self, "runtime", runtime)
@@ -1011,8 +1093,18 @@ class _PagedAttention(nn.Module):
         set_attr(self, "_oa_wt", oa_wt)
         set_attr(self, "_oa_fast_ok", oa_use_grouped_nax)
         set_attr(self, "_oa_use_grouped_nax", oa_use_grouped_nax)
+        set_attr(self, "_fqk_nax_ok", fqk_nax_ok)
+        set_attr(self, "_qb_nax_ok", qb_nax_ok)
+        set_attr(self, "_qb_w", qb_w)
+        set_attr(self, "_qb_s", qb_s)
+        set_attr(self, "_ob_nax_ok", ob_nax_ok)
+        set_attr(self, "_ob_w", ob_w)
+        set_attr(self, "_ob_s", ob_s)
         set_attr(self, "_sharding_group", sharding_group)
         set_attr(self, "_is_sharded", is_sharded)
+        set_attr(self, "_sh_limit", sh_limit)
+        set_attr(self, "_sh_gu_nax_ok", sh_gu_nax_ok)
+        set_attr(self, "_sh_dn_nax_ok", sh_dn_nax_ok)
         set_attr(self, "_comp_kv_gate_cache", None)
 
     def __getattr__(self, name: str) -> Any:
@@ -1059,15 +1151,22 @@ class _PagedAttention(nn.Module):
         # 1. Q & window KV projection + fused YarnRoPE & MXFP8 window scatter
         fused_qk = self._fused_qk
         if fused_qk is not None:
-            qkv = mx.quantized_matmul(
-                x_2d,
-                fused_qk.weight,
-                fused_qk.scales,
-                transpose=True,
-                group_size=fused_qk.group_size,
-                bits=fused_qk.bits,
-                mode=fused_qk.mode,
-            )
+            if (
+                self._fqk_nax_ok
+                and 9 <= t_count <= 32
+                and x_2d.dtype in (mx.bfloat16, mx.float16)
+            ):
+                qkv = ops.dsv41_mxfp8_qmv(x_2d, fused_qk.weight, fused_qk.scales, 8)
+            else:
+                qkv = mx.quantized_matmul(
+                    x_2d,
+                    fused_qk.weight,
+                    fused_qk.scales,
+                    transpose=True,
+                    group_size=fused_qk.group_size,
+                    bits=fused_qk.bits,
+                    mode=fused_qk.mode,
+                )
             q_raw = qkv[..., : self._q_lora_rank]
             kv_raw = qkv[..., self._q_lora_rank :]
         else:
@@ -1075,7 +1174,18 @@ class _PagedAttention(nn.Module):
             kv_raw = attn.kv_proj(x_2d)
 
         q_residual = self._q_a_norm(q_raw)
-        q = self._q_b_proj(q_residual).reshape(t_count, self._num_heads, self._head_dim)
+        if (
+            self._qb_nax_ok
+            and 5 <= t_count <= 16
+            and q_residual.dtype in (mx.bfloat16, mx.float16)
+        ):
+            q = ops.dsv41_mxfp8_qmv(q_residual, self._qb_w, self._qb_s, 4).reshape(
+                t_count, self._num_heads, self._head_dim
+            )
+        else:
+            q = self._q_b_proj(q_residual).reshape(
+                t_count, self._num_heads, self._head_dim
+            )
         q_in = q if q.dtype == runtime_dtype else q.astype(runtime_dtype)
         q = ops.dsv41_paged_rope(
             q_in,
@@ -1178,7 +1288,15 @@ class _PagedAttention(nn.Module):
                 out.astype(x_2d.dtype).reshape(t_count, self._o_groups, -1),
                 attn._group_ids,
             )
-        result = self._o_b_proj(out_grouped.reshape(1, t_count, -1))
+        ob_in = out_grouped.reshape(1, t_count, -1)
+        if (
+            self._ob_nax_ok
+            and 5 <= t_count <= 32
+            and ob_in.dtype in (mx.bfloat16, mx.float16)
+        ):
+            result = ops.dsv41_mxfp8_qmv(ob_in, self._ob_w, self._ob_s, 4)
+        else:
+            result = self._o_b_proj(ob_in)
         if self._is_sharded:
             result = mx.distributed.all_sum(result, group=self._sharding_group)
         return result

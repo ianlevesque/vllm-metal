@@ -28,6 +28,8 @@ from vllm_metal.attention.runtime.dsv41 import (
     WINDOW_SLOT_BYTES,
     DSV41Plan,
     _apply_paged_rope,
+    _dsv41_nax_qmv_enabled,
+    _is_mxfp8_qlinear_nax_ok,
 )
 from vllm_metal.metal import get_ops
 from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS
@@ -762,6 +764,7 @@ class DSparkEmbeddedProposer:
             and hasattr(ops, "nax_ready")
             and bool(ops.nax_ready())
         )
+        nax_qmv_ok = _dsv41_nax_qmv_enabled(ops)
         specs = []
         for m, layer in enumerate(self.mtp.layers):
             attn = layer.self_attn
@@ -798,12 +801,25 @@ class DSparkEmbeddedProposer:
                 and (int(oa_w.shape[1]) % 32) == 0
                 and ((int(oa_w.shape[2]) * 4) % 128) == 0
             )
+            fused_qk = getattr(attn, "_q_a_kv_fused", None)
+            fqk_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(
+                fused_qk, min_out_align=32
+            )
+            qb_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(
+                attn.q_b_proj, min_out_align=32
+            )
+            ob_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(
+                attn.o_b_proj, min_out_align=32
+            )
             specs.append(
                 (
                     m,
                     layer,
                     attn,
-                    getattr(attn, "_q_a_kv_fused", None),
+                    fused_qk,
+                    fqk_nax_ok,
+                    qb_nax_ok,
+                    ob_nax_ok,
                     attn.q_a_norm,
                     attn.q_b_proj,
                     attn.rope._freqs,
@@ -1883,6 +1899,9 @@ class DSparkEmbeddedProposer:
             _layer,
             attn,
             fused_qk,
+            fqk_nax_ok,
+            qb_nax_ok,
+            ob_nax_ok,
             q_a_norm,
             q_b_proj,
             rope_freqs,
@@ -1969,25 +1988,44 @@ class DSparkEmbeddedProposer:
                     eps=in_ln_eps,
                 )
 
+            b_toks = b * block_size
             if fused_qk is not None:
-                x_2d = x.reshape(b * block_size, -1)
-                qkv = mx.quantized_matmul(
-                    x_2d,
-                    fused_qk.weight,
-                    fused_qk.scales,
-                    transpose=True,
-                    group_size=fused_qk.group_size,
-                    bits=fused_qk.bits,
-                    mode=fused_qk.mode,
-                )
+                x_2d = x.reshape(b_toks, -1)
+                if (
+                    fqk_nax_ok
+                    and 9 <= b_toks <= 32
+                    and x_2d.dtype in (mx.bfloat16, mx.float16)
+                ):
+                    qkv = ops.dsv41_mxfp8_qmv(x_2d, fused_qk.weight, fused_qk.scales, 8)
+                else:
+                    qkv = mx.quantized_matmul(
+                        x_2d,
+                        fused_qk.weight,
+                        fused_qk.scales,
+                        transpose=True,
+                        group_size=fused_qk.group_size,
+                        bits=fused_qk.bits,
+                        mode=fused_qk.mode,
+                    )
                 q_raw = qkv[:, : attn.q_lora_rank]
                 kv_raw = qkv[:, attn.q_lora_rank :]
             else:
-                q_raw = attn.q_a_proj(x).reshape(b * block_size, attn.q_lora_rank)
-                kv_raw = attn.kv_proj(x).reshape(b * block_size, attn_head_dim)
+                q_raw = attn.q_a_proj(x).reshape(b_toks, attn.q_lora_rank)
+                kv_raw = attn.kv_proj(x).reshape(b_toks, attn_head_dim)
 
             q_res = q_a_norm(q_raw)
-            q_flat = q_b_proj(q_res).reshape(b * block_size, attn_num_heads, attn_head_dim)
+            if (
+                qb_nax_ok
+                and 5 <= b_toks <= 16
+                and q_res.dtype in (mx.bfloat16, mx.float16)
+            ):
+                q_flat = ops.dsv41_mxfp8_qmv(
+                    q_res, q_b_proj.weight, q_b_proj.scales, 4
+                ).reshape(b_toks, attn_num_heads, attn_head_dim)
+            else:
+                q_flat = q_b_proj(q_res).reshape(
+                    b_toks, attn_num_heads, attn_head_dim
+                )
             q_in = q_flat if q_flat.dtype == self.dtype else q_flat.astype(self.dtype)
             q_roped = ops.dsv41_paged_rope(
                 q_in,
@@ -2066,7 +2104,15 @@ class DSparkEmbeddedProposer:
                     out_flat.reshape(b * block_size, attn_o_groups, -1),
                     attn._group_ids,
                 )
-            h = o_b_proj(out_g.reshape(b, block_size, -1))
+            ob_in = out_g.reshape(b, block_size, -1)
+            if (
+                ob_nax_ok
+                and 5 <= b_toks <= 32
+                and ob_in.dtype in (mx.bfloat16, mx.float16)
+            ):
+                h = ops.dsv41_mxfp8_qmv(ob_in, o_b_proj.weight, o_b_proj.scales, 4)
+            else:
+                h = o_b_proj(ob_in)
             if is_sharded:
                 h = mx.distributed.all_sum(h, group=sharding_group)
             if use_fused_hc:
