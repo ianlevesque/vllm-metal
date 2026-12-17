@@ -1102,9 +1102,6 @@ class _PagedAttention(nn.Module):
         set_attr(self, "_ob_s", ob_s)
         set_attr(self, "_sharding_group", sharding_group)
         set_attr(self, "_is_sharded", is_sharded)
-        set_attr(self, "_sh_limit", sh_limit)
-        set_attr(self, "_sh_gu_nax_ok", sh_gu_nax_ok)
-        set_attr(self, "_sh_dn_nax_ok", sh_dn_nax_ok)
         set_attr(self, "_comp_kv_gate_cache", None)
 
     def __getattr__(self, name: str) -> Any:
