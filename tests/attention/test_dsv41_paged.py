@@ -3392,13 +3392,18 @@ def test_wave37_nax_qmv_2d_and_fused_swiglu() -> None:
                         rtol=2e-2,
                     )
 
-    # 3. Verify 0-ULP bit-exact dsv41_mxfp8_qmv(..., exact=True) at wk in (2, 4).
+    # 3. Verify 0-ULP bit-exact dsv41_mxfp8_qmv(..., exact=True) across wk in (1, 2, 4).
     for dt in (mx.bfloat16, mx.float16):
-        for n_ex, k_ex, wk_ex in ((5120, 1024, 4), (5120, 1152, 2)):
+        for n_ex, k_ex, wk_ex in (
+            (5120, 1024, 4),
+            (5120, 1152, 2),
+            (1792, 5120, 4),
+            (16384, 1280, 1),
+        ):
             w_f = (mx.random.normal((n_ex, k_ex)) * 0.02).astype(dt)
             w_q, s_q = mx.quantize(w_f, group_size=32, bits=8, mode="mxfp8")
             mx.eval(w_q, s_q)
-            for m_rows in (7, 14, 20):
+            for m_rows in (5, 7, 14, 20, 30):
                 x_in = (mx.random.normal((m_rows, k_ex)) * 0.5).astype(dt)
                 mx.eval(x_in)
                 ref = mx.quantized_matmul(
@@ -3416,15 +3421,41 @@ def test_wave37_nax_qmv_2d_and_fused_swiglu() -> None:
                 )
                 assert mx.array_equal(got_ex, ref)
 
-                ops.set_nax_enabled(False)
-                try:
-                    fb_ex = ops.dsv41_mxfp8_qmv(x_in, w_q, s_q, wk_ex, True)
-                    mx.eval(fb_ex)
-                finally:
-                    ops.set_nax_enabled(True)
-                np.testing.assert_allclose(
-                    np.asarray(fb_ex.astype(mx.float32)),
-                    np.asarray(ref.astype(mx.float32)),
-                    atol=2e-2,
-                    rtol=2e-2,
+                if (n_ex, k_ex) in ((5120, 1024), (5120, 1152)) and m_rows in (7, 14, 20):
+                    ops.set_nax_enabled(False)
+                    try:
+                        fb_ex = ops.dsv41_mxfp8_qmv(x_in, w_q, s_q, wk_ex, True)
+                        mx.eval(fb_ex)
+                    finally:
+                        ops.set_nax_enabled(True)
+                    np.testing.assert_allclose(
+                        np.asarray(fb_ex.astype(mx.float32)),
+                        np.asarray(ref.astype(mx.float32)),
+                        atol=2e-2,
+                        rtol=2e-2,
+                    )
+
+    # 4. Verify 0-ULP bit-exact dsv41_mxfp8_swiglu_qmv(..., exact=True) at wk=4 on [2304, 5120].
+    for dt in (mx.bfloat16, mx.float16):
+        w_f = (mx.random.normal((2304, 5120)) * 0.02).astype(dt)
+        w_gu, s_gu = mx.quantize(w_f, group_size=32, bits=8, mode="mxfp8")
+        mx.eval(w_gu, s_gu)
+        for m_rows in (5, 7, 14, 24, 30):
+            x_in = (mx.random.normal((m_rows, 5120)) * 0.25).astype(dt)
+            mx.eval(x_in)
+            for lim in (7.0, 0.0):
+                gu_ref = mx.quantized_matmul(
+                    x_in, w_gu, s_gu, transpose=True, group_size=32, bits=8, mode="mxfp8"
                 )
+                ref = ops.dsv41_swiglu_split(gu_ref, lim)
+                got = ops.dsv41_mxfp8_swiglu_qmv(x_in, w_gu, s_gu, lim, 4, True)
+                mx.eval(ref, got)
+                diff_sw = float(
+                    mx.max(
+                        mx.abs(ref.astype(mx.float32) - got.astype(mx.float32))
+                    ).item()
+                )
+                assert diff_sw == 0.0, (
+                    f"exact_swiglu_qmv mismatch dt={dt} lim={lim} M={m_rows}: {diff_sw}"
+                )
+                assert mx.array_equal(got, ref)

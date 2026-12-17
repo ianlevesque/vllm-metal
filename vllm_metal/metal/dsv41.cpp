@@ -2199,8 +2199,8 @@ class DSV41Mxfp8QmvNaxPrimitive : public Primitive {
 
 class DSV41Mxfp8SwigluQmvNaxPrimitive : public Primitive {
  public:
-  DSV41Mxfp8SwigluQmvNaxPrimitive(Stream stream, float limit)
-      : Primitive(stream), limit_(limit) {}
+  DSV41Mxfp8SwigluQmvNaxPrimitive(Stream stream, float limit, int wk, bool exact)
+      : Primitive(stream), limit_(limit), wk_(wk), exact_(exact) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("dsv41_mxfp8_swiglu_qmv only supports GPU");
@@ -2223,8 +2223,10 @@ class DSV41Mxfp8SwigluQmvNaxPrimitive : public Primitive {
 
     auto s = stream();
     auto& d = metal::device(s.device);
-    const std::string kname =
-        "dsv41_mxfp8_swiglu_qmv_nax_" + dsv41_kernel_suffix(x.dtype());
+    const std::string kname = exact_
+        ? ("dsv41_mxfp8_swiglu_qmv_exact_nax_wk" + std::to_string(wk_) + "_" +
+           dsv41_kernel_suffix(x.dtype()))
+        : ("dsv41_mxfp8_swiglu_qmv_nax_" + dsv41_kernel_suffix(x.dtype()));
     auto* lib = d.get_library("paged_attention_nax_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
 
@@ -2238,20 +2240,24 @@ class DSV41Mxfp8SwigluQmvNaxPrimitive : public Primitive {
     enc.set_bytes(h_dim, 5);
     enc.set_bytes(k_dim, 6);
     enc.set_bytes(limit_, 7);
+    const int tg_threads = exact_ ? (wk_ * 32) : 256;
     enc.dispatch_threadgroups(
         MTL::Size::Make(h_dim / 16, (m_rows + 15) / 16, 1),
-        MTL::Size::Make(256, 1, 1));
+        MTL::Size::Make(tg_threads, 1, 1));
   }
 
   const char* name() const override { return "DSV41Mxfp8SwigluQmvNax"; }
 
   bool is_equivalent(const Primitive& other) const override {
     auto* rhs = dynamic_cast<const DSV41Mxfp8SwigluQmvNaxPrimitive*>(&other);
-    return rhs && rhs->limit_ == limit_;
+    return rhs && rhs->limit_ == limit_ && rhs->wk_ == wk_ &&
+        rhs->exact_ == exact_;
   }
 
  private:
   float limit_;
+  int wk_;
+  bool exact_;
 };
 
 }  // namespace
@@ -3670,9 +3676,9 @@ array dsv41_mxfp8_qmv_fn(
         "dsv41_mxfp8_qmv: w must be uint32 and scales must be uint8");
   }
   if (exact) {
-    if (wk != 2 && wk != 4) {
+    if (wk != 1 && wk != 2 && wk != 4) {
       throw std::invalid_argument(
-          "dsv41_mxfp8_qmv(exact=True): wk must be 2 or 4");
+          "dsv41_mxfp8_qmv(exact=True): wk must be 1, 2, or 4");
     }
   } else if (wk != 4 && wk != 8) {
     throw std::invalid_argument("dsv41_mxfp8_qmv: wk must be 4 or 8");
@@ -3712,7 +3718,9 @@ array dsv41_mxfp8_swiglu_qmv_fn(
     const array& x,
     const array& w,
     const array& scales,
-    float limit) {
+    float limit,
+    int wk,
+    bool exact) {
   if (x.ndim() != 2 || w.ndim() != 2 || scales.ndim() != 2) {
     throw std::invalid_argument(
         "dsv41_mxfp8_swiglu_qmv: expected x[M, K], w[2*H, K/4], scales[2*H, K/32]");
@@ -3722,28 +3730,43 @@ array dsv41_mxfp8_swiglu_qmv_fn(
     throw std::invalid_argument(
         "dsv41_mxfp8_swiglu_qmv: w must be uint32 and scales must be uint8");
   }
+  if (exact) {
+    if (wk != 1 && wk != 2 && wk != 4) {
+      throw std::invalid_argument(
+          "dsv41_mxfp8_swiglu_qmv(exact=True): wk must be 1, 2, or 4");
+    }
+  } else if (wk != 8) {
+    throw std::invalid_argument(
+        "dsv41_mxfp8_swiglu_qmv(exact=False): wk must be 8");
+  }
   const int m = static_cast<int>(x.shape(0));
   const int k = static_cast<int>(x.shape(1));
   const int two_h = static_cast<int>(w.shape(0));
   const int h = two_h / 2;
-  if ((two_h % 32) != 0 || h < 16 || k < 128 || (k % 128) != 0 ||
+  const int k_align = exact ? (wk * 64) : 128;
+  if ((two_h % 32) != 0 || h < 16 || k < k_align || (k % k_align) != 0 ||
       w.shape(1) * 4 != k || scales.shape(0) != two_h ||
       scales.shape(1) * 32 != k) {
     throw std::invalid_argument(
-        "dsv41_mxfp8_swiglu_qmv: incompatible shapes or unsupported divisibility (need (2*H)%32==0, K%128==0)");
+        "dsv41_mxfp8_swiglu_qmv: incompatible shapes or unsupported divisibility (need (2*H)%32==0, K%k_align==0)");
   }
   auto s = default_stream(Device::gpu);
   if (m == 0) {
     return zeros({0, h}, x.dtype(), s);
   }
   if (nax_lib_ready_ && nax_enabled_) {
-    auto prim = std::make_shared<DSV41Mxfp8SwigluQmvNaxPrimitive>(s, limit);
+    auto prim = std::make_shared<DSV41Mxfp8SwigluQmvNaxPrimitive>(
+        s, limit, wk, exact);
     return array(
         {m, h},
         x.dtype(),
         std::move(prim),
         {contiguous_if_needed(x), contiguous_if_needed(w),
          contiguous_if_needed(scales)});
+  }
+  if (exact) {
+    return dsv41_swiglu_split_fn(
+        dsv41_mxfp8_qmv_fn(x, w, scales, wk, true), limit);
   }
   return dsv41_swiglu_split_fn(dsv41_mxfp8_qmv_fn(x, w, scales, 8), limit);
 }

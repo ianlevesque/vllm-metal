@@ -735,6 +735,7 @@ NB_MODULE(_paged_ops, m) {
 
   m.def("dsv41_mxfp8_swiglu_qmv", &dsv41_mxfp8_swiglu_qmv_fn,
         nb::arg("x"), nb::arg("w"), nb::arg("scales"), nb::arg("limit") = 0.0f,
+        nb::arg("wk") = 8, nb::arg("exact") = false,
         "Fused Apple NAX MXFP8 gate+up projection + clamped SiLU(gate)*up.");
 
 }
