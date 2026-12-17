@@ -783,6 +783,10 @@ class _PagedMoE(nn.Module):
         nax_moe_min_routes = max(
             5, int(os.environ.get("VLLM_METAL_NAX_MOE_MIN_ROUTES", "5"))
         )
+        nax_moe_min_p = max(
+            nax_moe_min_routes,
+            int(os.environ.get("VLLM_METAL_NAX_MOE_MIN_P", "108")),
+        )
         sh_f = getattr(shared_experts, "_gate_up_fused", None)
         sh_dn = getattr(shared_experts, "down_proj", None)
         sh_limit = float(
@@ -833,6 +837,7 @@ class _PagedMoE(nn.Module):
         set_attr(self, "_nax_dn_tiles", nax_dn_tiles)
         set_attr(self, "_nax_moe_ok", nax_moe_ok)
         set_attr(self, "_nax_moe_min_routes", nax_moe_min_routes)
+        set_attr(self, "_nax_moe_min_p", nax_moe_min_p)
         set_attr(self, "_sharding_group", sharding_group)
         set_attr(self, "_is_sharded", is_sharded)
         set_attr(self, "_sh_limit", sh_limit)
@@ -972,7 +977,7 @@ class _PagedMoE(nn.Module):
         dn_threads = 256 if use_dn_256 else 64
         use_nax_moe = (
             self._nax_moe_ok
-            and (t_tokens * self._top_k) >= self._nax_moe_min_routes
+            and (t_tokens * self._top_k) >= self._nax_moe_min_p
             and bool(ops.nax_ready())
         )
         nax_gu_tiles = self._nax_gu_tiles if use_nax_moe else 0
