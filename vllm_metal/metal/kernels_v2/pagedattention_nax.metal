@@ -903,3 +903,200 @@ void paged_attention_nax_grouped(
 
 instantiate_paged_attention_nax_grouped_all(half);
 instantiate_paged_attention_nax_grouped_all(bfloat16_t);
+
+// ---------------------------------------------------------------------------
+// Batched MXFP8 grouped projection (o_a_proj) using Apple NAX 16x32x16 MMA
+// with WK=4 simdgroups (128 threads/TG, BN=32, BK=128) and zero temp buffers.
+// ---------------------------------------------------------------------------
+
+METAL_FUNC float dsv41_nax_e8m0_scale_256(uint8_t bits) {
+  uint32_t out = (bits == 0)
+      ? 0x400000u
+      : (bits == 0xFF ? 0x7FC00000u : (static_cast<uint32_t>(bits) << 23));
+  return as_type<float>(out) * 256.0f;
+}
+
+METAL_FUNC vec<bfloat16_t, 4> dsv41_nax_dequant_mxfp8_x4(uint q, float scale) {
+  const uint lo = (q & 0x000000ffu) | ((q & 0x0000ff00u) << 8);
+  const uint hi = ((q >> 16) & 0x000000ffu) | ((q >> 8) & 0x00ff0000u);
+  const half2 a = as_type<half2>(
+      ((lo & 0x00800080u) << 8) | ((lo & 0x007f007fu) << 7));
+  const half2 b = as_type<half2>(
+      ((hi & 0x00800080u) << 8) | ((hi & 0x007f007fu) << 7));
+  return vec<bfloat16_t, 4>(
+      bfloat16_t(float(a.x) * scale),
+      bfloat16_t(float(a.y) * scale),
+      bfloat16_t(float(b.x) * scale),
+      bfloat16_t(float(b.y) * scale));
+}
+
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+dsv41_mxfp8_grouped_proj_nax(
+    device T *out [[buffer(0)]],
+    const device T *x [[buffer(1)]],
+    const device uint32_t *w [[buffer(2)]],
+    const device uint8_t *scales [[buffer(3)]],
+    constant int &G [[buffer(4)]],
+    constant int &T_toks [[buffer(5)]],
+    constant int &N [[buffer(6)]],
+    constant int &K [[buffer(7)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+  constexpr int WK = 4;
+  constexpr int BN = 32;
+  constexpr int BK = 128;
+
+  const int y_col = int(tg_pos.x) * BN;
+  const int g = int(tg_pos.y);
+  const int y_row = int(tg_pos.z) * 16;
+  if (y_row >= T_toks || y_col >= N || g >= G) {
+    return;
+  }
+
+  const short2 coord = nax_coord();
+  const short fm = coord.y;
+  const int k_lane = 8 * int(coord.x);
+  const int row_bytes = K;
+  const int row_scales = K >> 5;
+
+  const int tile_rows = min(16, T_toks - y_row);
+  const bool x_rows0 = int(fm) < tile_rows;
+  const bool x_rows1 = (int(fm) + 8) < tile_rows;
+
+  const device uint8_t *wl = reinterpret_cast<const device uint8_t *>(w) +
+      (int64_t(g) * N + y_col + int(fm)) * row_bytes + k_lane;
+  const device uint8_t *sl = scales +
+      (int64_t(g) * N + y_col + int(fm)) * row_scales + (k_lane >> 5);
+  const device T *xl =
+      x + (int64_t(g) * T_toks + y_row + int(fm)) * K + k_lane;
+
+  nax_frag8<float> D0 = nax_frag8<float>(0.0f);
+  nax_frag8<float> D1 = nax_frag8<float>(0.0f);
+
+  for (int k = int(simd_gid) * BK; k < K; k += WK * BK) {
+    vec<T, 8> xs[2][4];
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 4; ++i) {
+      xs[0][i] = x_rows0
+          ? *reinterpret_cast<const device vec<T, 8> *>(xl + k + 8 * i)
+          : vec<T, 8>(T(0.0f));
+      xs[1][i] = x_rows1
+          ? *reinterpret_cast<const device vec<T, 8> *>(
+                xl + 8 * int64_t(K) + k + 8 * i)
+          : vec<T, 8>(T(0.0f));
+    }
+
+    uint4 ws[2][2][2];
+    float fs[2][2];
+#pragma clang loop unroll(full)
+    for (short t = 0; t < 2; ++t) {
+#pragma clang loop unroll(full)
+      for (short r = 0; r < 2; ++r) {
+        const int row = 16 * t + 8 * r;
+        const device uint8_t *wt = wl + row * int64_t(row_bytes) + k;
+        const device uint8_t *st = sl + row * int64_t(row_scales) + (k >> 5);
+        ws[t][r][0] = *reinterpret_cast<const device uint4 *>(wt);
+        ws[t][r][1] = *reinterpret_cast<const device uint4 *>(wt + 16);
+        fs[t][r] = dsv41_nax_e8m0_scale_256(*st);
+      }
+    }
+
+#pragma clang loop unroll(full)
+    for (short f = 0; f < 8; ++f) {
+      nax_frag8<T> a;
+#pragma clang loop unroll(full)
+      for (short r = 0; r < 2; ++r) {
+#pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+          a[4 * r + j] = xs[r][f / 2][4 * (f % 2) + j];
+        }
+      }
+      nax_frag8<bfloat16_t> b0;
+      nax_frag8<bfloat16_t> b1;
+#pragma clang loop unroll(full)
+      for (short r = 0; r < 2; ++r) {
+        const uint q0 = ws[0][r][f / 4][f % 4];
+        const uint q1 = ws[1][r][f / 4][f % 4];
+        const vec<bfloat16_t, 4> v0 =
+            dsv41_nax_dequant_mxfp8_x4(q0, fs[0][r]);
+        const vec<bfloat16_t, 4> v1 =
+            dsv41_nax_dequant_mxfp8_x4(q1, fs[1][r]);
+#pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+          b0[4 * r + j] = v0[j];
+          b1[4 * r + j] = v1[j];
+        }
+      }
+      nax_mma<float, T, bfloat16_t, true>(D0, D1, a, b0, b1);
+    }
+  }
+
+  threadgroup float Ps[(WK - 1) * 16 * BN];
+  if (simd_gid > 0u) {
+    threadgroup float *pdst =
+        Ps + (simd_gid - 1u) * (16 * BN) + int(fm) * BN + int(coord.x);
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+      *reinterpret_cast<threadgroup float4 *>(pdst + i * (8 * BN)) =
+          float4(D0[i * 4 + 0], D0[i * 4 + 1], D0[i * 4 + 2], D0[i * 4 + 3]);
+      *reinterpret_cast<threadgroup float4 *>(pdst + i * (8 * BN) + 16) =
+          float4(D1[i * 4 + 0], D1[i * 4 + 1], D1[i * 4 + 2], D1[i * 4 + 3]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid > 0u) {
+    return;
+  }
+#pragma clang loop unroll(full)
+  for (int s = 0; s < WK - 1; ++s) {
+    const threadgroup float *psrc =
+        Ps + s * (16 * BN) + int(fm) * BN + int(coord.x);
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+      const float4 p0 =
+          *reinterpret_cast<const threadgroup float4 *>(psrc + i * (8 * BN));
+      const float4 p1 =
+          *reinterpret_cast<const threadgroup float4 *>(psrc + i * (8 * BN) + 16);
+      D0[i * 4 + 0] += p0.x;
+      D0[i * 4 + 1] += p0.y;
+      D0[i * 4 + 2] += p0.z;
+      D0[i * 4 + 3] += p0.w;
+      D1[i * 4 + 0] += p1.x;
+      D1[i * 4 + 1] += p1.y;
+      D1[i * 4 + 2] += p1.z;
+      D1[i * 4 + 3] += p1.w;
+    }
+  }
+
+  const int out_ld = G * N;
+  device T *out_base = out + int64_t(y_row) * out_ld + g * N + y_col;
+#pragma clang loop unroll(full)
+  for (short i = 0; i < 2; ++i) {
+    const int rr = int(fm) + i * 8;
+    if (rr < tile_rows) {
+      device T *row_p = out_base + int64_t(rr) * out_ld + int(coord.x);
+      *reinterpret_cast<device vec<T, 4> *>(row_p) = vec<T, 4>(
+          static_cast<T>(D0[i * 4 + 0]),
+          static_cast<T>(D0[i * 4 + 1]),
+          static_cast<T>(D0[i * 4 + 2]),
+          static_cast<T>(D0[i * 4 + 3]));
+      *reinterpret_cast<device vec<T, 4> *>(row_p + 16) = vec<T, 4>(
+          static_cast<T>(D1[i * 4 + 0]),
+          static_cast<T>(D1[i * 4 + 1]),
+          static_cast<T>(D1[i * 4 + 2]),
+          static_cast<T>(D1[i * 4 + 3]));
+    }
+  }
+}
+
+template [[host_name("dsv41_mxfp8_grouped_proj_nax_bfloat16_t")]]
+[[kernel]] void dsv41_mxfp8_grouped_proj_nax<bfloat16_t>(
+    device bfloat16_t *, const device bfloat16_t *, const device uint32_t *,
+    const device uint8_t *, constant int &, constant int &, constant int &,
+    constant int &, uint3, uint);
+template [[host_name("dsv41_mxfp8_grouped_proj_nax_half")]]
+[[kernel]] void dsv41_mxfp8_grouped_proj_nax<half>(
+    device half *, const device half *, const device uint32_t *,
+    const device uint8_t *, constant int &, constant int &, constant int &,
+    constant int &, uint3, uint);

@@ -3160,3 +3160,129 @@ def test_wave35_moe_k1024_gu_and_k1152_down_bit_exact() -> None:
         )
         assert diff_dn == 0.0, f"down_k1152 bit mismatch dt={dt}: {diff_dn}"
         assert mx.array_equal(got_dn, ref_dn[:, :n_dn_fast])
+
+
+def test_wave36_nax_grouped_proj_and_gu_tg256_k1024() -> None:
+    ops = get_ops()
+    assert bool(ops.nax_ready()), "Expected NAX kernel library to be active on M5 Ultra"
+    mx.random.seed(3601)
+    g_cnt, n_dim, k_dim = 4, 64, 256
+
+    # 1. Verify NAX WK=4 grouped_proj and non-NAX fallback across dtypes & token counts.
+    for dt in (mx.bfloat16, mx.float16):
+        w_f = (mx.random.normal((g_cnt, n_dim, k_dim)) * 0.05).astype(dt)
+        w_q, s_q = mx.quantize(w_f, group_size=32, bits=8, mode="mxfp8")
+        mx.eval(w_q, s_q)
+        for t_tok in (0, 1, 4, 7, 15, 16, 17, 25):
+            x = (mx.random.normal((g_cnt, t_tok, k_dim)) * 0.2).astype(dt)
+            mx.eval(x)
+            ref = (
+                mx.quantized_matmul(
+                    x, w_q, s_q, transpose=True, group_size=32, bits=8, mode="mxfp8"
+                )
+                .swapaxes(0, 1)
+                .reshape(t_tok, g_cnt * n_dim)
+            )
+            got_nax = ops.dsv41_mxfp8_grouped_proj(x, w_q, s_q)
+            mx.eval(ref, got_nax)
+            assert got_nax.shape == (t_tok, g_cnt * n_dim)
+            assert got_nax.dtype == dt
+
+            ops.set_nax_enabled(False)
+            try:
+                got_fb = ops.dsv41_mxfp8_grouped_proj(x, w_q, s_q)
+                mx.eval(got_fb)
+            finally:
+                ops.set_nax_enabled(True)
+            assert got_fb.shape == (t_tok, g_cnt * n_dim)
+            assert got_fb.dtype == dt
+
+            if t_tok > 0:
+                ref_f = ref.astype(mx.float32)
+                max_diff_nax = float(
+                    mx.max(mx.abs(ref_f - got_nax.astype(mx.float32))).item()
+                )
+                assert max_diff_nax <= 1.5e-2, (
+                    f"NAX grouped_proj diff {max_diff_nax} dt={dt} T={t_tok}"
+                )
+                np.testing.assert_allclose(
+                    np.asarray(got_nax.astype(mx.float32)),
+                    np.asarray(ref_f),
+                    atol=1.5e-2,
+                    rtol=1.5e-2,
+                )
+                np.testing.assert_allclose(
+                    np.asarray(got_fb.astype(mx.float32)),
+                    np.asarray(ref_f),
+                    atol=1.5e-2,
+                    rtol=1.5e-2,
+                )
+
+    # 2. Verify dsv41_mxfp4_moe_gate_up_swiglu_tg256_k1024 (t_toks=7) is 0-ULP bit-exact
+    # across n_valid = 1, 2, 3, 4 chunks vs generic tg256 on identical first 64 rows.
+    e_cnt, top_k = 8, 4
+    inds = mx.array(
+        [
+            [0, 1, 2, 3],
+            [0, 1, 2, 4],
+            [0, 1, 5, 6],
+            [0, 3, 5, 7],
+            [2, 4, 6, 7],
+            [3, 4, 5, 6],
+            [1, 3, 6, 7],
+        ],
+        dtype=mx.int32,
+    )
+    t_toks = int(inds.shape[0])
+    assert t_toks == 7
+    k_gu, n_fast, n_ref = 2048, 64, 66
+    for dt in (mx.bfloat16, mx.float16):
+        x = (mx.random.normal((t_toks, k_gu)) * 0.2).astype(dt)
+        gate_w_f = (mx.random.normal((e_cnt, n_ref, k_gu)) * 0.1).astype(dt)
+        up_w_f = (mx.random.normal((e_cnt, n_ref, k_gu)) * 0.1).astype(dt)
+        gw_ref, gs_ref = mx.quantize(gate_w_f, group_size=32, bits=4, mode="mxfp4")
+        uw_ref, us_ref = mx.quantize(up_w_f, group_size=32, bits=4, mode="mxfp4")
+        gw_fast = mx.contiguous(gw_ref[:, :n_fast, :])
+        gs_fast = mx.contiguous(gs_ref[:, :n_fast, :])
+        uw_fast = mx.contiguous(uw_ref[:, :n_fast, :])
+        us_fast = mx.contiguous(us_ref[:, :n_fast, :])
+        ce_f, cp_f, _, ia_f = ops.dsv41_moe_group_routes_indirect(
+            inds, e_cnt, (n_fast + 31) // 32, 1
+        )
+        ce_r, cp_r, _, ia_r = ops.dsv41_moe_group_routes_indirect(
+            inds, e_cnt, (n_ref + 31) // 32, 1
+        )
+        mx.eval(
+            x,
+            gw_ref,
+            gs_ref,
+            uw_ref,
+            us_ref,
+            gw_fast,
+            gs_fast,
+            uw_fast,
+            us_fast,
+            ce_f,
+            cp_f,
+            ia_f,
+            ce_r,
+            cp_r,
+            ia_r,
+        )
+        for lim in (10.0, 0.0):
+            got_gu = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+                x, gw_fast, gs_fast, uw_fast, us_fast, ce_f, cp_f, top_k, lim, indirect_args=ia_f
+            )
+            ref_gu = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+                x, gw_ref, gs_ref, uw_ref, us_ref, ce_r, cp_r, top_k, lim, indirect_args=ia_r
+            )
+            mx.eval(got_gu, ref_gu)
+            diff_gu = float(
+                mx.max(
+                    mx.abs(
+                        got_gu.astype(mx.float32) - ref_gu[:, :n_fast].astype(mx.float32)
+                    )
+                )
+            )
+            assert diff_gu == 0.0, f"gate_up_tg256_k1024 bit mismatch dt={dt} lim={lim}: {diff_gu}"
+            assert mx.array_equal(got_gu, ref_gu[:, :n_fast])

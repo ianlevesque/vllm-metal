@@ -813,8 +813,10 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
     const int t_toks = static_cast<int>(x.shape(0));
     const bool use_tg256 = t_toks >= 2;
     const bool use_sub16 = t_toks >= 11;
-    const bool use_sub16_k1024 =
-        use_sub16 && (k >= 1024) && ((k % 1024) == 0) && (n >= 32) && ((n % 32) == 0);
+    const bool use_k1024 =
+        (k >= 1024) && ((k % 1024) == 0) && (n >= 32) && ((n % 32) == 0);
+    const bool use_sub16_k1024 = use_sub16 && use_k1024;
+    const bool use_tg256_k1024 = use_tg256 && !use_sub16 && use_k1024;
 
     auto s = stream();
     auto& d = metal::device(s.device);
@@ -823,9 +825,11 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
                         ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_k1024_"
                         : (use_sub16
                                ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_"
-                               : (use_tg256
-                                      ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_"
-                                      : "dsv41_mxfp4_moe_gate_up_swiglu_"))) +
+                               : (use_tg256_k1024
+                                      ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_k1024_"
+                                      : (use_tg256
+                                             ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_"
+                                             : "dsv41_mxfp4_moe_gate_up_swiglu_")))) +
         dsv41_kernel_suffix(x.dtype());
     auto* lib = d.get_library("paged_mla_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
@@ -2038,8 +2042,8 @@ class DSV41StochVerifyPrimitive : public Primitive {
 
 class DSV41Mxfp8GroupedProjPrimitive : public Primitive {
  public:
-  DSV41Mxfp8GroupedProjPrimitive(Stream stream, int bm, int split_k)
-      : Primitive(stream), bm_(bm), split_k_(split_k) {}
+  DSV41Mxfp8GroupedProjPrimitive(Stream stream, int bm, int split_k, bool use_nax)
+      : Primitive(stream), bm_(bm), split_k_(split_k), use_nax_(use_nax) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("dsv41_mxfp8_grouped_proj only supports GPU");
@@ -2062,6 +2066,27 @@ class DSV41Mxfp8GroupedProjPrimitive : public Primitive {
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string t_suffix = dsv41_kernel_suffix(x.dtype());
+    auto& enc = metal::get_command_encoder(s);
+
+    if (use_nax_) {
+      const std::string nax_name = "dsv41_mxfp8_grouped_proj_nax_" + t_suffix;
+      auto* nax_lib = d.get_library("paged_attention_nax_kern");
+      auto* k_nax = d.get_kernel(nax_name, nax_lib, nax_name, {});
+      enc.set_compute_pipeline_state(k_nax);
+      enc.set_output_array(out, 0);
+      enc.set_input_array(x, 1);
+      enc.set_input_array(w, 2);
+      enc.set_input_array(scales, 3);
+      enc.set_bytes(g, 4);
+      enc.set_bytes(t_toks, 5);
+      enc.set_bytes(n_dim, 6);
+      enc.set_bytes(k_dim, 7);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(n_dim / 32, g, (t_toks + 15) / 16),
+          MTL::Size::Make(128, 1, 1));
+      return;
+    }
+
     const std::string part_name =
         "dsv41_mxfp8_grouped_proj_part_" + t_suffix + "_bm" + std::to_string(bm_);
     const std::string red_name = "dsv41_mxfp8_grouped_proj_reduce_" + t_suffix;
@@ -2069,7 +2094,6 @@ class DSV41Mxfp8GroupedProjPrimitive : public Primitive {
     auto* k_part = d.get_kernel(part_name, lib, part_name, {});
     auto* k_red = d.get_kernel(red_name, lib, red_name, {});
 
-    auto& enc = metal::get_command_encoder(s);
     array part = make_dsv41_temp(enc, {split_k_, t_toks, g * n_dim}, float32);
 
     const int threads = (bm_ / 8) * 2 * 32;
@@ -2104,12 +2128,14 @@ class DSV41Mxfp8GroupedProjPrimitive : public Primitive {
 
   bool is_equivalent(const Primitive& other) const override {
     auto* rhs = dynamic_cast<const DSV41Mxfp8GroupedProjPrimitive*>(&other);
-    return rhs && rhs->bm_ == bm_ && rhs->split_k_ == split_k_;
+    return rhs && rhs->bm_ == bm_ && rhs->split_k_ == split_k_ &&
+        rhs->use_nax_ == use_nax_;
   }
 
  private:
   int bm_;
   int split_k_;
+  bool use_nax_;
 };
 
 }  // namespace
@@ -3494,13 +3520,16 @@ array dsv41_mxfp8_grouped_proj_fn(
   if (t == 0) {
     return zeros({0, g * n}, x.dtype(), default_stream(Device::gpu));
   }
+  const bool use_nax = nax_lib_ready_ && nax_enabled_ && (k >= 128) &&
+      ((k % 128) == 0) && ((n % 32) == 0);
   const int split_k =
       (k >= 512 && (k % 512) == 0) ? 8
       : ((k >= 256 && (k % 256) == 0) ? 4
          : ((k >= 128 && (k % 128) == 0) ? 2 : 1));
   const int bm = (t <= 8) ? 8 : ((t <= 16) ? 16 : 24);
   auto s = default_stream(Device::gpu);
-  auto prim = std::make_shared<DSV41Mxfp8GroupedProjPrimitive>(s, bm, split_k);
+  auto prim =
+      std::make_shared<DSV41Mxfp8GroupedProjPrimitive>(s, bm, split_k, use_nax);
   return array(
       {t, g * n},
       x.dtype(),

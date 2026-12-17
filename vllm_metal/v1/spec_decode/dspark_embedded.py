@@ -754,6 +754,14 @@ class DSparkEmbeddedProposer:
     def _build_mtp_layer_specs(self) -> tuple[Any, ...]:
         from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchLinear
 
+        ops = get_ops()
+        grouped_oa_env = os.environ.get("VLLM_METAL_GROUPED_PROJ_OA", "1") != "0"
+        has_grouped_nax = (
+            grouped_oa_env
+            and hasattr(ops, "dsv41_mxfp8_grouped_proj")
+            and hasattr(ops, "nax_ready")
+            and bool(ops.nax_ready())
+        )
         specs = []
         for m, layer in enumerate(self.mtp.layers):
             attn = layer.self_attn
@@ -777,6 +785,19 @@ class DSparkEmbeddedProposer:
             oa_mode = o_a.mode if (use_grouped_oa and oa_is_qswitch) else ""
             oa_gscale = o_a.global_scale if (use_grouped_oa and oa_is_qswitch) else None
             oa_wt = None if (not use_grouped_oa or oa_is_qswitch) else oa_w.swapaxes(-1, -2)
+            oa_use_grouped_nax = (
+                has_grouped_nax
+                and use_grouped_oa
+                and oa_is_qswitch
+                and oa_b is None
+                and oa_gscale is None
+                and oa_mode == "mxfp8"
+                and oa_bits == 8
+                and oa_gs == 32
+                and oa_w is not None
+                and (int(oa_w.shape[1]) % 32) == 0
+                and ((int(oa_w.shape[2]) * 4) % 128) == 0
+            )
             specs.append(
                 (
                     m,
@@ -797,6 +818,7 @@ class DSparkEmbeddedProposer:
                     sinks_f32,
                     use_grouped_oa,
                     oa_is_qswitch,
+                    oa_use_grouped_nax,
                     oa_w,
                     oa_s,
                     oa_b,
@@ -1875,6 +1897,7 @@ class DSparkEmbeddedProposer:
             sinks_f32,
             use_grouped_oa,
             oa_is_qswitch,
+            oa_use_grouped_nax,
             oa_w,
             oa_s,
             oa_b,
@@ -2021,17 +2044,20 @@ class DSparkEmbeddedProposer:
             )
             if use_grouped_oa:
                 if oa_is_qswitch:
-                    out_g = mx.quantized_matmul(
-                        out_flat,
-                        oa_w,
-                        oa_s,
-                        oa_b,
-                        transpose=True,
-                        group_size=oa_gs,
-                        bits=oa_bits,
-                        mode=oa_mode,
-                        global_scale=oa_gscale,
-                    ).swapaxes(0, 1)
+                    if oa_use_grouped_nax and (b * block_size) <= 32:
+                        out_g = ops.dsv41_mxfp8_grouped_proj(out_flat, oa_w, oa_s)
+                    else:
+                        out_g = mx.quantized_matmul(
+                            out_flat,
+                            oa_w,
+                            oa_s,
+                            oa_b,
+                            transpose=True,
+                            group_size=oa_gs,
+                            bits=oa_bits,
+                            mode=oa_mode,
+                            global_scale=oa_gscale,
+                        ).swapaxes(0, 1)
                 else:
                     out_g = (out_flat @ oa_wt).swapaxes(0, 1)
             else:
