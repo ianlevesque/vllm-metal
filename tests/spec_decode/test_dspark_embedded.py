@@ -3391,8 +3391,9 @@ def test_wave41_vocab_sharded_stoch_verify_parity() -> None:
     # 4. MetalModelRunner._can_use_vocab_parallel_stoch gating checks.
     runner = MetalModelRunner.__new__(MetalModelRunner)
     runner.tp = SimpleNamespace(size=2, rank=0)  # type: ignore[assignment]
+    runner._is_vlm = False
     runner._selective_logits_supported = True
-    runner._forward_model = object()
+    runner.model = object()
     runner._spec_decode_controller = ctrl
     runner._model_adapter = SimpleNamespace(  # type: ignore[assignment]
         supports_vocab_parallel_logits=lambda _m: True
