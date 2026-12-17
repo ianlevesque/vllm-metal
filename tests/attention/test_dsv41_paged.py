@@ -3491,33 +3491,33 @@ def test_wave39_hybrid_bm4_nax_mxfp4_moe() -> None:
         [[0, 1, 2, 3]] * 5, dtype=mx.int32
     )  # each count == 5 -> total4 == 0
 
-    for label, k_in, n_inter, e_cnt, top_k, inds in (
-        ("tp2_mixed", 5120, 576, 16, 4, inds_mixed),
-        ("odd_tail", 160, 131, 12, 4, inds_mixed),
-        ("all_bm4", 256, 64, 8, 4, inds_all_bm4),
-        ("all_nax", 256, 64, 8, 4, inds_all_nax),
+    for label, k_in, n_inter, d_out, e_cnt, top_k, inds in (
+        ("tp2_mixed", 5120, 576, 5120, 16, 4, inds_mixed),
+        ("odd_down_out", 160, 160, 131, 12, 4, inds_mixed),
+        ("all_bm4", 256, 64, 256, 8, 4, inds_all_bm4),
+        ("all_nax", 256, 64, 256, 8, 4, inds_all_nax),
     ):
         for dt in (mx.bfloat16, mx.float16):
             t_toks = int(inds.shape[0])
             x = (mx.random.normal((t_toks, k_in)) * 0.15).astype(dt)
             gw_f = (mx.random.normal((e_cnt, n_inter, k_in)) * 0.04).astype(dt)
             uw_f = (mx.random.normal((e_cnt, n_inter, k_in)) * 0.04).astype(dt)
-            dw_f = (mx.random.normal((e_cnt, k_in, n_inter)) * 0.04).astype(dt)
+            dw_f = (mx.random.normal((e_cnt, d_out, n_inter)) * 0.04).astype(dt)
             gw, gs = mx.quantize(gw_f, group_size=32, bits=4, mode="mxfp4")
             uw, us = mx.quantize(uw_f, group_size=32, bits=4, mode="mxfp4")
             dw, ds = mx.quantize(dw_f, group_size=32, bits=4, mode="mxfp4")
             scores = mx.full((t_toks, top_k), 1.0 / top_k, dtype=mx.float32)
 
             ce_ref, cp_ref, p2o_ref, ia_ref = ops.dsv41_moe_group_routes_indirect(
-                inds, e_cnt, (n_inter + 31) // 32, (k_in + 63) // 64
+                inds, e_cnt, (n_inter + 31) // 32, (d_out + 63) // 64
             )
             ce_hyb, cp_hyb, p2o_hyb, ia_hyb = ops.dsv41_moe_group_routes_indirect(
                 inds,
                 e_cnt,
                 (n_inter + 31) // 32,
-                (k_in + 63) // 64,
+                (d_out + 63) // 64,
                 nax_gu_tiles_x=(n_inter + 15) // 16,
-                nax_dn_tiles_x=(k_in + 31) // 32,
+                nax_dn_tiles_x=(d_out + 31) // 32,
                 nax_min_routes=5,
             )
             mx.eval(
@@ -3557,6 +3557,32 @@ def test_wave39_hybrid_bm4_nax_mxfp4_moe() -> None:
                     rtol=3e-2,
                     err_msg=f"down {label} dt={dt} lim={lim}",
                 )
+
+    # 1b. Odd gate_up output width (N=131) on NAX-16 mixed chunks.
+    for dt in (mx.bfloat16, mx.float16):
+        t_toks = int(inds_mixed.shape[0])
+        x_o = (mx.random.normal((t_toks, 160)) * 0.15).astype(dt)
+        gw_o, gs_o = mx.quantize(
+            (mx.random.normal((12, 131, 160)) * 0.04).astype(dt),
+            group_size=32, bits=4, mode="mxfp4",
+        )
+        uw_o, us_o = mx.quantize(
+            (mx.random.normal((12, 131, 160)) * 0.04).astype(dt),
+            group_size=32, bits=4, mode="mxfp4",
+        )
+        ce_or, cp_or, _, ia_or = ops.dsv41_moe_group_routes_indirect(inds_mixed, 12, (131 + 31) // 32, 1)
+        ce_oh, cp_oh, _, ia_oh = ops.dsv41_moe_group_routes_indirect(
+            inds_mixed, 12, (131 + 31) // 32, 1,
+            nax_gu_tiles_x=(131 + 15) // 16, nax_dn_tiles_x=5, nax_min_routes=5,
+        )
+        g_or = ops.dsv41_mxfp4_moe_gate_up_swiglu(x_o, gw_o, gs_o, uw_o, us_o, ce_or, cp_or, 4, 10.0, indirect_args=ia_or)
+        g_oh = ops.dsv41_mxfp4_moe_gate_up_swiglu(x_o, gw_o, gs_o, uw_o, us_o, ce_oh, cp_oh, 4, 10.0, indirect_args=ia_oh)
+        mx.eval(g_or, g_oh)
+        np.testing.assert_allclose(
+            np.asarray(g_oh.astype(mx.float32)),
+            np.asarray(g_or.astype(mx.float32)),
+            atol=5e-2, rtol=3e-2, err_msg=f"odd_gu_out dt={dt}",
+        )
 
     # 2. Verify dsv41_router_topk_group_fast vs dsv41_moe_group_routes_indirect with NAX enabled.
     for e_cnt, top_k in ((384, 6), (128, 3)):
