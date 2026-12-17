@@ -771,7 +771,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("temperatures"),
         nb::arg("vocab_offset"),
         nb::arg("vocab_size"),
-        "Per-shard top-1024 sorted packet [M, 2054] for filtered TP=2 stochastic verify.");
+        "Per-shard partitioned top-16 packet [M, 596] for filtered TP=2 stochastic verify.");
 
   m.def("dsv41_stoch_verify_merge_tp2",
         &dsv41_stoch_verify_merge_tp2_fn,
@@ -782,7 +782,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("min_p"),
         nb::arg("vocab_size"),
         nb::arg("seed") = 0ULL,
-        "Merge gathered [2, M, 2054] packets into (p_accept, res_sum, sampled_tok, row_overflow).");
+        "Merge gathered [2, M, 596] packets into (p_accept, res_sum, sampled_tok, row_overflow).");
 
   m.def("dsv41_mxfp8_grouped_proj", &dsv41_mxfp8_grouped_proj_fn,
         nb::arg("x"), nb::arg("w"), nb::arg("scales"),

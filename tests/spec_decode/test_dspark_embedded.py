@@ -3202,23 +3202,23 @@ def test_wave41_vocab_sharded_stoch_verify_parity() -> None:
     v_local = 64640
 
     for vocab_size in (129280, 129275):
-        # Construct 7 rows with realistic LLM dynamic range so top-1024 carries >95% mass,
-        # plus >1024 ties in the boundary bin on row 5 to exercise radix+tie scan, and padded tail.
+        # Construct 7 rows with realistic LLM dynamic range so partitioned top-16 packets
+        # cover top_p/top_k/min_p without overflow, plus padded tail beyond vocab_size.
         m_rows = 7
         logits_np = rng.normal(loc=-12.0, scale=0.8, size=(m_rows, 2 * v_local)).astype(
             np.float32
         )
-        hot_vals = np.linspace(10.0, 4.0, 40, dtype=np.float32)
+        hot_vals = np.linspace(11.0, 4.0, 180, dtype=np.float32)
         for r in range(m_rows):
-            s0_cols = rng.choice(v_local, size=20, replace=False)
+            s0_cols = rng.choice(v_local, size=90, replace=False)
             s1_cols = v_local + rng.choice(
-                min(v_local, vocab_size - v_local), size=20, replace=False
+                min(v_local, vocab_size - v_local), size=90, replace=False
             )
             logits_np[r, s0_cols] = hot_vals[0::2] + 0.1 * r
             logits_np[r, s1_cols] = hot_vals[1::2] - 0.05 * r
-        # Row 5: top ~40 tokens carry >98% mass while 1500 ties at 2.0 force bin_count > 1024 on shard 0.
-        logits_np[5, 1000:2500] = 2.0
-        logits_np[5, 100:140] = np.linspace(12.0, 8.0, 40, dtype=np.float32)
+        # Row 5: place 1600 ties at 2.0 (w4 window trims cleanly under 128 per partition) + hot peak.
+        logits_np[5, 1000:2600] = 2.0
+        logits_np[5, 100:132] = np.linspace(13.0, 10.0, 32, dtype=np.float32)
         if vocab_size < 2 * v_local:
             # Verify padded tail cols beyond vocab_size are masked cleanly even if large.
             logits_np[:, vocab_size:] = 50.0
@@ -3241,7 +3241,7 @@ def test_wave41_vocab_sharded_stoch_verify_parity() -> None:
         shard1_top = v_local + int(np.argmax(logits_np[1, v_local:vocab_size]))
         drafts_op[1] = shard1_top
         temps_op = mx.array([1.0, 0.8, 1.0, 1.2, 0.9, 1.0, 1.0], dtype=mx.float32)
-        topk_op = mx.array([0, 50, 0, 128, 0, 0, 64], dtype=mx.int32)
+        topk_op = mx.array([0, 50, 0, 96, 0, 0, 64], dtype=mx.int32)
         topp_op = mx.array([0.95, 0.90, 0.95, 0.95, 0.95, 0.95, 0.92], dtype=mx.float32)
         minp_op = mx.array([0.0, 0.0, 0.05, 0.0, 0.05, 0.0, 0.02], dtype=mx.float32)
         draft_mx = mx.array(drafts_op, dtype=mx.int32)
@@ -3361,7 +3361,7 @@ def test_wave41_vocab_sharded_stoch_verify_parity() -> None:
 
     def _flat_gather(arr: mx.array) -> mx.array:
         nonlocal fallback_calls
-        if arr.shape[-1] == 2054:
+        if arr.shape[-1] == 596:
             pkt1 = ops.dsv41_stoch_verify_shard_topk_packet(
                 flat_logits[0, :, v_local:],
                 mx.array([2, -1], dtype=mx.int32),

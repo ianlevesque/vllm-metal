@@ -728,7 +728,7 @@ class SpeculativeDecodeController:
                 int(local_vocab_offset),
                 int(vocab_size),
             )
-            gathered = gather_fn(pkt).reshape(-1, m_rows, 2054)
+            gathered = gather_fn(pkt).reshape(-1, m_rows, 596)
             p_accept_all, res_sum_all, draws_all, row_overflow = (
                 ops.dsv41_stoch_verify_merge_tp2(
                     gathered,

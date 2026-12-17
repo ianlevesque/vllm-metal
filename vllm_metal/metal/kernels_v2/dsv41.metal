@@ -6503,25 +6503,12 @@ dsv41_indexer_cand_blocks_sorted(
 // ---------------------------------------------------------------------------
 
 constexpr constant float DSV41_SV_Q32_UNIT = 4294967296.0f;
-constexpr constant uint DSV41_SV_PKT_CAP = 1024u;
-constexpr constant uint DSV41_SV_PKT_STRIDE = 2054u;
-
-inline float dsv41_sv_ordered_to_float(uint32_t o) {
-  const uint32_t mask = (o & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
-  return as_type<float>(o ^ mask);
-}
-
-inline uint dsv41_sv_dist_bin(float d) {
-  if (isnan(d)) {
-    return 255u;
-  }
-  const float f = d * 16.0f;
-  if (f <= 0.0f) {
-    return 255u;
-  }
-  const uint idx = (f >= 255.0f) ? 255u : uint(f);
-  return 255u - idx;
-}
+constexpr constant uint DSV41_SV_NUM_PARTS = 16u;
+constexpr constant uint DSV41_SV_PART_CAP = 16u;
+constexpr constant uint DSV41_SV_PART_STRIDE = 37u;
+constexpr constant uint DSV41_SV_PKT_STRIDE = 596u;
+constexpr constant uint DSV41_SV_WIN_CAP = 128u;
+constexpr constant uint DSV41_SV_MERGE_CAP = 512u;
 
 inline void dsv41_sv_float_to_q32(float x, thread uint &hi, thread uint &lo) {
   if (x <= 0.0f) {
@@ -6645,9 +6632,9 @@ inline void dsv41_sv_resolve_row(
 }
 
 template <typename T>
-[[kernel, max_total_threads_per_threadgroup(512)]] void
-dsv41_stoch_verify_shard_unfiltered(
-    device float *packet [[buffer(0)]],
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+dsv41_stoch_verify_shard_unfiltered_part(
+    device float *part_buf [[buffer(0)]],
     const device T *local_logits [[buffer(1)]],
     const device int *draft_tokens [[buffer(2)]],
     const device float *temperatures [[buffer(3)]],
@@ -6656,12 +6643,14 @@ dsv41_stoch_verify_shard_unfiltered(
     constant int &vocab_size [[buffer(6)]],
     constant uint &seed_lo [[buffer(7)]],
     constant uint &seed_hi [[buffer(8)]],
-    uint tg_pos [[threadgroup_position_in_grid]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const int r = int(tg_pos);
+  const int p = int(tg_pos.x);
+  const int r = int(tg_pos.y);
   const int active_cols = max(0, min(v_local, vocab_size - vocab_offset));
+  const int num_tiles = (active_cols + 31) / 32;
   const device T *row_ptr = local_logits + int64_t(r) * int64_t(v_local);
   const int d_tok = draft_tokens[r];
   const float temp = temperatures[r];
@@ -6672,7 +6661,11 @@ dsv41_stoch_verify_shard_unfiltered(
   float best_g = -INFINITY;
   int best_col = 0x7FFFFFFF;
 
-  for (int col = int(tid); col < active_cols; col += 512) {
+  for (int tile = p + 16 * int(sg); tile < num_tiles; tile += 16 * 8) {
+    const int col = tile * 32 + int(lane);
+    if (col >= active_cols) {
+      continue;
+    }
     const float raw = float(row_ptr[col]);
     const float v = scale_logits ? (raw / temp) : raw;
     const int global_col = vocab_offset + col;
@@ -6709,10 +6702,10 @@ dsv41_stoch_verify_shard_unfiltered(
   const float sg_g = simd_max(best_g);
   const int sg_col = simd_min((best_g == sg_g) ? best_col : 0x7FFFFFFF);
 
-  threadgroup float sh_m[16];
-  threadgroup float sh_s[16];
-  threadgroup float sh_g[16];
-  threadgroup int sh_c[16];
+  threadgroup float sh_m[8];
+  threadgroup float sh_s[8];
+  threadgroup float sh_g[8];
+  threadgroup int sh_c[8];
   if (lane == 0u) {
     sh_m[sg] = sg_max;
     sh_s[sg] = sg_sum;
@@ -6722,10 +6715,10 @@ dsv41_stoch_verify_shard_unfiltered(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (sg == 0u) {
-    const float m = (lane < 16u) ? sh_m[lane] : -INFINITY;
-    const float s = (lane < 16u) ? sh_s[lane] : 0.0f;
-    const float bg = (lane < 16u) ? sh_g[lane] : -INFINITY;
-    const int bc = (lane < 16u) ? sh_c[lane] : 0x7FFFFFFF;
+    const float m = (lane < 8u) ? sh_m[lane] : -INFINITY;
+    const float s = (lane < 8u) ? sh_s[lane] : 0.0f;
+    const float bg = (lane < 8u) ? sh_g[lane] : -INFINITY;
+    const int bc = (lane < 8u) ? sh_c[lane] : 0x7FFFFFFF;
 
     const float tg_max = simd_max(m);
     const float tterm = (s > 0.0f && isfinite(m) && isfinite(tg_max))
@@ -6735,30 +6728,81 @@ dsv41_stoch_verify_shard_unfiltered(
     const float tg_g = simd_max(bg);
     const int tg_col = simd_min((bg == tg_g) ? bc : 0x7FFFFFFF);
     if (lane == 0u) {
-      float d_scaled = -INFINITY;
-      if (d_tok >= vocab_offset && d_tok < vocab_offset + active_cols) {
-        const float draw = float(row_ptr[d_tok - vocab_offset]);
-        const float dv = scale_logits ? (draw / temp) : draw;
-        if (isfinite(dv)) {
-          d_scaled = dv;
-        }
-      }
-      device float *out = packet + int64_t(r) * 5;
+      device float *out = part_buf + (int64_t(r) * 16 + p) * 4;
       out[0] = tg_max;
       out[1] = tg_sum;
       out[2] = tg_g;
       out[3] = as_type<float>(tg_col);
-      out[4] = d_scaled;
     }
   }
 }
 
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(32)]] void
+dsv41_stoch_verify_shard_unfiltered_reduce(
+    device float *packet [[buffer(0)]],
+    const device float *part_buf [[buffer(1)]],
+    const device T *local_logits [[buffer(2)]],
+    const device int *draft_tokens [[buffer(3)]],
+    const device float *temperatures [[buffer(4)]],
+    constant int &v_local [[buffer(5)]],
+    constant int &vocab_offset [[buffer(6)]],
+    constant int &vocab_size [[buffer(7)]],
+    uint tg_pos [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int r = int(tg_pos);
+  float m = -INFINITY;
+  float s = 0.0f;
+  float bg = -INFINITY;
+  int bc = 0x7FFFFFFF;
+  if (lane < 16u) {
+    const device float *pin = part_buf + (int64_t(r) * 16 + int(lane)) * 4;
+    m = pin[0];
+    s = pin[1];
+    bg = pin[2];
+    bc = as_type<int>(pin[3]);
+  }
+  const float tg_max = simd_max(m);
+  const float tterm = (s > 0.0f && isfinite(m) && isfinite(tg_max))
+      ? ((m == tg_max) ? s : s * metal::exp(m - tg_max))
+      : 0.0f;
+  const float tg_sum = simd_sum(tterm);
+  const float tg_g = simd_max(bg);
+  const int tg_col = simd_min((bg == tg_g) ? bc : 0x7FFFFFFF);
+  if (lane == 0u) {
+    const int active_cols = max(0, min(v_local, vocab_size - vocab_offset));
+    const int d_tok = draft_tokens[r];
+    float d_scaled = -INFINITY;
+    if (d_tok >= vocab_offset && d_tok < vocab_offset + active_cols) {
+      const float temp = temperatures[r];
+      const bool scale_logits = (temp > 0.0f && temp != 1.0f);
+      const float draw = float(
+          local_logits[int64_t(r) * int64_t(v_local) + (d_tok - vocab_offset)]);
+      const float dv = scale_logits ? (draw / temp) : draw;
+      if (isfinite(dv)) {
+        d_scaled = dv;
+      }
+    }
+    device float *out = packet + int64_t(r) * 5;
+    out[0] = tg_max;
+    out[1] = tg_sum;
+    out[2] = tg_g;
+    out[3] = as_type<float>(tg_col);
+    out[4] = d_scaled;
+  }
+}
+
 #define INSTANTIATE_SV_UNFILTERED(T)                                           \
-  template [[host_name("dsv41_stoch_verify_shard_unfiltered_" #T)]]            \
-  [[kernel]] void dsv41_stoch_verify_shard_unfiltered<T>(                      \
+  template [[host_name("dsv41_stoch_verify_shard_unfiltered_part_" #T)]]       \
+  [[kernel]] void dsv41_stoch_verify_shard_unfiltered_part<T>(                 \
       device float *, const device T *, const device int *,                    \
       const device float *, constant int &, constant int &, constant int &,    \
-      constant uint &, constant uint &, uint, uint, uint, uint);
+      constant uint &, constant uint &, uint3, uint, uint, uint);              \
+  template [[host_name("dsv41_stoch_verify_shard_unfiltered_reduce_" #T)]]     \
+  [[kernel]] void dsv41_stoch_verify_shard_unfiltered_reduce<T>(               \
+      device float *, const device float *, const device T *,                  \
+      const device int *, const device float *, constant int &,                \
+      constant int &, constant int &, uint, uint);
 
 INSTANTIATE_SV_UNFILTERED(bfloat16_t);
 INSTANTIATE_SV_UNFILTERED(half);
@@ -6819,7 +6863,7 @@ dsv41_stoch_verify_merge_unfiltered(
 }
 
 template <typename T>
-[[kernel, max_total_threads_per_threadgroup(512)]] void
+[[kernel, max_total_threads_per_threadgroup(256)]] void
 dsv41_stoch_verify_shard_topk_packet(
     device float *packet [[buffer(0)]],
     const device T *local_logits [[buffer(1)]],
@@ -6828,477 +6872,260 @@ dsv41_stoch_verify_shard_topk_packet(
     constant int &v_local [[buffer(4)]],
     constant int &vocab_offset [[buffer(5)]],
     constant int &vocab_size [[buffer(6)]],
-    uint tg_pos [[threadgroup_position_in_grid]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const int r = int(tg_pos);
+  const int p = int(tg_pos.x);
+  const int r = int(tg_pos.y);
   const int active_cols = max(0, min(v_local, vocab_size - vocab_offset));
+  const int num_tiles = (active_cols + 31) / 32;
   const device T *row_ptr = local_logits + int64_t(r) * int64_t(v_local);
-  const int d_tok = draft_tokens[r];
   const float temp = temperatures[r];
   const bool scale_logits = (temp > 0.0f && temp != 1.0f);
-  device float *pkt = packet + int64_t(r) * DSV41_SV_PKT_STRIDE;
+  device float *row_pkt = packet + int64_t(r) * DSV41_SV_PKT_STRIDE;
+  device float *pkt = row_pkt + p * int(DSV41_SV_PART_STRIDE);
 
-  threadgroup float sh_cand_v[DSV41_SV_PKT_CAP];
-  threadgroup uint32_t sh_cand_t[DSV41_SV_PKT_CAP];
-  threadgroup atomic_uint sh_counts[256];
-  threadgroup float sh_sg_f[16];
-  threadgroup uint32_t sh_sg_u[16];
-  threadgroup float sh_row_max;
-  threadgroup uint32_t sh_valid_count;
-  threadgroup float sh_d_scaled;
-  threadgroup atomic_uint sh_cand_cnt;
-  threadgroup int sh_selected_bin;
-  threadgroup uint32_t sh_count_above;
-  threadgroup uint32_t sh_bin_count;
-  threadgroup uint32_t sh_rank_in_bin;
-  threadgroup uint32_t sh_radix_prefix;
-  threadgroup uint32_t sh_radix_rem;
-  threadgroup uint32_t sh_radix_cnt;
-  threadgroup float sh_cut_val;
-  threadgroup uint32_t sh_cut_tok;
-  threadgroup uint32_t sh_strictly_above;
-  threadgroup uint32_t sh_ties_seen;
-  threadgroup float sh_floor_logit;
-  threadgroup float sh_tail_sum;
+  threadgroup float sh_cv[DSV41_SV_WIN_CAP];
+  threadgroup uint32_t sh_ct[DSV41_SV_WIN_CAP];
+  threadgroup float sh_sg_m[8];
+  threadgroup float sh_sg_s[8];
+  threadgroup uint32_t sh_sg_u[8];
+  threadgroup uint32_t sh_sg_u2[8];
+  threadgroup float sh_part_max;
+  threadgroup float sh_part_sum;
+  threadgroup uint32_t sh_part_valid;
+  threadgroup uint32_t sh_tot12;
+  threadgroup uint32_t sh_tot4;
+  threadgroup atomic_uint sh_cnt;
+  threadgroup float sh_rem_max;
+  threadgroup float sh_rem_sum;
 
   float local_max = -INFINITY;
+  float local_sum = 0.0f;
   uint32_t local_valid = 0u;
-  for (int col = int(tid); col < active_cols; col += 512) {
+  for (int tile = p + 16 * int(sg); tile < num_tiles; tile += 16 * 8) {
+    const int col = tile * 32 + int(lane);
+    if (col >= active_cols) {
+      continue;
+    }
     const float raw = float(row_ptr[col]);
     const float v = scale_logits ? (raw / temp) : raw;
     if (!isnan(v) && v > -INFINITY) {
-      local_max = fmax(local_max, v);
+      if (v > local_max) {
+        local_sum = (local_sum > 0.0f && isfinite(local_max))
+            ? (local_sum * metal::exp(local_max - v) + 1.0f)
+            : 1.0f;
+        local_max = v;
+      } else if (v == local_max) {
+        local_sum += 1.0f;
+      } else {
+        const float diff = v - local_max;
+        if (diff > -88.0f) {
+          local_sum += metal::exp(diff);
+        }
+      }
       local_valid += 1u;
     }
   }
   const float sg_max = simd_max(local_max);
+  const float sg_term = (local_sum > 0.0f && isfinite(local_max) && isfinite(sg_max))
+      ? ((local_max == sg_max) ? local_sum
+                               : local_sum * metal::exp(local_max - sg_max))
+      : 0.0f;
+  const float sg_sum = simd_sum(sg_term);
   const uint32_t sg_val = simd_sum(local_valid);
   if (lane == 0u) {
-    sh_sg_f[sg] = sg_max;
+    sh_sg_m[sg] = sg_max;
+    sh_sg_s[sg] = sg_sum;
     sh_sg_u[sg] = sg_val;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (tid == 0u) {
-    float rmax = -INFINITY;
-    uint32_t vtot = 0u;
-    for (uint g = 0u; g < 16u; ++g) {
-      rmax = fmax(rmax, sh_sg_f[g]);
-      vtot += sh_sg_u[g];
+    float pmax = -INFINITY;
+    uint32_t pv = 0u;
+    for (uint g = 0u; g < 8u; ++g) {
+      pmax = fmax(pmax, sh_sg_m[g]);
+      pv += sh_sg_u[g];
     }
-    sh_row_max = rmax;
-    sh_valid_count = vtot;
-    float ds = -INFINITY;
-    if (d_tok >= vocab_offset && d_tok < vocab_offset + active_cols) {
-      const float draw = float(row_ptr[d_tok - vocab_offset]);
-      const float dv = scale_logits ? (draw / temp) : draw;
-      if (!isnan(dv) && dv > -INFINITY) {
-        ds = dv;
-      }
-    }
-    sh_d_scaled = ds;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  const float row_max = sh_row_max;
-  const uint32_t valid_count = sh_valid_count;
-  const float d_scaled = sh_d_scaled;
-
-  if (valid_count == 0u || !isfinite(row_max)) {
-    if (tid == 0u) {
-      pkt[0] = row_max;
-      pkt[1] = 0.0f;
-      pkt[2] = (valid_count > 0u) ? row_max : -INFINITY;
-      pkt[3] = d_scaled;
-      pkt[4] = as_type<float>(0u);
-      pkt[5] = as_type<float>(valid_count);
-    }
-    return;
-  }
-
-  if (valid_count <= DSV41_SV_PKT_CAP) {
-    if (tid == 0u) {
-      atomic_store_explicit(&sh_cand_cnt, 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (int col = int(tid); col < active_cols; col += 512) {
-      const float raw = float(row_ptr[col]);
-      const float v = scale_logits ? (raw / temp) : raw;
-      if (!isnan(v) && v > -INFINITY) {
-        const uint32_t pos =
-            atomic_fetch_add_explicit(&sh_cand_cnt, 1u, memory_order_relaxed);
-        if (pos < DSV41_SV_PKT_CAP) {
-          sh_cand_v[pos] = v;
-          sh_cand_t[pos] = uint32_t(vocab_offset + col);
+    float psum = 0.0f;
+    if (pv > 0u && isfinite(pmax)) {
+      for (uint g = 0u; g < 8u; ++g) {
+        if (sh_sg_s[g] > 0.0f && isfinite(sh_sg_m[g])) {
+          psum += sh_sg_s[g] * metal::exp(sh_sg_m[g] - pmax);
         }
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint32_t n_cand = min(
-        atomic_load_explicit(&sh_cand_cnt, memory_order_relaxed),
-        DSV41_SV_PKT_CAP);
-    dsv41_sv_bitonic_sort_desc(
-        sh_cand_v, sh_cand_t, n_cand, tid, 512u);
-
-    if (tid == 0u) {
-      pkt[0] = row_max;
-      pkt[1] = 0.0f;
-      pkt[2] = -INFINITY;
-      pkt[3] = d_scaled;
-      pkt[4] = as_type<float>(n_cand);
-      pkt[5] = as_type<float>(valid_count);
+    sh_part_max = pmax;
+    sh_part_sum = psum;
+    sh_part_valid = pv;
+    if (p == 0) {
+      const int d_tok = draft_tokens[r];
+      float d_scaled = -INFINITY;
+      if (d_tok >= vocab_offset && d_tok < vocab_offset + active_cols) {
+        const float draw = float(row_ptr[d_tok - vocab_offset]);
+        const float dv = scale_logits ? (draw / temp) : draw;
+        if (!isnan(dv) && dv > -INFINITY) {
+          d_scaled = dv;
+        }
+      }
+      row_pkt[592] = d_scaled;
+      row_pkt[593] = 0.0f;
+      row_pkt[594] = 0.0f;
+      row_pkt[595] = 0.0f;
     }
-    for (uint i = tid; i < DSV41_SV_PKT_CAP; i += 512u) {
-      pkt[6u + i] = (i < n_cand) ? sh_cand_v[i] : -INFINITY;
-      pkt[6u + DSV41_SV_PKT_CAP + i] = (i < n_cand)
-          ? as_type<float>(sh_cand_t[i])
-          : as_type<float>(0xFFFFFFFFu);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float part_max = sh_part_max;
+  const uint32_t part_valid = sh_part_valid;
+  if (part_valid == 0u || !isfinite(part_max)) {
+    if (tid == 0u) {
+      pkt[0] = part_max;
+      pkt[1] = 0.0f;
+      pkt[2] = (part_valid > 0u) ? part_max : -INFINITY;
+      pkt[3] = as_type<float>(0u);
+      pkt[4] = as_type<float>(part_valid);
     }
     return;
   }
 
-  // Distance histogram over 256 bins to isolate rank 1024.
-  if (tid < 256u) {
-    atomic_store_explicit(&sh_counts[tid], 0u, memory_order_relaxed);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  uint32_t local_tail_cnt = 0u;
-  for (int col = int(tid); col < active_cols; col += 512) {
-    const float raw = float(row_ptr[col]);
-    const float v = scale_logits ? (raw / temp) : raw;
-    if (!isnan(v) && v > -INFINITY) {
-      const uint bin = dsv41_sv_dist_bin(row_max - v);
-      if (bin == 0u) {
-        local_tail_cnt += 1u;
-      } else {
-        atomic_fetch_add_explicit(
-            &sh_counts[bin], 1u, memory_order_relaxed);
+  float win_lo = -INFINITY;
+  if (part_valid > DSV41_SV_PART_CAP) {
+    const float w12 = part_max - 12.0f;
+    const float w4 = part_max - 4.0f;
+    uint32_t c12 = 0u;
+    uint32_t c4 = 0u;
+    for (int tile = p + 16 * int(sg); tile < num_tiles; tile += 16 * 8) {
+      const int col = tile * 32 + int(lane);
+      if (col >= active_cols) {
+        continue;
+      }
+      const float raw = float(row_ptr[col]);
+      const float v = scale_logits ? (raw / temp) : raw;
+      if (!isnan(v) && v >= w12) {
+        c12 += 1u;
+        if (v >= w4) {
+          c4 += 1u;
+        }
       }
     }
+    const uint32_t sg12 = simd_sum(c12);
+    const uint32_t sg4 = simd_sum(c4);
+    if (lane == 0u) {
+      sh_sg_u[sg] = sg12;
+      sh_sg_u2[sg] = sg4;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+      uint32_t t12 = 0u;
+      uint32_t t4 = 0u;
+      for (uint g = 0u; g < 8u; ++g) {
+        t12 += sh_sg_u[g];
+        t4 += sh_sg_u2[g];
+      }
+      sh_tot12 = t12;
+      sh_tot4 = t4;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sh_tot12 <= DSV41_SV_WIN_CAP) {
+      win_lo = w12;
+    } else if (sh_tot4 <= DSV41_SV_WIN_CAP) {
+      win_lo = w4;
+    } else {
+      if (tid == 0u) {
+        pkt[0] = part_max;
+        pkt[1] = sh_part_sum;
+        pkt[2] = part_max;
+        pkt[3] = as_type<float>(0u);
+        pkt[4] = as_type<float>(part_valid);
+      }
+      return;
+    }
   }
-  const uint32_t sg_tail = simd_sum(local_tail_cnt);
-  if (lane == 0u && sg_tail != 0u) {
-    atomic_fetch_add_explicit(&sh_counts[0], sg_tail, memory_order_relaxed);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (tid == 0u) {
-    uint32_t above = 0u;
-    uint32_t rem = DSV41_SV_PKT_CAP;
-    int sel = 0;
-    for (int bin = 255; bin >= 0; --bin) {
-      const uint32_t c =
-          atomic_load_explicit(&sh_counts[bin], memory_order_relaxed);
-      if (c >= rem) {
-        sel = bin;
-        sh_count_above = above;
-        sh_bin_count = c;
-        sh_rank_in_bin = rem;
-        break;
-      }
-      above += c;
-      rem -= c;
-    }
-    sh_selected_bin = sel;
+    atomic_store_explicit(&sh_cnt, 0u, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const int selected_bin = sh_selected_bin;
-  const uint32_t count_above = sh_count_above;
-  const uint32_t bin_count = sh_bin_count;
-  const uint32_t rank_in_bin = sh_rank_in_bin;
-  const bool exact_top_bins = (count_above + bin_count == DSV41_SV_PKT_CAP);
-
-  if (exact_top_bins) {
-    if (tid == 0u) {
-      atomic_store_explicit(&sh_cand_cnt, 0u, memory_order_relaxed);
+  float local_rem_max = -INFINITY;
+  float local_rem_sum = 0.0f;
+  for (int tile = p + 16 * int(sg); tile < num_tiles; tile += 16 * 8) {
+    const int col = tile * 32 + int(lane);
+    if (col >= active_cols) {
+      continue;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (int col = int(tid); col < active_cols; col += 512) {
-      const float raw = float(row_ptr[col]);
-      const float v = scale_logits ? (raw / temp) : raw;
-      if (!isnan(v) && v > -INFINITY &&
-          int(dsv41_sv_dist_bin(row_max - v)) >= selected_bin) {
-        const uint32_t pos =
-            atomic_fetch_add_explicit(&sh_cand_cnt, 1u, memory_order_relaxed);
-        if (pos < DSV41_SV_PKT_CAP) {
-          sh_cand_v[pos] = v;
-          sh_cand_t[pos] = uint32_t(vocab_offset + col);
-        }
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    dsv41_sv_bitonic_sort_desc(
-        sh_cand_v, sh_cand_t, DSV41_SV_PKT_CAP, tid, 512u);
-    if (tid == 0u) {
-      sh_cut_val = sh_cand_v[DSV41_SV_PKT_CAP - 1u];
-      sh_cut_tok = sh_cand_t[DSV41_SV_PKT_CAP - 1u];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  } else if (bin_count <= DSV41_SV_PKT_CAP) {
-    if (tid == 0u) {
-      atomic_store_explicit(&sh_cand_cnt, 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (int col = int(tid); col < active_cols; col += 512) {
-      const float raw = float(row_ptr[col]);
-      const float v = scale_logits ? (raw / temp) : raw;
-      if (!isnan(v) && v > -INFINITY &&
-          int(dsv41_sv_dist_bin(row_max - v)) == selected_bin) {
-        const uint32_t pos =
-            atomic_fetch_add_explicit(&sh_cand_cnt, 1u, memory_order_relaxed);
-        if (pos < DSV41_SV_PKT_CAP) {
-          sh_cand_v[pos] = v;
-          sh_cand_t[pos] = uint32_t(vocab_offset + col);
-        }
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint32_t n_bin = min(
-        atomic_load_explicit(&sh_cand_cnt, memory_order_relaxed),
-        DSV41_SV_PKT_CAP);
-    dsv41_sv_bitonic_sort_desc(sh_cand_v, sh_cand_t, n_bin, tid, 512u);
-    if (tid == 0u) {
-      sh_cut_val = sh_cand_v[rank_in_bin - 1u];
-      sh_cut_tok = sh_cand_t[rank_in_bin - 1u];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  } else {
-    // Exact 4-pass MSB radix select inside selected_bin.
-    if (tid == 0u) {
-      sh_radix_prefix = 0u;
-      sh_radix_rem = rank_in_bin;
-      sh_radix_cnt = bin_count;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint pass = 0u; pass < 4u; ++pass) {
-      const uint32_t rem = sh_radix_rem;
-      const uint32_t cur_cnt = sh_radix_cnt;
-      const uint32_t prefix = sh_radix_prefix;
-      const uint shift = 24u - pass * 8u;
-      const uint32_t rmask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
-
-      if (rem == 1u || rem == cur_cnt) {
-        const bool want_max = (rem == 1u);
-        uint32_t lex = want_max ? 0u : 0xFFFFFFFFu;
-        for (int col = int(tid); col < active_cols; col += 512) {
-          const float raw = float(row_ptr[col]);
-          const float v = scale_logits ? (raw / temp) : raw;
-          if (!isnan(v) && v > -INFINITY &&
-              int(dsv41_sv_dist_bin(row_max - v)) == selected_bin) {
-            const uint32_t o = dsv41_float_to_ordered(v);
-            if ((o & rmask) == prefix) {
-              lex = want_max ? max(lex, o) : min(lex, o);
-            }
-          }
-        }
-        const uint32_t sg_ex = want_max ? simd_max(lex) : simd_min(lex);
-        if (lane == 0u) {
-          sh_sg_u[sg] = sg_ex;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-          uint32_t ex = want_max ? 0u : 0xFFFFFFFFu;
-          for (uint g = 0u; g < 16u; ++g) {
-            ex = want_max ? max(ex, sh_sg_u[g]) : min(ex, sh_sg_u[g]);
-          }
-          sh_radix_prefix = ex;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        break;
-      }
-
-      if (tid < 256u) {
-        atomic_store_explicit(&sh_counts[tid], 0u, memory_order_relaxed);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      for (int col = int(tid); col < active_cols; col += 512) {
-        const float raw = float(row_ptr[col]);
-        const float v = scale_logits ? (raw / temp) : raw;
-        if (!isnan(v) && v > -INFINITY &&
-            int(dsv41_sv_dist_bin(row_max - v)) == selected_bin) {
-          const uint32_t o = dsv41_float_to_ordered(v);
-          if ((o & rmask) == prefix) {
-            atomic_fetch_add_explicit(
-                &sh_counts[(o >> shift) & 0xFFu], 1u, memory_order_relaxed);
-          }
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      if (tid == 0u) {
-        uint32_t rleft = rem;
-        for (int b = 255; b >= 0; --b) {
-          const uint32_t c =
-              atomic_load_explicit(&sh_counts[b], memory_order_relaxed);
-          if (c >= rleft) {
-            sh_radix_prefix = prefix | (uint32_t(b) << shift);
-            sh_radix_rem = rleft;
-            sh_radix_cnt = c;
-            break;
-          }
-          rleft -= c;
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const float cut_val = dsv41_sv_ordered_to_float(sh_radix_prefix);
-    uint32_t local_above = 0u;
-    for (int col = int(tid); col < active_cols; col += 512) {
-      const float raw = float(row_ptr[col]);
-      const float v = scale_logits ? (raw / temp) : raw;
-      if (!isnan(v) && v > cut_val) {
-        local_above += 1u;
-      }
-    }
-    const uint32_t sg_abv = simd_sum(local_above);
-    if (lane == 0u) {
-      sh_sg_u[sg] = sg_abv;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-      uint32_t tot_abv = 0u;
-      for (uint g = 0u; g < 16u; ++g) {
-        tot_abv += sh_sg_u[g];
-      }
-      sh_strictly_above = tot_abv;
-      sh_cut_val = cut_val;
-      sh_cut_tok = 0xFFFFFFFFu;
-      sh_ties_seen = 0u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint32_t ties_needed = DSV41_SV_PKT_CAP - sh_strictly_above;
-    for (int base = 0; base < active_cols; base += 512) {
-      const uint32_t seen = sh_ties_seen;
-      if (seen >= ties_needed) {
-        break;
-      }
-      const int col = base + int(tid);
-      bool is_tie = false;
-      if (col < active_cols) {
-        const float raw = float(row_ptr[col]);
-        const float v = scale_logits ? (raw / temp) : raw;
-        is_tie = (!isnan(v) && v > -INFINITY && v == cut_val);
-      }
-      const uint32_t f = is_tie ? 1u : 0u;
-      const uint32_t sg_ex = simd_prefix_exclusive_sum(f);
-      const uint32_t sg_sum = simd_sum(f);
-      if (lane == 0u) {
-        sh_sg_u[sg] = sg_sum;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      uint32_t sg_off = 0u;
-      uint32_t chunk_tot = 0u;
-      for (uint g = 0u; g < 16u; ++g) {
-        const uint32_t c = sh_sg_u[g];
-        if (g < sg) {
-          sg_off += c;
-        }
-        chunk_tot += c;
-      }
-      const uint32_t my_rank_1based = seen + sg_off + sg_ex + 1u;
-      if (is_tie && my_rank_1based == ties_needed) {
-        sh_cut_tok = uint32_t(vocab_offset + col);
-      }
-      if (tid == 0u) {
-        sh_ties_seen = seen + chunk_tot;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-  }
-
-  const float cut_val = sh_cut_val;
-  const uint32_t cut_tok = sh_cut_tok;
-  const bool need_gather = !exact_top_bins;
-  if (need_gather && tid == 0u) {
-    atomic_store_explicit(&sh_cand_cnt, 0u, memory_order_relaxed);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  float local_floor = -INFINITY;
-  float local_tail_sum = 0.0f;
-  for (int col = int(tid); col < active_cols; col += 512) {
     const float raw = float(row_ptr[col]);
     const float v = scale_logits ? (raw / temp) : raw;
     if (isnan(v) || v <= -INFINITY) {
       continue;
     }
-    const uint32_t gcol = uint32_t(vocab_offset + col);
-    const bool keep = (v > cut_val) || (v == cut_val && gcol <= cut_tok);
-    if (keep) {
-      if (need_gather) {
-        const uint32_t pos =
-            atomic_fetch_add_explicit(&sh_cand_cnt, 1u, memory_order_relaxed);
-        if (pos < DSV41_SV_PKT_CAP) {
-          sh_cand_v[pos] = v;
-          sh_cand_t[pos] = gcol;
-        }
+    if (v >= win_lo) {
+      const uint32_t pos =
+          atomic_fetch_add_explicit(&sh_cnt, 1u, memory_order_relaxed);
+      if (pos < DSV41_SV_WIN_CAP) {
+        sh_cv[pos] = v;
+        sh_ct[pos] = uint32_t(vocab_offset + col);
       }
     } else {
-      local_floor = fmax(local_floor, v);
-      const float diff = v - row_max;
+      local_rem_max = fmax(local_rem_max, v);
+      const float diff = v - part_max;
       if (diff > -88.0f) {
-        local_tail_sum += metal::exp(diff);
+        local_rem_sum += metal::exp(diff);
       }
     }
   }
-  const float sg_fl = simd_max(local_floor);
-  const float sg_ts = simd_sum(local_tail_sum);
+  const float sg_rm = simd_max(local_rem_max);
+  const float sg_rs = simd_sum(local_rem_sum);
   if (lane == 0u) {
-    sh_sg_f[sg] = sg_fl;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0u) {
-    float fl = -INFINITY;
-    for (uint g = 0u; g < 16u; ++g) {
-      fl = fmax(fl, sh_sg_f[g]);
-    }
-    sh_floor_logit = fl;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0u) {
-    sh_sg_f[sg] = sg_ts;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0u) {
-    float ts = 0.0f;
-    for (uint g = 0u; g < 16u; ++g) {
-      ts += sh_sg_f[g];
-    }
-    sh_tail_sum = ts;
+    sh_sg_m[sg] = sg_rm;
+    sh_sg_s[sg] = sg_rs;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (need_gather) {
-    dsv41_sv_bitonic_sort_desc(
-        sh_cand_v, sh_cand_t, DSV41_SV_PKT_CAP, tid, 512u);
+  if (tid == 0u) {
+    float rmax = -INFINITY;
+    float rsum = 0.0f;
+    for (uint g = 0u; g < 8u; ++g) {
+      rmax = fmax(rmax, sh_sg_m[g]);
+      rsum += sh_sg_s[g];
+    }
+    sh_rem_max = rmax;
+    sh_rem_sum = rsum;
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint32_t n_g = min(
+      atomic_load_explicit(&sh_cnt, memory_order_relaxed),
+      DSV41_SV_WIN_CAP);
+  dsv41_sv_bitonic_sort_desc(sh_cv, sh_ct, n_g, tid, 256u);
+  const uint32_t n_out = min(n_g, DSV41_SV_PART_CAP);
 
   if (tid == 0u) {
-    pkt[0] = row_max;
-    pkt[1] = sh_tail_sum;
-    pkt[2] = sh_floor_logit;
-    pkt[3] = d_scaled;
-    pkt[4] = as_type<float>(DSV41_SV_PKT_CAP);
-    pkt[5] = as_type<float>(valid_count);
+    float rsum = sh_rem_sum;
+    float pfl = sh_rem_max;
+    if (n_g > DSV41_SV_PART_CAP) {
+      pfl = sh_cv[DSV41_SV_PART_CAP];
+      for (uint32_t k = DSV41_SV_PART_CAP; k < n_g; ++k) {
+        const float diff = sh_cv[k] - part_max;
+        if (diff > -88.0f) {
+          rsum += metal::exp(diff);
+        }
+      }
+    }
+    pkt[0] = part_max;
+    pkt[1] = rsum;
+    pkt[2] = pfl;
+    pkt[3] = as_type<float>(n_out);
+    pkt[4] = as_type<float>(part_valid);
   }
-  for (uint i = tid; i < DSV41_SV_PKT_CAP; i += 512u) {
-    pkt[6u + i] = sh_cand_v[i];
-    pkt[6u + DSV41_SV_PKT_CAP + i] = as_type<float>(sh_cand_t[i]);
+  if (tid < n_out) {
+    pkt[5u + tid] = sh_cv[tid];
+    pkt[5u + DSV41_SV_PART_CAP + tid] = as_type<float>(sh_ct[tid]);
   }
 }
 
@@ -7307,14 +7134,14 @@ dsv41_stoch_verify_shard_topk_packet(
   [[kernel]] void dsv41_stoch_verify_shard_topk_packet<T>(                     \
       device float *, const device T *, const device int *,                    \
       const device float *, constant int &, constant int &, constant int &,    \
-      uint, uint, uint, uint);
+      uint3, uint, uint, uint);
 
 INSTANTIATE_SV_TOPK_PKT(bfloat16_t);
 INSTANTIATE_SV_TOPK_PKT(half);
 INSTANTIATE_SV_TOPK_PKT(float);
 #undef INSTANTIATE_SV_TOPK_PKT
 
-[[kernel, max_total_threads_per_threadgroup(512)]] void
+[[kernel, max_total_threads_per_threadgroup(256)]] void
 dsv41_stoch_verify_merge_tp2(
     device float *p_accept [[buffer(0)]],
     device float *res_sum [[buffer(1)]],
@@ -7337,23 +7164,61 @@ dsv41_stoch_verify_merge_tp2(
   const device float *p0 = gathered + int64_t(r) * DSV41_SV_PKT_STRIDE;
   const device float *p1 =
       gathered + (int64_t(m_rows) + int64_t(r)) * DSV41_SV_PKT_STRIDE;
-
-  const float m0 = p0[0];
-  const float ts0 = p0[1];
-  const float fl0 = p0[2];
-  const float d0 = p0[3];
-  const uint32_t n0 = min(as_type<uint32_t>(p0[4]), DSV41_SV_PKT_CAP);
-  const uint32_t vc0 = as_type<uint32_t>(p0[5]);
-
-  const float m1 = p1[0];
-  const float ts1 = p1[1];
-  const float fl1 = p1[2];
-  const float d1 = p1[3];
-  const uint32_t n1 = min(as_type<uint32_t>(p1[4]), DSV41_SV_PKT_CAP);
-  const uint32_t vc1 = as_type<uint32_t>(p1[5]);
-
   const int d_tok = draft_tokens[r];
-  const uint32_t total_valid = vc0 + vc1;
+
+  threadgroup float sh_vals[DSV41_SV_MERGE_CAP];
+  threadgroup uint32_t sh_toks[DSV41_SV_MERGE_CAP];
+  threadgroup float sh_part_pm[2u * DSV41_SV_NUM_PARTS];
+  threadgroup float sh_part_prs[2u * DSV41_SV_NUM_PARTS];
+  threadgroup uint32_t sh_part_nout[2u * DSV41_SV_NUM_PARTS];
+  threadgroup uint32_t sh_part_off[2u * DSV41_SV_NUM_PARTS];
+  threadgroup ulong sh_sg_mass[8];
+  threadgroup float sh_sg_f[8];
+  threadgroup float sh_sg_s[8];
+  threadgroup uint32_t sh_sg_u[8];
+  threadgroup int sh_sg_i[8];
+  threadgroup float sh_g_max;
+  threadgroup float sh_missing_floor;
+  threadgroup uint32_t sh_total_valid;
+  threadgroup uint32_t sh_n_tot;
+  threadgroup ulong sh_tail_mass;
+  threadgroup ulong sh_last_incl_mass;
+  threadgroup ulong sh_budget;
+  threadgroup uint32_t sh_last_kept;
+  threadgroup float sh_cut_logit;
+  threadgroup uint32_t sh_cut_tok;
+  threadgroup int sh_overflow;
+
+  if (sg == 0u) {
+    const bool is_s1 = (lane >= DSV41_SV_NUM_PARTS);
+    const uint32_t sp = lane & (DSV41_SV_NUM_PARTS - 1u);
+    const device float *hdr =
+        (is_s1 ? p1 : p0) + int(sp) * int(DSV41_SV_PART_STRIDE);
+    const float pm = hdr[0];
+    const float prs = hdr[1];
+    const float pfl = hdr[2];
+    const uint32_t nout = min(as_type<uint32_t>(hdr[3]), DSV41_SV_PART_CAP);
+    const uint32_t pvc = as_type<uint32_t>(hdr[4]);
+    const uint32_t poff = simd_prefix_exclusive_sum(nout);
+    const float gm = simd_max(pm);
+    const float mfl = simd_max(pfl);
+    const uint32_t tv = simd_sum(pvc);
+    const uint32_t nt = simd_sum(nout);
+
+    sh_part_pm[lane] = pm;
+    sh_part_prs[lane] = prs;
+    sh_part_nout[lane] = nout;
+    sh_part_off[lane] = poff;
+    if (lane == 0u) {
+      sh_g_max = gm;
+      sh_missing_floor = mfl;
+      sh_total_valid = tv;
+      sh_n_tot = nt;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint32_t total_valid = sh_total_valid;
   if (total_valid == 0u) {
     if (tid == 0u) {
       row_overflow[r] = 0;
@@ -7364,7 +7229,7 @@ dsv41_stoch_verify_merge_tp2(
     return;
   }
 
-  const float g_max = fmax(m0, m1);
+  const float g_max = sh_g_max;
   if (!isfinite(g_max)) {
     if (tid == 0u) {
       row_overflow[r] = 1;
@@ -7375,39 +7240,32 @@ dsv41_stoch_verify_merge_tp2(
     return;
   }
 
-  const float missing_floor = fmax(fl0, fl1);
-  const uint32_t n_tot = n0 + n1;
+  const float missing_floor = sh_missing_floor;
+  const uint32_t n_tot = sh_n_tot;
   const int tk = top_k[r];
   const float tp = top_p[r];
   const float mp = min_p[r];
   const bool filter_tk = (tk > 0 && uint32_t(tk) < total_valid);
 
-  threadgroup float sh_vals[2u * DSV41_SV_PKT_CAP];
-  threadgroup uint32_t sh_toks[2u * DSV41_SV_PKT_CAP];
-  threadgroup ulong sh_sg_mass[16];
-  threadgroup float sh_sg_f[16];
-  threadgroup uint32_t sh_sg_u[16];
-  threadgroup int sh_sg_i[16];
-  threadgroup ulong sh_last_incl_mass;
-  threadgroup ulong sh_budget;
-  threadgroup uint32_t sh_last_kept;
-  threadgroup float sh_cut_logit;
-  threadgroup uint32_t sh_cut_tok;
-  threadgroup int sh_overflow;
-
-  for (uint i = tid; i < n_tot; i += 512u) {
-    if (i < n0) {
-      sh_vals[i] = p0[6u + i];
-      sh_toks[i] = as_type<uint32_t>(p0[6u + DSV41_SV_PKT_CAP + i]);
-    } else {
-      const uint j = i - n0;
-      sh_vals[i] = p1[6u + j];
-      sh_toks[i] = as_type<uint32_t>(p1[6u + DSV41_SV_PKT_CAP + j]);
+  {
+    const uint32_t sp = tid >> 4u;
+    const uint32_t k = tid & 15u;
+    const uint32_t off = sp * DSV41_SV_PART_STRIDE;
+    if (k < sh_part_nout[sp]) {
+      const uint32_t dst = sh_part_off[sp] + k;
+      sh_vals[dst] = p0[off + 5u + k];
+      sh_toks[dst] = as_type<uint32_t>(p0[off + 5u + DSV41_SV_PART_CAP + k]);
+    }
+    const uint32_t sp1 = DSV41_SV_NUM_PARTS + sp;
+    if (k < sh_part_nout[sp1]) {
+      const uint32_t dst = sh_part_off[sp1] + k;
+      sh_vals[dst] = p1[off + 5u + k];
+      sh_toks[dst] = as_type<uint32_t>(p1[off + 5u + DSV41_SV_PART_CAP + k]);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  dsv41_sv_bitonic_sort_desc(sh_vals, sh_toks, n_tot, tid, 512u);
+  dsv41_sv_bitonic_sort_desc(sh_vals, sh_toks, n_tot, tid, 256u);
 
   if (tid == 0u) {
     int ov = 0;
@@ -7449,12 +7307,13 @@ dsv41_stoch_verify_merge_tp2(
   const float min_logit = sh_cut_logit;
   if (tp < 1.0f) {
     const float mass_scale = float(1u << clz(uint(vocab_size)));
-    ulong my_mass[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-    ulong my_prefix[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    const uint32_t num_chunks = (n_tot + 255u) >> 8u;
+    ulong my_mass[2] = {0ULL, 0ULL};
+    ulong my_prefix[2] = {0ULL, 0ULL};
     ulong cand_total = 0ULL;
 
-    for (uint c = 0u; c < 4u; ++c) {
-      const uint idx = c * 512u + tid;
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+      const uint32_t idx = c * 256u + tid;
       const bool in_range = (idx < n_tot);
       const float v = in_range ? sh_vals[idx] : -INFINITY;
       const float w =
@@ -7467,7 +7326,7 @@ dsv41_stoch_verify_merge_tp2(
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       ulong chunk_mass = 0ULL;
-      for (uint g = 0u; g < 16u; ++g) {
+      for (uint g = 0u; g < 8u; ++g) {
         if (g < sg) {
           leading += sh_sg_mass[g];
         }
@@ -7479,26 +7338,33 @@ dsv41_stoch_verify_merge_tp2(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tid == 0u) {
-      ulong tail_mass = 0ULL;
+    if (sg == 0u) {
+      float tail_w = 0.0f;
       if (isfinite(missing_floor) && !(min_logit > missing_floor)) {
-        if (ts0 > 0.0f && isfinite(m0)) {
-          tail_mass += dsv41_sv_prob_mass(
-              ts0 * metal::exp(m0 - g_max), mass_scale);
-        }
-        if (ts1 > 0.0f && isfinite(m1)) {
-          tail_mass += dsv41_sv_prob_mass(
-              ts1 * metal::exp(m1 - g_max), mass_scale);
+        const float pm = sh_part_pm[lane];
+        const float prs = sh_part_prs[lane];
+        if (prs > 0.0f && isfinite(pm)) {
+          tail_w = prs * metal::exp(pm - g_max);
         }
       }
-      sh_budget = dsv41_sv_top_p_budget(cand_total + tail_mass, tp);
+      const float tot_tail_w = simd_sum(tail_w);
+      if (lane == 0u) {
+        sh_tail_mass = (tot_tail_w > 0.0f)
+            ? dsv41_sv_prob_mass(tot_tail_w, mass_scale)
+            : 0ULL;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+      sh_budget = dsv41_sv_top_p_budget(cand_total + sh_tail_mass, tp);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const ulong budget = sh_budget;
     uint32_t local_last = 0u;
-    for (uint c = 0u; c < 4u; ++c) {
-      const uint idx = c * 512u + tid;
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+      const uint32_t idx = c * 256u + tid;
       if (idx < n_tot && sh_vals[idx] >= min_logit &&
           (idx == 0u || my_prefix[c] < budget)) {
         local_last = idx;
@@ -7512,7 +7378,7 @@ dsv41_stoch_verify_merge_tp2(
 
     if (tid == 0u) {
       uint32_t lk = 0u;
-      for (uint g = 0u; g < 16u; ++g) {
+      for (uint g = 0u; g < 8u; ++g) {
         lk = max(lk, sh_sg_u[g]);
       }
       sh_last_kept = lk;
@@ -7520,8 +7386,8 @@ dsv41_stoch_verify_merge_tp2(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint32_t lk = sh_last_kept;
-    for (uint c = 0u; c < 4u; ++c) {
-      const uint idx = c * 512u + tid;
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+      const uint32_t idx = c * 256u + tid;
       if (idx == lk) {
         sh_last_incl_mass = my_prefix[c] + my_mass[c];
       }
@@ -7558,7 +7424,7 @@ dsv41_stoch_verify_merge_tp2(
   float best_g = -INFINITY;
   int best_col = 0x7FFFFFFF;
 
-  for (uint i = tid; i < n_tot; i += 512u) {
+  for (uint32_t i = tid; i < n_tot; i += 256u) {
     const float v = sh_vals[i];
     const uint32_t t = sh_toks[i];
     if (!isfinite(v)) {
@@ -7597,7 +7463,6 @@ dsv41_stoch_verify_merge_tp2(
   const float sg_sum = simd_sum(term);
   const float sg_g = simd_max(best_g);
   const int sg_col = simd_min((best_g == sg_g) ? best_col : 0x7FFFFFFF);
-  threadgroup float sh_sg_s[16];
   if (lane == 0u) {
     sh_sg_f[sg] = sg_max;
     sh_sg_s[sg] = sg_sum;
@@ -7607,10 +7472,10 @@ dsv41_stoch_verify_merge_tp2(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (sg == 0u) {
-    const float m = (lane < 16u) ? sh_sg_f[lane] : -INFINITY;
-    const float s = (lane < 16u) ? sh_sg_s[lane] : 0.0f;
-    const float bg = (lane < 16u) ? as_type<float>(sh_sg_u[lane]) : -INFINITY;
-    const int bc = (lane < 16u) ? sh_sg_i[lane] : 0x7FFFFFFF;
+    const float m = (lane < 8u) ? sh_sg_f[lane] : -INFINITY;
+    const float s = (lane < 8u) ? sh_sg_s[lane] : 0.0f;
+    const float bg = (lane < 8u) ? as_type<float>(sh_sg_u[lane]) : -INFINITY;
+    const int bc = (lane < 8u) ? sh_sg_i[lane] : 0x7FFFFFFF;
 
     const float m_other = simd_max(m);
     const float tterm = (s > 0.0f && isfinite(m) && isfinite(m_other))
@@ -7621,6 +7486,8 @@ dsv41_stoch_verify_merge_tp2(
     const int best_tok = simd_min((bg == tg_g) ? bc : 0x7FFFFFFF);
 
     if (lane == 0u) {
+      const float d0 = p0[592];
+      const float d1 = p1[592];
       const float d_val = isfinite(d0) ? d0 : d1;
       const bool d_ok = (d_tok >= 0 && d_tok < vocab_size) &&
           isfinite(d_val) &&

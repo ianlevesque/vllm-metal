@@ -2235,13 +2235,18 @@ class DSV41StochVerifyShardUnfilteredPrimitive : public Primitive {
     auto s = stream();
     auto& d = metal::device(s.device);
     auto* lib = d.get_library("paged_mla_kern");
-    const std::string kname =
-        "dsv41_stoch_verify_shard_unfiltered_" + dtype_suffix_;
-    auto* kernel = d.get_kernel(kname, lib, kname, {});
+    const std::string kpart_name =
+        "dsv41_stoch_verify_shard_unfiltered_part_" + dtype_suffix_;
+    const std::string kred_name =
+        "dsv41_stoch_verify_shard_unfiltered_reduce_" + dtype_suffix_;
+    auto* k_part = d.get_kernel(kpart_name, lib, kpart_name, {});
+    auto* k_red = d.get_kernel(kred_name, lib, kred_name, {});
 
     auto& enc = metal::get_command_encoder(s);
-    enc.set_compute_pipeline_state(kernel);
-    enc.set_output_array(out, 0);
+    array part_buf = make_dsv41_temp(enc, {m_rows, 64}, float32);
+
+    enc.set_compute_pipeline_state(k_part);
+    enc.set_output_array(part_buf, 0);
     enc.set_input_array(local_logits, 1);
     enc.set_input_array(draft_tokens, 2);
     enc.set_input_array(temperatures, 3);
@@ -2251,7 +2256,19 @@ class DSV41StochVerifyShardUnfilteredPrimitive : public Primitive {
     enc.set_bytes(seed_lo_, 7);
     enc.set_bytes(seed_hi_, 8);
     enc.dispatch_threadgroups(
-        MTL::Size::Make(m_rows, 1, 1), MTL::Size::Make(512, 1, 1));
+        MTL::Size::Make(16, m_rows, 1), MTL::Size::Make(256, 1, 1));
+
+    enc.set_compute_pipeline_state(k_red);
+    enc.set_output_array(out, 0);
+    enc.set_input_array(part_buf, 1);
+    enc.set_input_array(local_logits, 2);
+    enc.set_input_array(draft_tokens, 3);
+    enc.set_input_array(temperatures, 4);
+    enc.set_bytes(v_local, 5);
+    enc.set_bytes(vocab_offset_, 6);
+    enc.set_bytes(vocab_size_, 7);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(m_rows, 1, 1), MTL::Size::Make(32, 1, 1));
   }
 
   const char* name() const override {
@@ -2382,7 +2399,7 @@ class DSV41StochVerifyShardTopkPacketPrimitive : public Primitive {
     enc.set_bytes(vocab_offset_, 5);
     enc.set_bytes(vocab_size_, 6);
     enc.dispatch_threadgroups(
-        MTL::Size::Make(m_rows, 1, 1), MTL::Size::Make(512, 1, 1));
+        MTL::Size::Make(16, m_rows, 1), MTL::Size::Make(256, 1, 1));
   }
 
   const char* name() const override {
@@ -2453,7 +2470,7 @@ class DSV41StochVerifyMergeTp2Primitive : public Primitive {
     enc.set_bytes(seed_lo_, 11);
     enc.set_bytes(seed_hi_, 12);
     enc.dispatch_threadgroups(
-        MTL::Size::Make(m_rows, 1, 1), MTL::Size::Make(512, 1, 1));
+        MTL::Size::Make(m_rows, 1, 1), MTL::Size::Make(256, 1, 1));
   }
 
   const char* name() const override { return "DSV41StochVerifyMergeTp2"; }
@@ -4525,7 +4542,7 @@ array dsv41_stoch_verify_shard_topk_packet_fn(
   }
   const std::string suffix = dsv41_kernel_suffix(local_logits.dtype(), true);
   const int m_rows = static_cast<int>(local_logits.shape(0));
-  constexpr int kPktStride = 2054;
+  constexpr int kPktStride = 596;
   if (m_rows == 0) {
     return zeros({0, kPktStride}, float32);
   }
@@ -4553,13 +4570,13 @@ std::tuple<array, array, array, array> dsv41_stoch_verify_merge_tp2_fn(
     const array& min_p,
     int vocab_size,
     uint64_t seed) {
-  constexpr int kPktStride = 2054;
+  constexpr int kPktStride = 596;
   if (gathered.ndim() != 3 || gathered.shape(0) != 2 ||
       gathered.shape(2) != kPktStride || draft_tokens.ndim() != 1 ||
       top_k.ndim() != 1 || top_p.ndim() != 1 || min_p.ndim() != 1 ||
       vocab_size <= 0) {
     throw std::invalid_argument(
-        "dsv41_stoch_verify_merge_tp2: expected [2, M, 2054] gathered and 1-D per-row controls");
+        "dsv41_stoch_verify_merge_tp2: expected [2, M, 596] gathered and 1-D per-row controls");
   }
   const int m_rows = static_cast<int>(gathered.shape(1));
   if (draft_tokens.shape(0) != m_rows || top_k.shape(0) != m_rows ||
