@@ -4045,6 +4045,301 @@ instantiate_dsv41_hc_finalize_part2(bfloat16_t, float);
 instantiate_dsv41_hc_finalize_part2(half, half);
 instantiate_dsv41_hc_finalize_part2(half, float);
 
+// Small-M coalesced HyperConnection kernels (1 token/TG, 128 cols/TG, packed reduction).
+template <typename T, typename FN_T>
+[[kernel, max_total_threads_per_threadgroup(128)]] void dsv41_hc_split_part1_small(
+    device T *streams_out [[buffer(0)]],
+    device T *collapsed_tmp [[buffer(1)]],
+    device float *red_part [[buffer(2)]],
+    device T *aux_out [[buffer(3)]],
+    const device T *streams_in [[buffer(4)]],
+    const device float *pre_in [[buffer(5)]],
+    const device FN_T *fn [[buffer(6)]],
+    const device T *prev_x [[buffer(7)]],
+    const device float *prev_post [[buffer(8)]],
+    const device float *prev_comb [[buffer(9)]],
+    constant int &T_toks [[buffer(10)]],
+    constant int &H [[buffer(11)]],
+    constant int &splits [[buffer(12)]],
+    constant int &has_prev [[buffer(13)]],
+    constant int &capture_aux [[buffer(14)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint sp = tg_pos.x;
+  const uint t = tg_pos.y;
+  if (int(sp) >= splits || int(t) >= T_toks) {
+    return;
+  }
+  const uint gcol = sp * 128u + tid;
+
+  threadgroup float sh_s[4][128];
+  threadgroup float sh_sq_s[4];
+  threadgroup float sh_sq_c[4];
+
+  float s_loc[4];
+  if (has_prev != 0) {
+    const float xv = float(prev_x[size_t(t) * size_t(H) + gcol]);
+    float rv[4];
+    float post_c[4];
+    float comb_c[16];
+#pragma clang loop unroll(full)
+    for (int m = 0; m < 4; ++m) {
+      rv[m] = float(
+          streams_in[(size_t(t) * 4u + uint(m)) * size_t(H) + gcol]);
+      post_c[m] = prev_post[size_t(t) * 4u + uint(m)];
+    }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 16; ++k) {
+      comb_c[k] = prev_comb[size_t(t) * 16u + uint(k)];
+    }
+    float aux_acc = 0.0f;
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      float acc = post_c[j] * xv;
+#pragma clang loop unroll(full)
+      for (int a = 0; a < 4; ++a) {
+        acc = fma(comb_c[a * 4 + j], rv[a], acc);
+      }
+      const T bv = T(acc);
+      streams_out[(size_t(t) * 4u + uint(j)) * size_t(H) + gcol] = bv;
+      const float fv = float(bv);
+      s_loc[j] = fv;
+      sh_s[j][tid] = fv;
+      if (capture_aux != 0) {
+        aux_acc += fv;
+      }
+    }
+    if (capture_aux != 0) {
+      aux_out[size_t(t) * size_t(H) + gcol] = T(0.25f * aux_acc);
+    }
+  } else {
+    float aux_acc = 0.0f;
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const T bv =
+          streams_in[(size_t(t) * 4u + uint(j)) * size_t(H) + gcol];
+      streams_out[(size_t(t) * 4u + uint(j)) * size_t(H) + gcol] = bv;
+      const float fv = float(bv);
+      s_loc[j] = fv;
+      sh_s[j][tid] = fv;
+      if (capture_aux != 0) {
+        aux_acc += fv;
+      }
+    }
+    if (capture_aux != 0) {
+      aux_out[size_t(t) * size_t(H) + gcol] = T(0.25f * aux_acc);
+    }
+  }
+
+  float sq_s = 0.0f;
+  float col_v = 0.0f;
+#pragma clang loop unroll(full)
+  for (int m = 0; m < 4; ++m) {
+    const float fv = s_loc[m];
+    sq_s = fma(fv, fv, sq_s);
+    col_v = fma(pre_in[size_t(t) * 4u + uint(m)], fv, col_v);
+  }
+  const T cb = T(col_v);
+  collapsed_tmp[size_t(t) * size_t(H) + gcol] = cb;
+  const float cf = float(cb);
+  const float sg_sq_s = simd_sum(sq_s);
+  const float sg_sq_c = simd_sum(cf * cf);
+  if (lane == 0u) {
+    sh_sq_s[sg] = sg_sq_s;
+    sh_sq_c[sg] = sg_sq_c;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const size_t red_base = size_t(t) * 26u * size_t(splits) + size_t(sp);
+  if (tid < 2u) {
+    const float v = (tid == 0u)
+        ? (sh_sq_s[0] + sh_sq_s[1] + sh_sq_s[2] + sh_sq_s[3])
+        : (sh_sq_c[0] + sh_sq_c[1] + sh_sq_c[2] + sh_sq_c[3]);
+    red_part[red_base + (24u + tid) * size_t(splits)] = v;
+  }
+
+  const uint c4 = lane * 4u;
+  float4 sv[4];
+#pragma clang loop unroll(full)
+  for (int m = 0; m < 4; ++m) {
+    sv[m] = *reinterpret_cast<const threadgroup float4 *>(&sh_s[m][c4]);
+  }
+  const size_t fn_row_stride = 4u * size_t(H);
+  const size_t fn_col_base = size_t(sp) * 128u + size_t(c4);
+
+#pragma clang loop unroll(full)
+  for (uint k = 0u; k < 6u; ++k) {
+    const uint r = sg * 6u + k;
+    float d = 0.0f;
+#pragma clang loop unroll(full)
+    for (int m = 0; m < 4; ++m) {
+      const device FN_T *fp =
+          fn + size_t(r) * fn_row_stride + size_t(m) * size_t(H) + fn_col_base;
+      const vec<FN_T, 4> wv = *reinterpret_cast<const device vec<FN_T, 4> *>(fp);
+      d += dot(
+          float4(float(wv[0]), float(wv[1]), float(wv[2]), float(wv[3])),
+          sv[m]);
+    }
+    const float tot = simd_sum(d);
+    if (lane == 0u) {
+      red_part[red_base + size_t(r) * size_t(splits)] = tot;
+    }
+  }
+}
+
+#define instantiate_dsv41_hc_split_part1_small(t_type, fn_type)                \
+  template [[host_name("dsv41_hc_split_part1_small_" #t_type "_" #fn_type)]]   \
+  [[kernel]] void dsv41_hc_split_part1_small<t_type, fn_type>(                 \
+      device t_type *, device t_type *, device float *, device t_type *,       \
+      const device t_type *, const device float *, const device fn_type *,     \
+      const device t_type *, const device float *, const device float *,       \
+      constant int &, constant int &, constant int &, constant int &,          \
+      constant int &, uint3, uint, uint, uint);
+
+instantiate_dsv41_hc_split_part1_small(bfloat16_t, float);
+instantiate_dsv41_hc_split_part1_small(bfloat16_t, bfloat16_t);
+instantiate_dsv41_hc_split_part1_small(half, float);
+instantiate_dsv41_hc_split_part1_small(half, half);
+
+template <typename T, typename W_T>
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+dsv41_hc_finalize_part2_small(
+    device T *h_normed [[buffer(0)]],
+    device float *pre_out [[buffer(1)]],
+    device float *post_out [[buffer(2)]],
+    device float *comb_out [[buffer(3)]],
+    const device T *collapsed_tmp [[buffer(4)]],
+    const device float *red_part [[buffer(5)]],
+    const device float *scale [[buffer(6)]],
+    const device float *base [[buffer(7)]],
+    const device W_T *ln_weight [[buffer(8)]],
+    constant int &H [[buffer(9)]],
+    constant int &splits [[buffer(10)]],
+    constant float &hc_eps [[buffer(11)]],
+    constant float &norm_eps [[buffer(12)]],
+    constant int &iters [[buffer(13)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint tg_x = tg_pos.x;
+  const uint t = tg_pos.y;
+  const size_t red_base = size_t(t) * 26u * size_t(splits);
+  if (tg_x == 0u) {
+    threadgroup float sh_r[24];
+    threadgroup float sh_inv_rms;
+    if (sg == 0u) {
+      float sq_s = 0.0f;
+      for (int sp = int(lane); sp < splits; sp += 32) {
+        sq_s += red_part[red_base + 24u * size_t(splits) + size_t(sp)];
+      }
+      sq_s = simd_sum(sq_s);
+      if (lane == 0u) {
+        sh_inv_rms = metal::precise::rsqrt(sq_s / float(4 * H) + norm_eps);
+      }
+    }
+    const uint sg_row = sg * 6u;
+#pragma clang loop unroll(full)
+    for (uint k = 0u; k < 6u; ++k) {
+      const uint r = sg_row + k;
+      float acc = 0.0f;
+      for (int sp = int(lane); sp < splits; sp += 32) {
+        acc += red_part[red_base + size_t(r) * size_t(splits) + size_t(sp)];
+      }
+      const float row_sum = simd_sum(acc);
+      if (lane == 0u) {
+        sh_r[r] = row_sum;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0u) {
+      return;
+    }
+
+    const float my_r = (lane < 24u) ? (sh_r[lane] * sh_inv_rms) : 0.0f;
+
+    if (lane < 4u) {
+      const float vp = my_r * scale[0] + base[lane];
+      pre_out[size_t(t) * 4u + lane] = (1.0f / (1.0f + metal::exp(-vp))) + hc_eps;
+    } else if (lane < 8u) {
+      const uint j = lane - 4u;
+      const float vq = my_r * scale[1] + base[4u + j];
+      post_out[size_t(t) * 4u + j] = 2.0f / (1.0f + metal::exp(-vq));
+    }
+
+    const float r_comb = simd_shuffle_down(my_r, 8u);
+    const float z =
+        (lane < 16u) ? (r_comb * scale[2] + base[8u + lane]) : 0.0f;
+    float rmax = metal::max(z, simd_shuffle_xor(z, 1u));
+    rmax = metal::max(rmax, simd_shuffle_xor(rmax, 2u));
+    const float ex = metal::exp(z - rmax);
+    float rsum = ex + simd_shuffle_xor(ex, 1u);
+    rsum += simd_shuffle_xor(rsum, 2u);
+    float m_val = (ex / rsum) + hc_eps;
+
+    const int n_steps = 2 * iters - 1;
+    for (int it = 0; it < n_steps; ++it) {
+      if ((it & 1) == 0) {
+        float csum = m_val + simd_shuffle_xor(m_val, 4u);
+        csum += simd_shuffle_xor(csum, 8u);
+        m_val = m_val / (csum + hc_eps);
+      } else {
+        float rsum_s = m_val + simd_shuffle_xor(m_val, 1u);
+        rsum_s += simd_shuffle_xor(rsum_s, 2u);
+        m_val = m_val / (rsum_s + hc_eps);
+      }
+    }
+    if (lane < 16u) {
+      comb_out[size_t(t) * 16u + lane] = m_val;
+    }
+  } else {
+    threadgroup float tg_inv_c;
+    if (tid < 32u) {
+      float sq_c = 0.0f;
+      for (int sp = int(tid); sp < splits; sp += 32) {
+        sq_c += red_part[red_base + 25u * size_t(splits) + size_t(sp)];
+      }
+      sq_c = simd_sum(sq_c);
+      if (tid == 0u) {
+        tg_inv_c = metal::precise::rsqrt(sq_c / float(H) + norm_eps);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // 512 cols per TG (128 threads x 4 cols) -> 10 RMSNorm TGs + 1 Sinkhorn TG per token.
+    const uint col_base = (tg_x - 1u) * 512u + tid * 4u;
+    if (col_base + 3u < uint(H)) {
+      const vec<T, 4> cv = *reinterpret_cast<const device vec<T, 4> *>(
+          collapsed_tmp + size_t(t) * size_t(H) + col_base);
+      const vec<W_T, 4> wv = *reinterpret_cast<const device vec<W_T, 4> *>(
+          ln_weight + col_base);
+      vec<T, 4> outv;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) {
+        const T normed = T(float(cv[i]) * tg_inv_c);
+        outv[i] = T(float(normed) * float(wv[i]));
+      }
+      *reinterpret_cast<device vec<T, 4> *>(
+          h_normed + size_t(t) * size_t(H) + col_base) = outv;
+    }
+  }
+}
+
+#define instantiate_dsv41_hc_finalize_part2_small(t_type, w_type)              \
+  template [[host_name("dsv41_hc_finalize_part2_small_" #t_type "_" #w_type)]] \
+  [[kernel]] void dsv41_hc_finalize_part2_small<t_type, w_type>(               \
+      device t_type *, device float *, device float *, device float *,         \
+      const device t_type *, const device float *, const device float *,       \
+      const device float *, const device w_type *, constant int &,             \
+      constant int &, constant float &, constant float &, constant int &,      \
+      uint3, uint, uint, uint);
+
+instantiate_dsv41_hc_finalize_part2_small(bfloat16_t, bfloat16_t);
+instantiate_dsv41_hc_finalize_part2_small(bfloat16_t, float);
+instantiate_dsv41_hc_finalize_part2_small(half, half);
+instantiate_dsv41_hc_finalize_part2_small(half, float);
+
 template <typename T>
 [[kernel, max_total_threads_per_threadgroup(256)]] void dsv41_hc_expand(
     device T *streams_out [[buffer(0)]],

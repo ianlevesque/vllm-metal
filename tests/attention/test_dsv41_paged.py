@@ -1924,7 +1924,7 @@ def test_wave9_kernel_and_contiguous_parity() -> None:
         hc.scale = mx.array([0.8, 1.1, 0.9], dtype=mx.float32)
         ln_w = (mx.random.normal((h_dim,)) * 0.15 + 1.0).astype(mx.bfloat16)
 
-        t_cases = (1, 4, 7, 17) if h_dim == 256 else (1, 4, 7)
+        t_cases = (1, 4, 7, 17) if h_dim == 256 else (1, 4, 6, 7, 14)
         for t_tok in t_cases:
             streams = (mx.random.normal((1, t_tok, 4, h_dim)) * 0.4).astype(mx.bfloat16)
             pre_in = mx.random.uniform(0.1, 1.0, shape=(1, t_tok, 4)).astype(mx.float32)

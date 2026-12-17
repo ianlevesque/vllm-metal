@@ -237,6 +237,10 @@ class _PagedTextModel(nn.Module):
             ):
                 layer_specs = []
                 break
+            attn_sc = attn_hc.scale if attn_hc.scale.dtype == mx.float32 else attn_hc.scale.astype(mx.float32)
+            attn_bs = attn_hc.base if attn_hc.base.dtype == mx.float32 else attn_hc.base.astype(mx.float32)
+            ffn_sc = ffn_hc.scale if ffn_hc.scale.dtype == mx.float32 else ffn_hc.scale.astype(mx.float32)
+            ffn_bs = ffn_hc.base if ffn_hc.base.dtype == mx.float32 else ffn_hc.base.astype(mx.float32)
             layer_specs.append(
                 (
                     layer,
@@ -245,15 +249,15 @@ class _PagedTextModel(nn.Module):
                     layer.self_attn,
                     layer.mlp,
                     attn_hc.fn,
-                    attn_hc.scale,
-                    attn_hc.base,
+                    attn_sc,
+                    attn_bs,
                     in_ln.weight,
                     float(attn_hc.hc_eps),
                     float(in_ln.eps),
                     int(attn_hc.iters),
                     ffn_hc.fn,
-                    ffn_hc.scale,
-                    ffn_hc.base,
+                    ffn_sc,
+                    ffn_bs,
                     post_ln.weight,
                     float(ffn_hc.hc_eps),
                     float(post_ln.eps),

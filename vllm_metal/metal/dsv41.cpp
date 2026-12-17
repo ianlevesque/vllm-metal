@@ -1369,6 +1369,68 @@ class DSV41HcFusedPrimitive : public Primitive {
     const std::string t_suffix = dsv41_kernel_suffix(streams_in.dtype());
     const std::string w_suffix = dsv41_kernel_suffix(ln_weight.dtype(), true);
     auto* lib = d.get_library("paged_mla_kern");
+    auto& enc = metal::get_command_encoder(s);
+
+    if (t_toks <= 16 && (h_dim % 256) == 0 &&
+        (fn.dtype() == float32 || fn.dtype() == streams_in.dtype())) {
+      const int splits_small = h_dim / 128;
+      const std::string fn_suffix = dsv41_kernel_suffix(fn.dtype(), true);
+      auto* k_p1 = d.get_kernel(
+          "dsv41_hc_split_part1_small_" + t_suffix + "_" + fn_suffix, lib,
+          "dsv41_hc_split_part1_small_" + t_suffix + "_" + fn_suffix, {});
+      auto* k_p2 = d.get_kernel(
+          "dsv41_hc_finalize_part2_small_" + t_suffix + "_" + w_suffix, lib,
+          "dsv41_hc_finalize_part2_small_" + t_suffix + "_" + w_suffix, {});
+      array collapsed_tmp =
+          make_dsv41_temp(enc, {t_toks, h_dim}, streams_in.dtype());
+      array red_part =
+          make_dsv41_temp(enc, {t_toks, 26, splits_small}, float32);
+
+      enc.set_compute_pipeline_state(k_p1);
+      enc.set_output_array(outputs[0], 0);
+      enc.set_output_array(collapsed_tmp, 1);
+      enc.set_output_array(red_part, 2);
+      if (capture_aux_) {
+        enc.set_output_array(outputs[5], 3);
+      } else {
+        enc.set_input_array(streams_in, 3);
+      }
+      enc.set_input_array(streams_in, 4);
+      enc.set_input_array(pre_in, 5);
+      enc.set_input_array(fn, 6);
+      enc.set_input_array(prev_x, 7);
+      enc.set_input_array(prev_post, 8);
+      enc.set_input_array(prev_comb, 9);
+      enc.set_bytes(t_toks, 10);
+      enc.set_bytes(h_dim, 11);
+      enc.set_bytes(splits_small, 12);
+      enc.set_bytes(has_prev_i, 13);
+      enc.set_bytes(capture_aux_i, 14);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(splits_small, t_toks, 1),
+          MTL::Size::Make(128, 1, 1));
+
+      enc.set_compute_pipeline_state(k_p2);
+      enc.set_output_array(outputs[1], 0);
+      enc.set_output_array(outputs[2], 1);
+      enc.set_output_array(outputs[3], 2);
+      enc.set_output_array(outputs[4], 3);
+      enc.set_input_array(collapsed_tmp, 4);
+      enc.set_input_array(red_part, 5);
+      enc.set_input_array(scale, 6);
+      enc.set_input_array(base, 7);
+      enc.set_input_array(ln_weight, 8);
+      enc.set_bytes(h_dim, 9);
+      enc.set_bytes(splits_small, 10);
+      enc.set_bytes(hc_eps_, 11);
+      enc.set_bytes(norm_eps_, 12);
+      enc.set_bytes(iters_, 13);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(1 + (h_dim + 511) / 512, t_toks, 1),
+          MTL::Size::Make(128, 1, 1));
+      return;
+    }
+
     auto* k_p1 = d.get_kernel(
         "dsv41_hc_split_part1_" + t_suffix, lib,
         "dsv41_hc_split_part1_" + t_suffix, {});
@@ -1376,7 +1438,6 @@ class DSV41HcFusedPrimitive : public Primitive {
         "dsv41_hc_finalize_part2_" + t_suffix + "_" + w_suffix, lib,
         "dsv41_hc_finalize_part2_" + t_suffix + "_" + w_suffix, {});
 
-    auto& enc = metal::get_command_encoder(s);
     array collapsed_tmp = make_dsv41_temp(enc, {t_toks, h_dim}, streams_in.dtype());
     array raw_part = make_dsv41_temp(enc, {t_toks, 24, splits}, float32);
     array sq_streams_part = make_dsv41_temp(enc, {t_toks, splits}, float32);
@@ -3260,7 +3321,7 @@ std::vector<array> dsv41_hc_fused_fn(
   std::vector<array> prim_inputs = {
       contiguous_if_needed(streams_in),
       as_f32(pre_in),
-      as_f32(fn),
+      (fn.dtype() == streams_in.dtype()) ? contiguous_if_needed(fn) : as_f32(fn),
       as_f32(scale),
       as_f32(base),
       contiguous_if_needed(ln_weight),
