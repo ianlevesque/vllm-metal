@@ -3216,9 +3216,11 @@ def test_wave41_vocab_sharded_stoch_verify_parity() -> None:
             )
             logits_np[r, s0_cols] = hot_vals[0::2] + 0.1 * r
             logits_np[r, s1_cols] = hot_vals[1::2] - 0.05 * r
-        # Row 5: place 1600 ties at 2.0 (w4 window trims cleanly under 128 per partition) + hot peak.
+        # Row 5: place 1600 ties at 2.0 (w4 window trims cleanly under 128 per partition) + distributed hot peak.
         logits_np[5, 1000:2600] = 2.0
-        logits_np[5, 100:132] = np.linspace(13.0, 10.0, 32, dtype=np.float32)
+        logits_np[5, 100 : 100 + 32 * 37 : 37] = np.linspace(
+            13.0, 10.0, 32, dtype=np.float32
+        )
         if vocab_size < 2 * v_local:
             # Verify padded tail cols beyond vocab_size are masked cleanly even if large.
             logits_np[:, vocab_size:] = 50.0
@@ -3387,6 +3389,48 @@ def test_wave41_vocab_sharded_stoch_verify_parity() -> None:
     assert sh_flat.row_overflow is not None and sh_flat.row_overflow.tolist() == [1, 1]
     assert fallback_calls == 1
     assert got_flat == exp_flat
+
+    # 3b. Dense single-partition cluster (>16 kept within one 32-col tile) also falls back cleanly.
+    dense_vals = np.full((1, 1, 2 * v_local), -12.0, dtype=np.float32)
+    dense_vals[0, 0, 96:124] = np.linspace(12.0, 11.4, 28, dtype=np.float32)
+    dense_logits = mx.array(dense_vals, dtype=mx.bfloat16)
+    dense_segs = (
+        PagedDecodeSegment("r0", (1,), start_row=0, num_query_tokens=1, draft_token_ids=(), cache_start_pos=4, block_ids=((0,),)),
+    )
+    dense_reqs = [("r0", _req_state(temperature=1.0, top_p=0.95))]
+    ref_dense = ctrl.prepare_stoch_verify(dense_logits[:, :, :129280], dense_reqs, dense_segs, step_seed=2718)
+    assert ref_dense is not None
+    exp_dense = ctrl.finish_stoch_verify(ref_dense)
+    dense_fb = 0
+
+    def _dense_gather(arr: mx.array) -> mx.array:
+        nonlocal dense_fb
+        if arr.shape[-1] == 596:
+            pkt1 = ops.dsv41_stoch_verify_shard_topk_packet(
+                dense_logits[0, :, v_local:],
+                mx.array([-1], dtype=mx.int32),
+                mx.array([1.0], dtype=mx.float32),
+                v_local,
+                129280,
+            )
+            return mx.stack([arr, pkt1], axis=0)
+        dense_fb += 1
+        return mx.stack([arr, dense_logits[0, :, v_local:]], axis=0)
+
+    sh_dense = ctrl.prepare_stoch_verify_sharded(
+        dense_logits[:, :, :v_local],
+        dense_reqs,
+        dense_segs,
+        local_vocab_offset=0,
+        vocab_size=129280,
+        all_gather_fn=_dense_gather,
+        step_seed=2718,
+    )
+    assert sh_dense is not None
+    got_dense = ctrl.finish_stoch_verify(sh_dense)
+    assert sh_dense.row_overflow is not None and sh_dense.row_overflow.tolist() == [1]
+    assert dense_fb == 1
+    assert got_dense == exp_dense
 
     # 4. MetalModelRunner._can_use_vocab_parallel_stoch gating checks.
     runner = MetalModelRunner.__new__(MetalModelRunner)
