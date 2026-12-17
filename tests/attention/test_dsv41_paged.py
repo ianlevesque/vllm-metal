@@ -2868,3 +2868,41 @@ def test_wave29_moe_mv34_unroll_and_router_sk1() -> None:
                         np.testing.assert_allclose(
                             np.asarray(weights[row]), exp_w, atol=1e-4, rtol=1e-4
                         )
+                    g_w, g_ce, g_cp, g_p2o, g_ind = ops.dsv41_router_gate_topk_grouped(
+                        x,
+                        weight,
+                        bias,
+                        36,
+                        80,
+                        top_k=top_k,
+                        score_func=score_func,
+                        gate_temp=1.0,
+                        norm_topk_prob=True,
+                        route_scale=2.5,
+                    )
+                    r_ce, r_cp, r_p2o, r_ind = ops.dsv41_moe_group_routes_indirect(
+                        chosen, num_experts, 36, 80
+                    )
+                    mx.eval(g_w, g_ce, g_cp, g_p2o, g_ind, r_ce, r_cp, r_p2o, r_ind)
+                    assert np.array_equal(np.asarray(g_w), np.asarray(weights))
+                    assert np.array_equal(np.asarray(g_ce), np.asarray(r_ce))
+                    assert np.array_equal(np.asarray(g_cp), np.asarray(r_cp))
+                    assert np.array_equal(np.asarray(g_p2o), np.asarray(r_p2o))
+                    assert np.array_equal(np.asarray(g_ind), np.asarray(r_ind))
+    # 2b. Fallback router+group path (score_func=1, split_k=2, odd E=15).
+    x_fb = (mx.random.normal((6, 512)) * 0.2).astype(mx.bfloat16)
+    w_fb = (mx.random.normal((15, 512)) * 0.05).astype(mx.bfloat16)
+    b_fb = (mx.random.normal((15,)) * 0.02).astype(mx.float32)
+    c_fb, wts_fb = ops.dsv41_router_gate_topk(
+        x_fb, w_fb, b_fb, top_k=3, score_func=1, gate_temp=1.0, norm_topk_prob=True, route_scale=1.5
+    )
+    r_fb = ops.dsv41_moe_group_routes_indirect(c_fb, 15, 8, 12)
+    gw_fb, gce_fb, gcp_fb, gp2o_fb, gind_fb = ops.dsv41_router_gate_topk_grouped(
+        x_fb, w_fb, b_fb, 8, 12, top_k=3, score_func=1, gate_temp=1.0, norm_topk_prob=True, route_scale=1.5
+    )
+    mx.eval(wts_fb, *r_fb, gw_fb, gce_fb, gcp_fb, gp2o_fb, gind_fb)
+    assert np.array_equal(np.asarray(gw_fb), np.asarray(wts_fb))
+    assert np.array_equal(np.asarray(gce_fb), np.asarray(r_fb[0]))
+    assert np.array_equal(np.asarray(gcp_fb), np.asarray(r_fb[1]))
+    assert np.array_equal(np.asarray(gp2o_fb), np.asarray(r_fb[2]))
+    assert np.array_equal(np.asarray(gind_fb), np.asarray(r_fb[3]))

@@ -671,6 +671,16 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("norm_topk_prob") = true, nb::arg("route_scale") = 1.0f,
         "Fused BF16/FP16-weight exact-FP32 router projection + top-k gating.");
 
+  m.def("dsv41_router_gate_topk_grouped", &dsv41_router_gate_topk_grouped_fn,
+        nb::arg("x"), nb::arg("weight"), nb::arg("bias"),
+        nb::arg("gu_tiles_x"), nb::arg("dn_tiles_x"),
+        nb::arg("bias_vl").none() = nb::none(),
+        nb::arg("input_ids").none() = nb::none(),
+        nb::arg("top_k") = 6, nb::arg("image_token_id") = -1,
+        nb::arg("score_func") = 0, nb::arg("gate_temp") = 1.0f,
+        nb::arg("norm_topk_prob") = true, nb::arg("route_scale") = 1.0f,
+        "Fused router projection + top-k gating + MoE indirect route grouping.");
+
   m.def("dsv41_markov_top2_argmax", &dsv41_markov_top2_argmax_fn,
         nb::arg("base_logits"), nb::arg("m_emb"), nb::arg("markov_weight"),
         nb::arg("vocab_offset") = 0, nb::arg("valid_cols") = -1,

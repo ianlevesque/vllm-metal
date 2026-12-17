@@ -2968,3 +2968,114 @@ def test_wave31_async_propose_rank0_only(monkeypatch: pytest.MonkeyPatch) -> Non
         taken = runner.take_draft_token_ids()
         assert taken is not None and taken.draft_token_ids == [[11]]
         assert drafter.calls == expected_calls
+
+
+def test_wave33_max_draft_b2_does_not_cap_b4(monkeypatch: pytest.MonkeyPatch) -> None:
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=3301)
+    plan = DSV41Plan.from_config(args)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=256, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    monkeypatch.setenv("VLLM_METAL_DSPARK_MAX_DRAFT_B2", "4")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_MAX_DRAFT_B4", "0")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_MAX_DRAFT_B4_STOCH", "3")
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+    specs = plan.cache_layer_configs(16)
+    specs.update(proposer.kv_layer_configs(16))
+    cfg = _grouping_config(16, 256)
+    groups = get_kv_cache_groups(cfg, specs)
+    kv_cfg = get_kv_cache_config_from_groups(cfg, groups, num_blocks=64)
+    kv_cfg.kv_cache_layout = "LBNHC"
+    runtime = DSV41PagedAttentionRuntime(plan, mx.bfloat16)
+    runtime.initialize_from_config(kv_cfg)
+    runtime.patch_model(model)
+    proposer.bind_dsv41_cache(runtime.storage, kv_cache_config=kv_cfg, max_model_len=256)
+    try:
+        seen_n_draft: list[int] = []
+        monkeypatch.setattr(proposer, "_ingest_committed", lambda _ctx: None)
+        monkeypatch.setattr(
+            proposer.controller,
+            "draft_eligible_requests",
+            lambda reqs, _fin: list(reqs),
+        )
+
+        def _fake_run_draft(anchors, _ends, _bts, *, n_draft, replay_starts=None):
+            del _ends, _bts, replay_starts
+            seen_n_draft.append(int(n_draft))
+            b = len(anchors)
+            return (
+                mx.ones((b, n_draft), dtype=mx.int32),
+                mx.zeros((b, n_draft), dtype=mx.float32),
+                mx.ones((b, n_draft), dtype=mx.float32),
+            )
+
+        monkeypatch.setattr(proposer, "_run_draft", _fake_run_draft)
+        bt = _alloc_tables(runtime, 0, 16)
+        bt_tuples = tuple(tuple(g) for g in bt)
+
+        def _run_case(n_reqs: int, *, temp: float) -> None:
+            reqs = []
+            req_states = {}
+            segs = []
+            for idx in range(n_reqs):
+                rid = f"r{idx}"
+                st = _req_state(
+                    token_ids=[5, 6, 7, 8],
+                    block_ids=bt_tuples,
+                    temperature=temp,
+                    top_p=0.95 if temp > 0 else 1.0,
+                )
+                proposer._valid_ends[rid] = 3
+                reqs.append((rid, st))
+                req_states[rid] = st
+                segs.append(
+                    PagedDecodeSegment(
+                        req_id=rid,
+                        block_ids=bt_tuples,
+                        cache_start_pos=2,
+                        input_token_ids=(8,),
+                        draft_token_ids=(),
+                        start_row=idx,
+                        num_query_tokens=1,
+                    )
+                )
+            ctx = ProposeContext(
+                target_hidden_states=None,
+                target_aux_hidden_states=(),
+                decode_reqs=reqs,  # type: ignore[arg-type]
+                decode_segments=tuple(segs),
+                decode_token_ids=tuple([8] for _ in range(n_reqs)),
+                prefill_reqs=[],
+                prefill_token_ids=[],
+                prefill_result_modes=[],
+                request_states=req_states,  # type: ignore[dict-item]
+                cu_seqlens=list(range(n_reqs + 1)),
+                num_decode_segments=n_reqs,
+                num_speculative_tokens=5,
+                finished_req_ids=set(),
+            )
+            proposer.propose(ctx)
+
+        _run_case(2, temp=0.0)
+        _run_case(4, temp=0.0)
+        _run_case(4, temp=1.0)
+        assert seen_n_draft == [4, 5, 3]
+    finally:
+        runtime.release_kv_memory()

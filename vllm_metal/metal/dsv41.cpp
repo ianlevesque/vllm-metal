@@ -986,7 +986,7 @@ class DSV41MoeCombinePrimitive : public UnaryPrimitive {
     enc.set_bytes(top_k_, 7);
     enc.set_bytes(has_shared_i, 8);
 
-    const int tiles_x = (d_dim + 255) / 256;
+    const int tiles_x = (d_dim + 2047) / 2048;
     enc.dispatch_threadgroups(
         MTL::Size::Make(tiles_x, t_tokens, 1),
         MTL::Size::Make(256, 1, 1));
@@ -1639,6 +1639,182 @@ class DSV41RouterGateTopkPrimitive : public Primitive {
   bool norm_topk_prob_;
   float route_scale_;
   bool use_vl_;
+};
+
+class DSV41RouterGateTopkGroupedPrimitive : public Primitive {
+ public:
+  DSV41RouterGateTopkGroupedPrimitive(
+      Stream stream,
+      int top_k,
+      int image_token_id,
+      int score_func,
+      float gate_temp,
+      bool norm_topk_prob,
+      float route_scale,
+      bool use_vl,
+      int gu_tiles_x,
+      int dn_tiles_x)
+      : Primitive(stream),
+        top_k_(top_k),
+        image_token_id_(image_token_id),
+        score_func_(score_func),
+        gate_temp_(gate_temp),
+        norm_topk_prob_(norm_topk_prob),
+        route_scale_(route_scale),
+        use_vl_(use_vl),
+        gu_tiles_x_(gu_tiles_x),
+        dn_tiles_x_(dn_tiles_x) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("DSV41RouterGateTopkGrouped only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    for (auto& o : outputs) {
+      o.set_data(allocator::malloc(o.nbytes()));
+    }
+    const array& x = inputs[0];
+    const array& weight = inputs[1];
+    const array& bias = inputs[2];
+    const array& bias_vl = use_vl_ ? inputs[3] : bias;
+    const array& input_ids = use_vl_ ? inputs[4] : bias;
+
+    const int t_toks = static_cast<int>(x.shape(0));
+    const int h_dim = static_cast<int>(x.shape(1));
+    const int e_dim = static_cast<int>(weight.shape(0));
+    if (t_toks == 0 || e_dim == 0) {
+      return;
+    }
+    const int p = t_toks * top_k_;
+    const int bm = (t_toks <= 4) ? 4 : ((t_toks <= 16) ? 8 : 16);
+    const int split_k = (h_dim >= 2048) ? 8 : ((h_dim >= 512) ? 2 : 1);
+    const int k_chunk = (((h_dim + split_k - 1) / split_k) + 7) & ~7;
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    const std::string k_gemm_name = "dsv41_router_gemm_" +
+        dsv41_kernel_suffix(x.dtype()) + "_" +
+        dsv41_kernel_suffix(weight.dtype(), true) +
+        "_bm" + std::to_string(bm);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* k_gemm = d.get_kernel(k_gemm_name, lib, k_gemm_name, {});
+
+    auto& enc = metal::get_command_encoder(s);
+    array logits = make_dsv41_temp(enc, {split_k, t_toks, e_dim}, float32);
+
+    enc.set_compute_pipeline_state(k_gemm);
+    enc.set_output_array(logits, 0);
+    enc.set_input_array(x, 1);
+    enc.set_input_array(weight, 2);
+    enc.set_bytes(t_toks, 3);
+    enc.set_bytes(e_dim, 4);
+    enc.set_bytes(h_dim, 5);
+    enc.set_bytes(k_chunk, 6);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make((e_dim + 15) / 16, (t_toks + bm - 1) / bm, split_k),
+        MTL::Size::Make(256, 1, 1));
+
+    const int norm_topk_i = norm_topk_prob_ ? 1 : 0;
+    const int use_vl_i = use_vl_ ? 1 : 0;
+    const bool use_fast_sk =
+        (score_func_ == 0 || score_func_ == 2) && (split_k == 1 || split_k == 8) &&
+        ((e_dim == 384 && top_k_ == 6) || (e_dim == 128 && top_k_ == 3));
+    if (use_fast_sk) {
+      const char* sk_tag = (split_k == 1) ? "sk1" : "sk8";
+      const std::string k_fast_name = std::string("dsv41_router_topk_group_fast_") +
+          ((score_func_ == 0) ? "sig_" : "sp_") + sk_tag + "_" +
+          ((e_dim == 384) ? "384_6" : "128_3");
+      auto* k_fast = d.get_kernel(k_fast_name, lib, k_fast_name, {});
+      enc.set_compute_pipeline_state(k_fast);
+      enc.set_output_array(outputs[0], 0);
+      enc.set_output_array(outputs[1], 1);
+      enc.set_output_array(outputs[2], 2);
+      enc.set_output_array(outputs[3], 3);
+      enc.set_output_array(outputs[4], 4);
+      enc.set_input_array(logits, 5);
+      enc.set_input_array(bias, 6);
+      enc.set_input_array(bias_vl, 7);
+      enc.set_input_array(input_ids, 8);
+      enc.set_bytes(t_toks, 9);
+      enc.set_bytes(image_token_id_, 10);
+      enc.set_bytes(gate_temp_, 11);
+      enc.set_bytes(norm_topk_i, 12);
+      enc.set_bytes(route_scale_, 13);
+      enc.set_bytes(use_vl_i, 14);
+      enc.set_bytes(gu_tiles_x_, 15);
+      enc.set_bytes(dn_tiles_x_, 16);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(1, 1, 1),
+          MTL::Size::Make(512, 1, 1));
+    } else {
+      array chosen = make_dsv41_temp(enc, {t_toks, top_k_}, int32);
+      auto* k_topk =
+          d.get_kernel("dsv41_router_topk", lib, "dsv41_router_topk", {});
+      enc.set_compute_pipeline_state(k_topk);
+      enc.set_output_array(chosen, 0);
+      enc.set_output_array(outputs[0], 1);
+      enc.set_input_array(logits, 2);
+      enc.set_input_array(bias, 3);
+      enc.set_input_array(bias_vl, 4);
+      enc.set_input_array(input_ids, 5);
+      enc.set_bytes(t_toks, 6);
+      enc.set_bytes(e_dim, 7);
+      enc.set_bytes(top_k_, 8);
+      enc.set_bytes(image_token_id_, 9);
+      enc.set_bytes(score_func_, 10);
+      enc.set_bytes(gate_temp_, 11);
+      enc.set_bytes(norm_topk_i, 12);
+      enc.set_bytes(route_scale_, 13);
+      enc.set_bytes(use_vl_i, 14);
+      enc.set_bytes(split_k, 15);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(1, t_toks, 1),
+          MTL::Size::Make(32, 1, 1));
+
+      auto* k_group =
+          d.get_kernel("dsv41_moe_group_routes", lib, "dsv41_moe_group_routes", {});
+      const int write_indirect_i = 1;
+      enc.set_compute_pipeline_state(k_group);
+      enc.set_output_array(outputs[1], 0);
+      enc.set_output_array(outputs[2], 1);
+      enc.set_output_array(outputs[3], 2);
+      enc.set_input_array(chosen, 3);
+      enc.set_bytes(p, 4);
+      enc.set_bytes(e_dim, 5);
+      enc.set_output_array(outputs[4], 6);
+      enc.set_bytes(gu_tiles_x_, 7);
+      enc.set_bytes(dn_tiles_x_, 8);
+      enc.set_bytes(write_indirect_i, 9);
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(1, 1, 1),
+          MTL::Size::Make(512, 1, 1));
+    }
+  }
+
+  const char* name() const override { return "DSV41RouterGateTopkGrouped"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41RouterGateTopkGroupedPrimitive*>(&other);
+    return rhs && rhs->top_k_ == top_k_ &&
+        rhs->image_token_id_ == image_token_id_ &&
+        rhs->score_func_ == score_func_ &&
+        rhs->gate_temp_ == gate_temp_ &&
+        rhs->norm_topk_prob_ == norm_topk_prob_ &&
+        rhs->route_scale_ == route_scale_ &&
+        rhs->use_vl_ == use_vl_ &&
+        rhs->gu_tiles_x_ == gu_tiles_x_ &&
+        rhs->dn_tiles_x_ == dn_tiles_x_;
+  }
+
+ private:
+  int top_k_;
+  int image_token_id_;
+  int score_func_;
+  float gate_temp_;
+  bool norm_topk_prob_;
+  float route_scale_;
+  bool use_vl_;
+  int gu_tiles_x_;
+  int dn_tiles_x_;
 };
 
 class DSV41MarkovTop2ArgmaxPrimitive : public UnaryPrimitive {
@@ -2998,6 +3174,99 @@ std::pair<array, array> dsv41_router_gate_topk_fn(
       std::move(prim),
       std::move(prim_inputs));
   return {outputs[0], outputs[1]};
+}
+
+std::tuple<array, array, array, array, array> dsv41_router_gate_topk_grouped_fn(
+    const array& x,
+    const array& weight,
+    const array& bias,
+    int gu_tiles_x,
+    int dn_tiles_x,
+    const array* bias_vl,
+    const array* input_ids,
+    int top_k,
+    int image_token_id,
+    int score_func,
+    float gate_temp,
+    bool norm_topk_prob,
+    float route_scale) {
+  if (x.ndim() != 2 || weight.ndim() != 2 ||
+      x.shape(1) <= 0 || (x.shape(1) % 8) != 0 ||
+      weight.shape(1) != x.shape(1)) {
+    throw std::invalid_argument(
+        "dsv41_router_gate_topk_grouped: x must be [T, H], weight [E, H] with H > 0 and H % 8 == 0");
+  }
+  dsv41_kernel_suffix(x.dtype());
+  dsv41_kernel_suffix(weight.dtype(), true);
+  const int t_toks = static_cast<int>(x.shape(0));
+  const int e_dim = static_cast<int>(weight.shape(0));
+  if (e_dim <= 0 || e_dim > 512 || top_k <= 0 || top_k > 8 || top_k > e_dim) {
+    throw std::invalid_argument(
+        "dsv41_router_gate_topk_grouped: E must be in 1..512 and top_k in 1..min(8, E)");
+  }
+  if (gu_tiles_x < 0 || dn_tiles_x < 0) {
+    throw std::invalid_argument(
+        "dsv41_router_gate_topk_grouped: tile counts must be non-negative");
+  }
+  const int p = t_toks * top_k;
+  if (p > 512) {
+    throw std::invalid_argument(
+        "dsv41_router_gate_topk_grouped: total routes T * top_k must be <= 512");
+  }
+  if (score_func < 0 || score_func > 2) {
+    throw std::invalid_argument(
+        "dsv41_router_gate_topk_grouped: score_func must be 0 (sigmoid), 1 (softmax), or 2 (softplus_sqrt)");
+  }
+  if (bias.ndim() != 1 || bias.shape(0) != e_dim) {
+    throw std::invalid_argument("dsv41_router_gate_topk_grouped: bias must be [E]");
+  }
+  const bool use_vl =
+      bias_vl != nullptr && input_ids != nullptr && image_token_id >= 0;
+  if (use_vl) {
+    if (bias_vl->ndim() != 1 || bias_vl->shape(0) != e_dim ||
+        input_ids->size() != t_toks) {
+      throw std::invalid_argument(
+          "dsv41_router_gate_topk_grouped: bias_vl/input_ids shape mismatch");
+    }
+  }
+  if (t_toks == 0) {
+    uint32_t init[6] = {
+        static_cast<uint32_t>(gu_tiles_x), 0u, 1u,
+        static_cast<uint32_t>(dn_tiles_x), 0u, 1u};
+    return {
+        zeros({0, top_k}, float32),
+        zeros({0}, int32),
+        zeros({0}, int32),
+        zeros({0}, int32),
+        array(init, {6}, uint32)};
+  }
+  auto s = default_stream(Device::gpu);
+  auto as_f32 = [&](const array& a) {
+    return (a.dtype() == float32)
+        ? contiguous_if_needed(a)
+        : contiguous_if_needed(astype(a, float32, s));
+  };
+  std::vector<array> prim_inputs = {
+      contiguous_if_needed(x),
+      contiguous_if_needed(weight),
+      as_f32(bias),
+  };
+  if (use_vl) {
+    prim_inputs.push_back(as_f32(*bias_vl));
+    const array ids_i32 = (input_ids->dtype() == int32)
+        ? contiguous_if_needed(*input_ids)
+        : contiguous_if_needed(astype(*input_ids, int32, s));
+    prim_inputs.push_back(ids_i32);
+  }
+  auto prim = std::make_shared<DSV41RouterGateTopkGroupedPrimitive>(
+      s, top_k, image_token_id, score_func, gate_temp,
+      norm_topk_prob, route_scale, use_vl, gu_tiles_x, dn_tiles_x);
+  auto outputs = array::make_arrays(
+      {Shape{t_toks, top_k}, Shape{p}, Shape{p * 4}, Shape{p}, Shape{6}},
+      {float32, int32, int32, int32, uint32},
+      std::move(prim),
+      std::move(prim_inputs));
+  return {outputs[0], outputs[1], outputs[2], outputs[3], outputs[4]};
 }
 
 array dsv41_markov_top2_argmax_fn(

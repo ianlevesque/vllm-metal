@@ -1373,10 +1373,12 @@ class DSparkEmbeddedProposer:
             if (any_stoch_req and max_b2_stoch > 0)
             else self.max_draft_b2
         )
-        if eff_max_b4 > 0 and len(req_ids) >= 4:
-            limits = [min(lim, eff_max_b4) for lim in limits]
-        elif eff_max_b2 > 0 and len(req_ids) >= 2:
-            limits = [min(lim, eff_max_b2) for lim in limits]
+        if len(req_ids) >= 4:
+            if eff_max_b4 > 0:
+                limits = [min(lim, eff_max_b4) for lim in limits]
+        elif len(req_ids) >= 2:
+            if eff_max_b2 > 0:
+                limits = [min(lim, eff_max_b2) for lim in limits]
 
         n_draft = max(limits)
 

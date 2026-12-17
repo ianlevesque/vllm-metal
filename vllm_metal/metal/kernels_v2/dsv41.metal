@@ -1149,42 +1149,36 @@ inline void dsv41_unpack_fp4x8(uint32_t q, thread float *w8) {
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup int sh_expert[512];
-  threadgroup int sh_chunks[512];
+  threadgroup atomic_int sh_counts[512];
   threadgroup int sh_sg_totals[16];
 
   const int idx = int(tid);
+  atomic_store_explicit(&sh_counts[idx], 0, memory_order_relaxed);
   if (idx < P) {
-    sh_expert[idx] = int(inds[idx]);
+    const int e = int(inds[idx]);
+    sh_expert[idx] = e;
     chunk_expert[idx] = -1;
     pair_to_out[idx] = idx;
-    for (int m = 0; m < 4; ++m) {
-      chunk_pairs[idx * 4 + m] = -1;
+    *reinterpret_cast<device int4 *>(chunk_pairs + idx * 4) =
+        int4(-1, -1, -1, -1);
+    if (uint(e) < uint(num_experts)) {
+      atomic_fetch_add_explicit(&sh_counts[e], 1, memory_order_relaxed);
     }
   }
-  sh_chunks[idx] = 0;
   if (idx < 16) {
     sh_sg_totals[idx] = 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  int count_e = 0;
-  int chunks_e = 0;
-  if (idx < num_experts) {
-    for (int p = 0; p < P; ++p) {
-      if (sh_expert[p] == idx) {
-        count_e += 1;
-      }
-    }
-    chunks_e = (count_e + 3) >> 2;
-    sh_chunks[idx] = chunks_e;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int count_e = (idx < num_experts)
+      ? atomic_load_explicit(&sh_counts[idx], memory_order_relaxed)
+      : 0;
+  const int chunks_e = (count_e + 3) >> 2;
 
   // Two-level inclusive/exclusive prefix sum across 512 threads (16 simdgroups).
-  const int val = sh_chunks[idx];
-  const int sg_excl = simd_prefix_exclusive_sum(val);
+  const int sg_excl = simd_prefix_exclusive_sum(chunks_e);
   if (lane == 31u) {
-    sh_sg_totals[sg] = sg_excl + val;
+    sh_sg_totals[sg] = sg_excl + chunks_e;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0u) {
@@ -1216,6 +1210,9 @@ inline void dsv41_unpack_fp4x8(uint32_t q, thread float *w8) {
         const int slot = (c_start + (seen >> 2)) * 4 + (seen & 3);
         chunk_pairs[slot] = p;
         seen += 1;
+        if (seen == count_e) {
+          break;
+        }
       }
     }
   }
@@ -2272,20 +2269,64 @@ template <typename T>
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
   const int tok = int(tg_pos.y);
-  const int d = int(tg_pos.x) * 256 + int(tid);
-  if (tok >= T_tokens || d >= D) {
+  const int d0 = (int(tg_pos.x) * 256 + int(tid)) * 8;
+  if (tok >= T_tokens || d0 >= D) {
     return;
   }
-  float acc = 0.0f;
   const int base_p = tok * top_k;
-  for (int s = 0; s < top_k; ++s) {
-    const int slot = pair_to_out[base_p + s];
-    acc += float(expert_out[int64_t(slot) * D + d]) * scores[base_p + s];
+  if (((D & 7) == 0) && (d0 + 7 < D)) {
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < top_k; ++s) {
+      const int slot = pair_to_out[base_p + s];
+      const float w = scores[base_p + s];
+      const device vec<T, 4> *ep =
+          reinterpret_cast<const device vec<T, 4> *>(
+              expert_out + int64_t(slot) * D + d0);
+      const vec<T, 4> e0 = ep[0];
+      const vec<T, 4> e1 = ep[1];
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) {
+        acc[i] += float(e0[i]) * w;
+        acc[4 + i] += float(e1[i]) * w;
+      }
+    }
+    if (has_shared != 0) {
+      const device vec<T, 4> *sp =
+          reinterpret_cast<const device vec<T, 4> *>(
+              shared_out + int64_t(tok) * D + d0);
+      const vec<T, 4> s0 = sp[0];
+      const vec<T, 4> s1 = sp[1];
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) {
+        acc[i] += float(s0[i]);
+        acc[4 + i] += float(s1[i]);
+      }
+    }
+    vec<T, 4> o0;
+    vec<T, 4> o1;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+      o0[i] = T(acc[i]);
+      o1[i] = T(acc[4 + i]);
+    }
+    device vec<T, 4> *op =
+        reinterpret_cast<device vec<T, 4> *>(out + int64_t(tok) * D + d0);
+    op[0] = o0;
+    op[1] = o1;
+  } else {
+    const int d_end = min(D, d0 + 8);
+    for (int d = d0; d < d_end; ++d) {
+      float acc = 0.0f;
+      for (int s = 0; s < top_k; ++s) {
+        const int slot = pair_to_out[base_p + s];
+        acc += float(expert_out[int64_t(slot) * D + d]) * scores[base_p + s];
+      }
+      if (has_shared != 0) {
+        acc += float(shared_out[int64_t(tok) * D + d]);
+      }
+      out[int64_t(tok) * D + d] = T(acc);
+    }
   }
-  if (has_shared != 0) {
-    acc += float(shared_out[int64_t(tok) * D + d]);
-  }
-  out[int64_t(tok) * D + d] = T(acc);
 }
 
 template [[host_name("dsv41_moe_combine_bfloat16_t")]]
@@ -3682,6 +3723,241 @@ template [[host_name("dsv41_router_topk_fast_sp_sk1_128_3")]]
     const device float *, const device int *, constant int &, constant int &,
     constant float &, constant int &, constant float &, constant int &,
     uint3, uint, uint);
+
+template <int E_FIXED, int TOPK_FIXED, int SCORE_FUNC, int SPLIT_K>
+[[kernel, max_total_threads_per_threadgroup(512)]] void
+dsv41_router_topk_group_fast(
+    device float *weights [[buffer(0)]],
+    device int *chunk_expert [[buffer(1)]],
+    device int *chunk_pairs [[buffer(2)]],
+    device int *pair_to_out [[buffer(3)]],
+    device uint32_t *indirect_args [[buffer(4)]],
+    const device float *logits [[buffer(5)]],
+    const device float *bias [[buffer(6)]],
+    const device float *bias_vl [[buffer(7)]],
+    const device int *input_ids [[buffer(8)]],
+    constant int &T_toks [[buffer(9)]],
+    constant int &image_token_id [[buffer(10)]],
+    constant float &gate_temp [[buffer(11)]],
+    constant int &norm_topk [[buffer(12)]],
+    constant float &route_scale [[buffer(13)]],
+    constant int &use_vl [[buffer(14)]],
+    constant int &gu_tiles_x [[buffer(15)]],
+    constant int &dn_tiles_x [[buffer(16)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup int sh_expert[512];
+  threadgroup atomic_int sh_counts[512];
+  threadgroup int sh_sg_totals[16];
+
+  const int idx = int(tid);
+  const int P = T_toks * TOPK_FIXED;
+  atomic_store_explicit(&sh_counts[idx], 0, memory_order_relaxed);
+  if (idx < P) {
+    chunk_expert[idx] = -1;
+    pair_to_out[idx] = idx;
+    *reinterpret_cast<device int4 *>(chunk_pairs + idx * 4) =
+        int4(-1, -1, -1, -1);
+  }
+  if (idx < 16) {
+    sh_sg_totals[idx] = 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int64_t slice_stride = int64_t(T_toks) * E_FIXED;
+  constexpr int SLOTS = E_FIXED / 32;
+  for (int m = int(sg); m < T_toks; m += 16) {
+    bool tok_vl = (use_vl != 0);
+    if (tok_vl) {
+      const int tid_val = input_ids[m];
+      tok_vl = (tid_val >= image_token_id) && (tid_val < image_token_id + 5);
+    }
+    const int64_t l_base = int64_t(m) * E_FIXED;
+    float raw_s[SLOTS];
+    float biased_s[SLOTS];
+
+#pragma clang loop unroll(full)
+    for (int s = 0; s < SLOTS; ++s) {
+      const int e = s * 32 + int(lane);
+      float lsum_k = 0.0f;
+#pragma clang loop unroll(full)
+      for (int sk = 0; sk < SPLIT_K; ++sk) {
+        lsum_k += logits[int64_t(sk) * slice_stride + l_base + e];
+      }
+      const float lv = lsum_k / gate_temp;
+      float sc;
+      if (SCORE_FUNC == 0) {
+        sc = 1.0f / (1.0f + metal::exp(-lv));
+      } else {
+        const float sp = (lv > 20.0f)
+            ? lv
+            : ((lv > 0.0f)
+                   ? (lv + metal::log(1.0f + metal::exp(-lv)))
+                   : ((lv < -20.0f) ? metal::exp(lv)
+                                    : metal::log(1.0f + metal::exp(lv))));
+        sc = metal::sqrt(sp);
+      }
+      const float b = tok_vl ? bias_vl[e] : bias[e];
+      raw_s[s] = sc;
+      biased_s[s] = sc + b;
+    }
+
+    int picked_idx[TOPK_FIXED];
+    float picked_raw[TOPK_FIXED];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < TOPK_FIXED; ++k) {
+      float local_best = -INFINITY;
+      uint local_idx = 0xFFFFFFFFu;
+#pragma clang loop unroll(full)
+      for (int s = 0; s < SLOTS; ++s) {
+        const float v = biased_s[s];
+        if (v > local_best) {
+          local_best = v;
+          local_idx = uint(s * 32 + int(lane));
+        }
+      }
+      const float g_max = simd_max(local_best);
+      const uint win_idx =
+          simd_min((local_best == g_max) ? local_idx : 0xFFFFFFFFu);
+      float my_raw = 0.0f;
+#pragma clang loop unroll(full)
+      for (int s = 0; s < SLOTS; ++s) {
+        if (uint(s * 32 + int(lane)) == win_idx) {
+          my_raw = raw_s[s];
+          biased_s[s] = -INFINITY;
+        }
+      }
+      const float win_raw = simd_sum(my_raw);
+      if (lane == 0u) {
+        picked_idx[k] = int(win_idx);
+        picked_raw[k] = win_raw;
+      }
+    }
+    if (lane == 0u) {
+      float denom = 1.0f;
+      if (norm_topk != 0 && TOPK_FIXED > 1) {
+        float ssum = 0.0f;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < TOPK_FIXED; ++k) {
+          ssum += picked_raw[k];
+        }
+        denom = ssum + 1e-20f;
+      }
+      const int o_base = m * TOPK_FIXED;
+#pragma clang loop unroll(full)
+      for (int k = 0; k < TOPK_FIXED; ++k) {
+        const int exp_k = picked_idx[k];
+        weights[o_base + k] = (picked_raw[k] / denom) * route_scale;
+        sh_expert[o_base + k] = exp_k;
+        atomic_fetch_add_explicit(&sh_counts[exp_k], 1, memory_order_relaxed);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int count_e = (idx < E_FIXED)
+      ? atomic_load_explicit(&sh_counts[idx], memory_order_relaxed)
+      : 0;
+  const int chunks_e = (count_e + 3) >> 2;
+  const int sg_excl = simd_prefix_exclusive_sum(chunks_e);
+  if (lane == 31u) {
+    sh_sg_totals[sg] = sg_excl + chunks_e;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const int sgv = (lane < 16u) ? sh_sg_totals[lane] : 0;
+    const int sgp = simd_prefix_exclusive_sum(sgv);
+    if (lane < 16u) {
+      sh_sg_totals[lane] = sgp;
+    }
+    if (lane == 15u) {
+      const uint total_chunks = uint(sgp + sgv);
+      indirect_args[0] = uint32_t(gu_tiles_x);
+      indirect_args[1] = total_chunks;
+      indirect_args[2] = 1u;
+      indirect_args[3] = uint32_t(dn_tiles_x);
+      indirect_args[4] = total_chunks;
+      indirect_args[5] = 1u;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int c_start = sh_sg_totals[sg] + sg_excl;
+  if (idx < E_FIXED && chunks_e > 0) {
+    for (int c = 0; c < chunks_e; ++c) {
+      chunk_expert[c_start + c] = idx;
+    }
+    int seen = 0;
+    for (int p = 0; p < P; ++p) {
+      if (sh_expert[p] == idx) {
+        const int slot = (c_start + (seen >> 2)) * 4 + (seen & 3);
+        chunk_pairs[slot] = p;
+        seen += 1;
+        if (seen == count_e) {
+          break;
+        }
+      }
+    }
+  }
+}
+
+template [[host_name("dsv41_router_topk_group_fast_sig_sk8_384_6")]]
+[[kernel]] void dsv41_router_topk_group_fast<384, 6, 0, 8>(
+    device float *, device int *, device int *, device int *, device uint32_t *,
+    const device float *, const device float *, const device float *,
+    const device int *, constant int &, constant int &, constant float &,
+    constant int &, constant float &, constant int &, constant int &,
+    constant int &, uint, uint, uint);
+template [[host_name("dsv41_router_topk_group_fast_sig_sk8_128_3")]]
+[[kernel]] void dsv41_router_topk_group_fast<128, 3, 0, 8>(
+    device float *, device int *, device int *, device int *, device uint32_t *,
+    const device float *, const device float *, const device float *,
+    const device int *, constant int &, constant int &, constant float &,
+    constant int &, constant float &, constant int &, constant int &,
+    constant int &, uint, uint, uint);
+template [[host_name("dsv41_router_topk_group_fast_sp_sk8_384_6")]]
+[[kernel]] void dsv41_router_topk_group_fast<384, 6, 2, 8>(
+    device float *, device int *, device int *, device int *, device uint32_t *,
+    const device float *, const device float *, const device float *,
+    const device int *, constant int &, constant int &, constant float &,
+    constant int &, constant float &, constant int &, constant int &,
+    constant int &, uint, uint, uint);
+template [[host_name("dsv41_router_topk_group_fast_sp_sk8_128_3")]]
+[[kernel]] void dsv41_router_topk_group_fast<128, 3, 2, 8>(
+    device float *, device int *, device int *, device int *, device uint32_t *,
+    const device float *, const device float *, const device float *,
+    const device int *, constant int &, constant int &, constant float &,
+    constant int &, constant float &, constant int &, constant int &,
+    constant int &, uint, uint, uint);
+template [[host_name("dsv41_router_topk_group_fast_sig_sk1_384_6")]]
+[[kernel]] void dsv41_router_topk_group_fast<384, 6, 0, 1>(
+    device float *, device int *, device int *, device int *, device uint32_t *,
+    const device float *, const device float *, const device float *,
+    const device int *, constant int &, constant int &, constant float &,
+    constant int &, constant float &, constant int &, constant int &,
+    constant int &, uint, uint, uint);
+template [[host_name("dsv41_router_topk_group_fast_sig_sk1_128_3")]]
+[[kernel]] void dsv41_router_topk_group_fast<128, 3, 0, 1>(
+    device float *, device int *, device int *, device int *, device uint32_t *,
+    const device float *, const device float *, const device float *,
+    const device int *, constant int &, constant int &, constant float &,
+    constant int &, constant float &, constant int &, constant int &,
+    constant int &, uint, uint, uint);
+template [[host_name("dsv41_router_topk_group_fast_sp_sk1_384_6")]]
+[[kernel]] void dsv41_router_topk_group_fast<384, 6, 2, 1>(
+    device float *, device int *, device int *, device int *, device uint32_t *,
+    const device float *, const device float *, const device float *,
+    const device int *, constant int &, constant int &, constant float &,
+    constant int &, constant float &, constant int &, constant int &,
+    constant int &, uint, uint, uint);
+template [[host_name("dsv41_router_topk_group_fast_sp_sk1_128_3")]]
+[[kernel]] void dsv41_router_topk_group_fast<128, 3, 2, 1>(
+    device float *, device int *, device int *, device int *, device uint32_t *,
+    const device float *, const device float *, const device float *,
+    const device int *, constant int &, constant int &, constant float &,
+    constant int &, constant float &, constant int &, constant int &,
+    constant int &, uint, uint, uint);
 
 // ---------------------------------------------------------------------------
 // 11. Fused Markov Bias GEMV + Base Logits Add + Rowwise Top-2 Argmax

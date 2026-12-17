@@ -848,7 +848,6 @@ class _PagedMoE(nn.Module):
                 out = mx.distributed.all_sum(out, group=self._sharding_group)
             return out
 
-        indices, weights = self._route_gate(flat, input_ids)
         ops = self._ops
         use_256 = t_tokens >= 2
         gu_tiles_x = self._gu_tiles_256 if use_256 else self._gu_tiles_64
@@ -856,9 +855,32 @@ class _PagedMoE(nn.Module):
         dn_tiles_x = self._dn_tiles_256 if use_dn_256 else self._dn_tiles_64
         dn_threads = 256 if use_dn_256 else 64
 
-        c_exp, c_pairs, p_to_out, indirect_args = ops.dsv41_moe_group_routes_indirect(
-            indices, self._num_experts, gu_tiles_x, dn_tiles_x
-        )
+        if self._router_ok and flat.dtype in (mx.bfloat16, mx.float16):
+            has_vl = self._has_vl_cfg and input_ids is not None
+            weights, c_exp, c_pairs, p_to_out, indirect_args = (
+                ops.dsv41_router_gate_topk_grouped(
+                    flat,
+                    self._gate_w,
+                    self._gate_bias,
+                    gu_tiles_x,
+                    dn_tiles_x,
+                    bias_vl=self._bias_vl if has_vl else None,
+                    input_ids=input_ids.reshape(-1) if has_vl else None,
+                    top_k=self._top_k,
+                    image_token_id=self._img_id,
+                    score_func=self._score_fn_id,
+                    gate_temp=self._gate_temp,
+                    norm_topk_prob=self._norm_topk_prob,
+                    route_scale=self._route_scale,
+                )
+            )
+        else:
+            indices, weights = self._route_gate(flat, input_ids)
+            c_exp, c_pairs, p_to_out, indirect_args = (
+                ops.dsv41_moe_group_routes_indirect(
+                    indices, self._num_experts, gu_tiles_x, dn_tiles_x
+                )
+            )
         inter = ops.dsv41_mxfp4_moe_gate_up_swiglu(
             flat,
             self._gp_w,

@@ -319,6 +319,14 @@ std::pair<array, array> dsv41_router_gate_topk_fn(
     float gate_temp = 1.0f, bool norm_topk_prob = true,
     float route_scale = 1.0f);
 
+std::tuple<array, array, array, array, array> dsv41_router_gate_topk_grouped_fn(
+    const array& x, const array& weight, const array& bias,
+    int gu_tiles_x, int dn_tiles_x,
+    const array* bias_vl = nullptr, const array* input_ids = nullptr,
+    int top_k = 6, int image_token_id = -1, int score_func = 0,
+    float gate_temp = 1.0f, bool norm_topk_prob = true,
+    float route_scale = 1.0f);
+
 array dsv41_markov_top2_argmax_fn(
     const array& base_logits, const array& m_emb, const array& markov_weight,
     int vocab_offset = 0, int valid_cols = -1);
