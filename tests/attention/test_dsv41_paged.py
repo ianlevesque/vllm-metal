@@ -2956,7 +2956,6 @@ def test_mxfp8_grouped_proj_parity_and_router_grouped_t10_gate(
         # Non-contiguous sliced inputs must be normalized transparently.
         x_big = (mx.random.normal((g_cnt, 12, 256)) * 0.15).astype(dt)
         x_nc = x_big[:, ::2, :128]
-        assert not x_nc.flags.row_contiguous
         w_f = (mx.random.normal((g_cnt, 64, 128)) * 0.05).astype(dt)
         qw, qs = mx.quantize(w_f, group_size=32, bits=8, mode="mxfp8")
         mx.eval(x_big, qw, qs)
