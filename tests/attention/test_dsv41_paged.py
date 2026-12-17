@@ -2810,7 +2810,7 @@ def test_wave29_moe_mv34_unroll_and_router_sk1() -> None:
         for inds_t in (
             mx.array([[0, 1] for _ in range(3)], dtype=mx.uint32),
             mx.array([[0, 1] for _ in range(4)], dtype=mx.uint32),
-            mx.array(([[0, 1]] * 7) + ([[2, 3]] * 5), dtype=mx.uint32),
+            mx.array(([[0, 1]] * 6) + ([[0, 2]] * 1) + ([[2, 3]] * 5), dtype=mx.uint32),
         ):
             t_t = int(inds_t.shape[0])
             x_t = (mx.random.normal((t_t, k_tail)) * 0.15).astype(mx.bfloat16)
