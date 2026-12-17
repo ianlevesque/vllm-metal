@@ -3013,7 +3013,7 @@ def test_wave33_max_draft_b2_does_not_cap_b4(monkeypatch: pytest.MonkeyPatch) ->
         monkeypatch.setattr(
             proposer.controller,
             "draft_eligible_requests",
-            lambda reqs, _fin: list(reqs),
+            lambda reqs, *_a, **_k: list(reqs),
         )
 
         def _fake_run_draft(anchors, _ends, _bts, *, n_draft, replay_starts=None):
