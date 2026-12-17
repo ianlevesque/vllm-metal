@@ -669,6 +669,9 @@ class DSparkEmbeddedProposer:
         self.greedy_bonus_scale = float(
             os.environ.get("VLLM_METAL_DSPARK_GREEDY_BONUS_SCALE", "1.0")
         )
+        self.greedy_bonus_scale_b4 = float(
+            os.environ.get("VLLM_METAL_DSPARK_GREEDY_BONUS_SCALE_B4", "-1.0")
+        )
         self.stoch_bonus_scale = float(
             os.environ.get("VLLM_METAL_DSPARK_STOCH_BONUS_SCALE", "0.0")
         )
@@ -1232,10 +1235,16 @@ class DSparkEmbeddedProposer:
                 raw_conf_np, margins_np, temperatures=temps
             )
             greedy_mask = [t < GREEDY_TEMPERATURE_EPS for t in temps]
+            b4_greedy_bonus = float(getattr(self, "greedy_bonus_scale_b4", -1.0))
+            eff_greedy_bonus = (
+                b4_greedy_bonus
+                if (len(req_ids) >= 4 and b4_greedy_bonus >= 0.0)
+                else float(getattr(self, "greedy_bonus_scale", 1.0))
+            )
             bonus_scale = (
                 0.0
                 if getattr(self, "online_irls", False)
-                else float(getattr(self, "greedy_bonus_scale", 1.0))
+                else eff_greedy_bonus
             )
             stoch_bonus_scale = (
                 0.0
@@ -1846,6 +1855,8 @@ class DSparkEmbeddedProposer:
             layer_specs = self._build_mtp_layer_specs()
             self._mtp_layer_specs = layer_specs
         fake_fp8_ok = hasattr(ops, "dsv41_kv_norm_rope_fake_fp8")
+        grouped_oa_ok = hasattr(ops, "dsv41_mxfp8_grouped_proj")
+        t_mtp = b * block_size
 
         for (
             m,
@@ -2012,17 +2023,36 @@ class DSparkEmbeddedProposer:
             )
             if use_grouped_oa:
                 if oa_is_qswitch:
-                    out_g = mx.quantized_matmul(
-                        out_flat,
-                        oa_w,
-                        oa_s,
-                        oa_b,
-                        transpose=True,
-                        group_size=oa_gs,
-                        bits=oa_bits,
-                        mode=oa_mode,
-                        global_scale=oa_gscale,
-                    ).swapaxes(0, 1)
+                    if (
+                        grouped_oa_ok
+                        and oa_b is None
+                        and oa_gscale is None
+                        and oa_gs == 32
+                        and oa_bits == 8
+                        and oa_mode == "mxfp8"
+                        and 6 <= t_mtp <= 64
+                        and out_flat.dtype in (mx.bfloat16, mx.float16)
+                        and oa_w is not None
+                        and oa_s is not None
+                        and oa_w.ndim == 3
+                        and int(oa_w.shape[1]) >= 32
+                        and (int(oa_w.shape[1]) % 32) == 0
+                        and int(oa_w.shape[2]) >= 16
+                        and (int(oa_w.shape[2]) % 16) == 0
+                    ):
+                        out_g = ops.dsv41_mxfp8_grouped_proj(out_flat, oa_w, oa_s)
+                    else:
+                        out_g = mx.quantized_matmul(
+                            out_flat,
+                            oa_w,
+                            oa_s,
+                            oa_b,
+                            transpose=True,
+                            group_size=oa_gs,
+                            bits=oa_bits,
+                            mode=oa_mode,
+                            global_scale=oa_gscale,
+                        ).swapaxes(0, 1)
                 else:
                     out_g = (out_flat @ oa_wt).swapaxes(0, 1)
             else:

@@ -4406,3 +4406,163 @@ inline float dsv41_stoch_gumbel(uint seed_lo, uint seed_hi, uint row, uint col) 
   res_sum[r] = (tot > 0.0f) ? (o_mass / tot) : 0.0f;
   sampled_tok[r] = valid_best;
 }
+
+// ---------------------------------------------------------------------------
+// 14. Split-K MMA Grouped MXFP8 Projection (o_a_proj batched decode/verify)
+// ---------------------------------------------------------------------------
+
+template <typename T, int BM>
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+dsv41_mxfp8_grouped_proj_part(
+    device float *part [[buffer(0)]],
+    const device T *x [[buffer(1)]],
+    const device uint32_t *w [[buffer(2)]],
+    const device uint8_t *s [[buffer(3)]],
+    constant int &G [[buffer(4)]],
+    constant int &T_toks [[buffer(5)]],
+    constant int &N [[buffer(6)]],
+    constant int &K [[buffer(7)]],
+    constant int &split_k [[buffer(8)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int BN = 32;
+  constexpr int BK = 64;
+  constexpr int N_SGS = 2;
+  constexpr int M_SGS = BM / 8;
+  constexpr int THREADS = M_SGS * N_SGS * 32;
+
+  const int g = int(tg_pos.y);
+  const int n0 = int(tg_pos.x) * BN;
+  const int z = int(tg_pos.z);
+  const int sk = z % split_k;
+  const int t0 = (z / split_k) * BM;
+  if (g >= G || n0 >= N || t0 >= T_toks) {
+    return;
+  }
+  const int n_tok = min(BM, T_toks - t0);
+  const int k_chunk = K / split_k;
+  const int k_start = sk * k_chunk;
+  const int k_end = k_start + k_chunk;
+
+  const uint sg_m = sg / N_SGS;
+  const uint sg_n = sg % N_SGS;
+
+  threadgroup T sh_x[BM][BK + 8];
+  threadgroup T sh_w[BK][BN + 8];
+
+  simdgroup_matrix<float, 8, 8> acc0(0.0f);
+  simdgroup_matrix<float, 8, 8> acc1(0.0f);
+
+  const device T *xg = x + int64_t(g) * T_toks * K;
+  const int w_words = K >> 2;
+  const int s_groups = K >> 5;
+  const device uint32_t *wg = w + (int64_t(g) * N + n0) * w_words;
+  const device uint8_t *sg_ptr = s + (int64_t(g) * N + n0) * s_groups;
+
+  for (int kt = k_start; kt < k_end; kt += BK) {
+    for (uint idx4 = tid * 4u; idx4 < uint(BM * BK); idx4 += uint(THREADS * 4)) {
+      const int xm = int(idx4 >> 6);
+      const int xk = int(idx4 & 63u);
+      if (xm < n_tok) {
+        *reinterpret_cast<threadgroup vec<T, 4> *>(&sh_x[xm][xk]) =
+            *reinterpret_cast<const device vec<T, 4> *>(
+                xg + int64_t(t0 + xm) * K + kt + xk);
+      } else {
+        *reinterpret_cast<threadgroup vec<T, 4> *>(&sh_x[xm][xk]) =
+            vec<T, 4>(T(0.0f));
+      }
+    }
+    for (uint w_idx = tid; w_idx < uint(BN * 4); w_idx += uint(THREADS)) {
+      const int wn = int(w_idx >> 2);
+      const int wk4 = int(w_idx & 3u);
+      const uint4 q4 = *reinterpret_cast<const device uint4 *>(
+          wg + wn * w_words + (kt >> 2) + wk4 * 4);
+      const uint8_t sb = sg_ptr[wn * s_groups + (kt >> 5) + (wk4 >> 1)];
+      const int k_base = wk4 * 16;
+      const uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma clang loop unroll(full)
+      for (int wi = 0; wi < 4; ++wi) {
+        const uint32_t wv = words[wi];
+        sh_w[k_base + wi * 4 + 0][wn] =
+            T(dsv41_decode_fp8_ue8m0(uint8_t(wv & 0xFFu), sb));
+        sh_w[k_base + wi * 4 + 1][wn] =
+            T(dsv41_decode_fp8_ue8m0(uint8_t((wv >> 8) & 0xFFu), sb));
+        sh_w[k_base + wi * 4 + 2][wn] =
+            T(dsv41_decode_fp8_ue8m0(uint8_t((wv >> 16) & 0xFFu), sb));
+        sh_w[k_base + wi * 4 + 3][wn] =
+            T(dsv41_decode_fp8_ue8m0(uint8_t((wv >> 24) & 0xFFu), sb));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma clang loop unroll(full)
+    for (int ks = 0; ks < BK; ks += 8) {
+      simdgroup_matrix<T, 8, 8> ma;
+      simdgroup_matrix<T, 8, 8> mb0;
+      simdgroup_matrix<T, 8, 8> mb1;
+      simdgroup_load(ma, &sh_x[sg_m * 8][ks], BK + 8);
+      simdgroup_load(mb0, &sh_w[ks][sg_n * 16 + 0], BN + 8);
+      simdgroup_load(mb1, &sh_w[ks][sg_n * 16 + 8], BN + 8);
+      simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+      simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup float sh_out[BM][BN];
+  simdgroup_store(acc0, &sh_out[sg_m * 8][sg_n * 16 + 0], BN);
+  simdgroup_store(acc1, &sh_out[sg_m * 8][sg_n * 16 + 8], BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int gn = G * N;
+  for (uint idx = tid; idx < uint(n_tok * BN); idx += uint(THREADS)) {
+    const int m = int(idx / BN);
+    const int n = int(idx % BN);
+    part[(int64_t(sk) * T_toks + (t0 + m)) * gn + g * N + n0 + n] =
+        sh_out[m][n];
+  }
+}
+
+#define instantiate_dsv41_mxfp8_grouped_proj_part(type, bm_val)                 \
+  template [[host_name("dsv41_mxfp8_grouped_proj_part_" #type "_bm" #bm_val)]] \
+  [[kernel]] void dsv41_mxfp8_grouped_proj_part<type, bm_val>(                \
+      device float *, const device type *, const device uint32_t *,             \
+      const device uint8_t *, constant int &, constant int &, constant int &,   \
+      constant int &, constant int &, uint3, uint, uint);
+
+instantiate_dsv41_mxfp8_grouped_proj_part(bfloat16_t, 8);
+instantiate_dsv41_mxfp8_grouped_proj_part(bfloat16_t, 16);
+instantiate_dsv41_mxfp8_grouped_proj_part(bfloat16_t, 24);
+instantiate_dsv41_mxfp8_grouped_proj_part(half, 8);
+instantiate_dsv41_mxfp8_grouped_proj_part(half, 16);
+instantiate_dsv41_mxfp8_grouped_proj_part(half, 24);
+
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+dsv41_mxfp8_grouped_proj_reduce(
+    device T *out [[buffer(0)]],
+    const device float *part [[buffer(1)]],
+    constant int &total_elems [[buffer(2)]],
+    constant int &split_k [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]) {
+  const int idx4 = int(gid) * 4;
+  if (idx4 >= total_elems) {
+    return;
+  }
+  float4 tot = float4(0.0f);
+  for (int sk = 0; sk < split_k; ++sk) {
+    tot += *reinterpret_cast<const device float4 *>(
+        part + int64_t(sk) * total_elems + idx4);
+  }
+  *reinterpret_cast<device vec<T, 4> *>(out + idx4) =
+      vec<T, 4>(T(tot.x), T(tot.y), T(tot.z), T(tot.w));
+}
+
+template [[host_name("dsv41_mxfp8_grouped_proj_reduce_bfloat16_t")]]
+[[kernel]] void dsv41_mxfp8_grouped_proj_reduce<bfloat16_t>(
+    device bfloat16_t *, const device float *, constant int &, constant int &,
+    uint);
+template [[host_name("dsv41_mxfp8_grouped_proj_reduce_half")]]
+[[kernel]] void dsv41_mxfp8_grouped_proj_reduce<half>(
+    device half *, const device float *, constant int &, constant int &, uint);

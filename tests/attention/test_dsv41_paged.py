@@ -2906,3 +2906,149 @@ def test_wave29_moe_mv34_unroll_and_router_sk1() -> None:
     assert np.array_equal(np.asarray(gcp_fb), np.asarray(r_fb[1]))
     assert np.array_equal(np.asarray(gp2o_fb), np.asarray(r_fb[2]))
     assert np.array_equal(np.asarray(gind_fb), np.asarray(r_fb[3]))
+
+
+def test_mxfp8_grouped_proj_parity_and_router_grouped_t10_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mlx_lm.models.deepseek_v41.layers import MoE
+    from vllm_metal.attention.runtime.dsv41 import _PagedMoE
+
+    ops = get_ops()
+    mx.random.seed(3401)
+    g_cnt = 4
+
+    # 1. Parity of dsv41_mxfp8_grouped_proj across shapes, BM={8,16,24}, split_k={1,2,4,8}, dtypes, and non-contig slices.
+    for dt in (mx.bfloat16, mx.float16):
+        shape_cases = [
+            (0, 64, 32),
+            (6, 64, 32),
+            (8, 256, 64),
+            (14, 2048, 512),
+            (15, 256, 64),
+            (20, 2048, 512),
+            (25, 256, 32),
+        ]
+        for t_toks, k_dim, n_dim in shape_cases:
+            x = (mx.random.normal((g_cnt, t_toks, k_dim)) * 0.15).astype(dt)
+            w_f = (mx.random.normal((g_cnt, n_dim, k_dim)) * 0.05).astype(dt)
+            qw, qs = mx.quantize(w_f, group_size=32, bits=8, mode="mxfp8")
+            mx.eval(x, qw, qs)
+            got = ops.dsv41_mxfp8_grouped_proj(x, qw, qs)
+            ref = (
+                mx.quantized_matmul(
+                    x, qw, qs, transpose=True, group_size=32, bits=8, mode="mxfp8"
+                )
+                .swapaxes(0, 1)
+                .reshape(t_toks, g_cnt * n_dim)
+            )
+            mx.eval(got, ref)
+            assert got.dtype == dt
+            assert got.shape == (t_toks, g_cnt * n_dim)
+            if t_toks > 0:
+                np.testing.assert_allclose(
+                    np.asarray(got.astype(mx.float32)),
+                    np.asarray(ref.astype(mx.float32)),
+                    atol=2e-2,
+                    rtol=2e-2,
+                )
+
+        # Non-contiguous sliced inputs must be normalized transparently.
+        x_big = (mx.random.normal((g_cnt, 12, 256)) * 0.15).astype(dt)
+        x_nc = x_big[:, ::2, :128]
+        assert not x_nc.flags.row_contiguous
+        w_f = (mx.random.normal((g_cnt, 64, 128)) * 0.05).astype(dt)
+        qw, qs = mx.quantize(w_f, group_size=32, bits=8, mode="mxfp8")
+        mx.eval(x_big, qw, qs)
+        got_nc = ops.dsv41_mxfp8_grouped_proj(x_nc, qw, qs)
+        ref_nc = (
+            mx.quantized_matmul(
+                x_nc, qw, qs, transpose=True, group_size=32, bits=8, mode="mxfp8"
+            )
+            .swapaxes(0, 1)
+            .reshape(6, g_cnt * 64)
+        )
+        mx.eval(got_nc, ref_nc)
+        np.testing.assert_allclose(
+            np.asarray(got_nc.astype(mx.float32)),
+            np.asarray(ref_nc.astype(mx.float32)),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+    # 2. _PagedMoE routes T<=10 through dsv41_router_gate_topk_grouped and T>=11 through split router+group.
+    tiny = _make_tiny_args(with_engram=False)
+    tiny.hidden_size = 64
+    tiny.moe_intermediate_size = 128
+    tiny.n_routed_experts = 8
+    tiny.num_experts_per_tok = 2
+
+    def _make_q_switch(e: int, out_d: int, in_d: int) -> QuantizedSwitchLinear:
+        mod = QuantizedSwitchLinear(
+            in_d, out_d, e, bias=False, group_size=32, bits=4, mode="mxfp4"
+        )
+        w = (mx.random.normal((e, out_d, in_d)) * 0.05).astype(mx.bfloat16)
+        qw, qs = mx.quantize(w, group_size=32, bits=4, mode="mxfp4")
+        mod["weight"], mod["scales"] = qw, qs
+        return mod
+
+    moe = MoE(tiny)
+    moe.experts.switch_mlp.gate_proj = _make_q_switch(8, 128, 64)
+    moe.experts.switch_mlp.up_proj = _make_q_switch(8, 128, 64)
+    moe.experts.switch_mlp.down_proj = _make_q_switch(8, 64, 128)
+    moe.gate.weight = (mx.random.normal(moe.gate.weight.shape) * 0.05).astype(mx.bfloat16)
+    moe.gate.e_score_correction_bias = (
+        mx.random.normal(moe.gate.e_score_correction_bias.shape) * 0.01
+    ).astype(mx.float32)
+    for attr, shape in (
+        ("gate_proj", (128, 64)),
+        ("up_proj", (128, 64)),
+        ("down_proj", (64, 128)),
+    ):
+        getattr(moe.shared_experts, attr).weight = (
+            mx.random.normal(shape) * 0.05
+        ).astype(mx.bfloat16)
+    mx.eval(moe.parameters())
+    paged_moe = _PagedMoE(moe)
+
+    calls: list[tuple[str, int]] = []
+    orig_grouped = ops.dsv41_router_gate_topk_grouped
+    orig_topk = ops.dsv41_router_gate_topk
+    orig_group_ind = ops.dsv41_moe_group_routes_indirect
+
+    def _spy_grouped(flat, *a, **kw):
+        calls.append(("grouped", int(flat.shape[0])))
+        return orig_grouped(flat, *a, **kw)
+
+    def _spy_topk(flat, *a, **kw):
+        calls.append(("topk", int(flat.shape[0])))
+        return orig_topk(flat, *a, **kw)
+
+    def _spy_group_ind(inds, *a, **kw):
+        calls.append(("group_ind", int(inds.shape[0])))
+        return orig_group_ind(inds, *a, **kw)
+
+    monkeypatch.setattr(ops, "dsv41_router_gate_topk_grouped", _spy_grouped)
+    monkeypatch.setattr(ops, "dsv41_router_gate_topk", _spy_topk)
+    monkeypatch.setattr(ops, "dsv41_moe_group_routes_indirect", _spy_group_ind)
+
+    for tok_n in (4, 10, 11, 15):
+        xt = (mx.random.normal((1, tok_n, 64)) * 0.1).astype(mx.bfloat16)
+        yt = paged_moe(xt)
+        ref_t = moe(xt)
+        mx.eval(yt, ref_t)
+        np.testing.assert_allclose(
+            np.asarray(yt.astype(mx.float32)),
+            np.asarray(ref_t.astype(mx.float32)),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+    assert calls == [
+        ("grouped", 4),
+        ("grouped", 10),
+        ("topk", 11),
+        ("group_ind", 11),
+        ("topk", 15),
+        ("group_ind", 15),
+    ]

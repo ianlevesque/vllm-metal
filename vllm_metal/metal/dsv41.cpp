@@ -2028,6 +2028,82 @@ class DSV41StochVerifyPrimitive : public Primitive {
   uint32_t seed_hi_;
 };
 
+class DSV41Mxfp8GroupedProjPrimitive : public Primitive {
+ public:
+  DSV41Mxfp8GroupedProjPrimitive(Stream stream, int bm, int split_k)
+      : Primitive(stream), bm_(bm), split_k_(split_k) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("dsv41_mxfp8_grouped_proj only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    array& out = outputs[0];
+    out.set_data(allocator::malloc(out.nbytes()));
+    const array& x = inputs[0];
+    const array& w = inputs[1];
+    const array& scales = inputs[2];
+    const int g = static_cast<int>(x.shape(0));
+    const int t_toks = static_cast<int>(x.shape(1));
+    const int k_dim = static_cast<int>(x.shape(2));
+    const int n_dim = static_cast<int>(w.shape(1));
+    if (t_toks == 0 || g == 0 || n_dim == 0) {
+      return;
+    }
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    const std::string t_suffix = dsv41_kernel_suffix(x.dtype());
+    const std::string part_name =
+        "dsv41_mxfp8_grouped_proj_part_" + t_suffix + "_bm" + std::to_string(bm_);
+    const std::string red_name = "dsv41_mxfp8_grouped_proj_reduce_" + t_suffix;
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* k_part = d.get_kernel(part_name, lib, part_name, {});
+    auto* k_red = d.get_kernel(red_name, lib, red_name, {});
+
+    auto& enc = metal::get_command_encoder(s);
+    array part = make_dsv41_temp(enc, {split_k_, t_toks, g * n_dim}, float32);
+
+    const int threads = (bm_ / 8) * 2 * 32;
+    const int tz = split_k_ * ((t_toks + bm_ - 1) / bm_);
+    enc.set_compute_pipeline_state(k_part);
+    enc.set_output_array(part, 0);
+    enc.set_input_array(x, 1);
+    enc.set_input_array(w, 2);
+    enc.set_input_array(scales, 3);
+    enc.set_bytes(g, 4);
+    enc.set_bytes(t_toks, 5);
+    enc.set_bytes(n_dim, 6);
+    enc.set_bytes(k_dim, 7);
+    enc.set_bytes(split_k_, 8);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(n_dim / 32, g, tz),
+        MTL::Size::Make(threads, 1, 1));
+
+    const int total_elems = t_toks * g * n_dim;
+    const int total4 = total_elems / 4;
+    enc.set_compute_pipeline_state(k_red);
+    enc.set_output_array(out, 0);
+    enc.set_input_array(part, 1);
+    enc.set_bytes(total_elems, 2);
+    enc.set_bytes(split_k_, 3);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make((total4 + 255) / 256, 1, 1),
+        MTL::Size::Make(256, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41Mxfp8GroupedProj"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41Mxfp8GroupedProjPrimitive*>(&other);
+    return rhs && rhs->bm_ == bm_ && rhs->split_k_ == split_k_;
+  }
+
+ private:
+  int bm_;
+  int split_k_;
+};
+
 }  // namespace
 
 array dsv41_write_window_cache_fn(
@@ -3382,4 +3458,45 @@ std::tuple<array, array, array> dsv41_stoch_verify_fn(
       std::move(prim),
       {std::move(f_in), std::move(dt_in)});
   return {outputs[0], outputs[1], outputs[2]};
+}
+
+array dsv41_mxfp8_grouped_proj_fn(
+    const array& x,
+    const array& w,
+    const array& scales) {
+  if (x.ndim() != 3 || w.ndim() != 3 || scales.ndim() != 3) {
+    throw std::invalid_argument(
+        "dsv41_mxfp8_grouped_proj: expected 3-D tensors [G, T, K], [G, N, K/4], [G, N, K/32]");
+  }
+  dsv41_kernel_suffix(x.dtype());
+  if (w.dtype() != uint32 || scales.dtype() != uint8) {
+    throw std::invalid_argument(
+        "dsv41_mxfp8_grouped_proj: w must be uint32 and scales must be uint8");
+  }
+  const int g = static_cast<int>(x.shape(0));
+  const int t = static_cast<int>(x.shape(1));
+  const int k = static_cast<int>(x.shape(2));
+  const int n = static_cast<int>(w.shape(1));
+  if (g < 1 || n < 32 || (n % 32) != 0 || k < 64 || (k % 64) != 0 ||
+      w.shape(0) != g || scales.shape(0) != g || scales.shape(1) != n ||
+      w.shape(2) * 4 != k || scales.shape(2) * 32 != k) {
+    throw std::invalid_argument(
+        "dsv41_mxfp8_grouped_proj: incompatible shapes or unsupported divisibility (need N%32==0, K%64==0)");
+  }
+  if (t == 0) {
+    return zeros({0, g * n}, x.dtype(), default_stream(Device::gpu));
+  }
+  const int split_k =
+      (k >= 512 && (k % 512) == 0) ? 8
+      : ((k >= 256 && (k % 256) == 0) ? 4
+         : ((k >= 128 && (k % 128) == 0) ? 2 : 1));
+  const int bm = (t <= 8) ? 8 : ((t <= 16) ? 16 : 24);
+  auto s = default_stream(Device::gpu);
+  auto prim = std::make_shared<DSV41Mxfp8GroupedProjPrimitive>(s, bm, split_k);
+  return array(
+      {t, g * n},
+      x.dtype(),
+      std::move(prim),
+      {contiguous_if_needed(x), contiguous_if_needed(w),
+       contiguous_if_needed(scales)});
 }

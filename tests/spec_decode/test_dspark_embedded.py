@@ -3079,3 +3079,112 @@ def test_wave33_max_draft_b2_does_not_cap_b4(monkeypatch: pytest.MonkeyPatch) ->
         assert seen_n_draft == [4, 5, 3]
     finally:
         runtime.release_kv_memory()
+
+
+def test_wave34_greedy_bonus_scale_b4_only_affects_greedy_bs4(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = _make_tiny_args(with_mtp=True)
+    model = Model(args)
+    _init_weights(model, seed=3402)
+    ctrl = SpeculativeDecodeController()
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        draft_sample_method="greedy",
+        rejection_sample_method="block",
+    )
+    stub_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+        model_config=SimpleNamespace(max_model_len=256, dtype="bfloat16"),
+        kv_cache_dtype=mx.bfloat16,
+        _forward_model=model,
+        _spec_decode_controller=ctrl,
+    )
+    monkeypatch.setenv("VLLM_METAL_DSPARK_GREEDY_BONUS_SCALE", "0.0")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_GREEDY_BONUS_SCALE_B4", "0.75")
+    monkeypatch.setenv("VLLM_METAL_DSPARK_STOCH_BONUS_SCALE", "0.55")
+    proposer = DSparkEmbeddedProposer(stub_runner)  # type: ignore[arg-type]
+
+    seen_calls: list[tuple[int, tuple[bool, ...], float, float]] = []
+    seen_probs: list[np.ndarray] = []
+    orig_predict = proposer._estimator.predict
+    orig_select = proposer._select_draft_tokens
+
+    def _spy_predict(feats, *, greedy_mask=None, greedy_bonus_scale=0.0, stoch_bonus_scale=0.0):
+        seen_calls.append(
+            (
+                int(feats.shape[0]),
+                tuple(bool(x) for x in (greedy_mask or ())),
+                float(greedy_bonus_scale),
+                float(stoch_bonus_scale),
+            )
+        )
+        return orig_predict(
+            feats,
+            greedy_mask=greedy_mask,
+            greedy_bonus_scale=greedy_bonus_scale,
+            stoch_bonus_scale=stoch_bonus_scale,
+        )
+
+    def _spy_select(*, req_ids, limits, toks_host, probs_np, feats_np, is_copy, stochastic):
+        seen_probs.append(probs_np.copy())
+        return orig_select(
+            req_ids=req_ids,
+            limits=limits,
+            toks_host=toks_host,
+            probs_np=probs_np,
+            feats_np=feats_np,
+            is_copy=is_copy,
+            stochastic=stochastic,
+        )
+
+    monkeypatch.setattr(proposer._estimator, "predict", _spy_predict)
+    monkeypatch.setattr(proposer, "_select_draft_tokens", _spy_select)
+
+    def _eval_batch(n_reqs: int, temp: float) -> np.ndarray:
+        req_ids = [f"r{i}" for i in range(n_reqs)]
+        states = [
+            _req_state(token_ids=[1, 2, 3], block_ids=((0,),), temperature=temp)
+            for _ in range(n_reqs)
+        ]
+        proposer._finalize_evaluated_proposal(
+            req_ids=req_ids,
+            states=states,
+            limits=[5] * n_reqs,
+            copy_proposals=[None] * n_reqs,
+            copy_rates=[0.0] * n_reqs,
+            toks_host=[[10, 11, 12, 13, 14] for _ in range(n_reqs)],
+            raw_conf_np=np.full((n_reqs, 5), 0.2, dtype=np.float64),
+            margins_np=np.full((n_reqs, 5), 1.5, dtype=np.float64),
+        )
+        return seen_probs[-1]
+
+    p_b1 = _eval_batch(1, 0.0)
+    p_b2 = _eval_batch(2, 0.0)
+    p_b4_greedy = _eval_batch(4, 0.0)
+    p_b4_stoch = _eval_batch(4, 1.0)
+
+    assert seen_calls == [
+        (1, (True,), 0.0, 0.55),
+        (2, (True, True), 0.0, 0.55),
+        (4, (True, True, True, True), 0.75, 0.55),
+        (4, (False, False, False, False), 0.75, 0.55),
+    ]
+    # Greedy BS=1 and BS=2 stay at unbonused probability; Greedy BS=4 gets the 0.75 bonus.
+    np.testing.assert_allclose(p_b2[0], p_b1[0], atol=1e-12, rtol=1e-12)
+    assert np.all(p_b4_greedy[0] > p_b1[0] + 1e-3)
+    # Stochastic BS=4 is unaffected by greedy_bonus_scale_b4 (matches unbonused stoch_bonus_scale=0.55).
+    feats_st = proposer._estimator.build_features(
+        np.full((4, 5), 0.2, dtype=np.float64),
+        np.full((4, 5), 1.5, dtype=np.float64),
+        temperatures=[1.0] * 4,
+    )
+    expected_st = orig_predict(
+        feats_st, greedy_mask=[False] * 4, greedy_bonus_scale=0.0, stoch_bonus_scale=0.55
+    )
+    np.testing.assert_allclose(p_b4_stoch, expected_st, atol=1e-12, rtol=1e-12)

@@ -724,4 +724,8 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("filtered"), nb::arg("draft_tokens"), nb::arg("seed") = 0ULL,
         "Fused excluded-draft logsumexp + SplitMix Gumbel-max stochastic verify.");
 
+  m.def("dsv41_mxfp8_grouped_proj", &dsv41_mxfp8_grouped_proj_fn,
+        nb::arg("x"), nb::arg("w"), nb::arg("scales"),
+        "Split-K MMA grouped MXFP8 projection [G, T, K] @ [G, N, K]^T -> [T, G*N].");
+
 }

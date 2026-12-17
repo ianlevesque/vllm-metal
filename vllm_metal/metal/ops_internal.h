@@ -356,3 +356,8 @@ std::tuple<array, array, array> dsv41_stoch_verify_fn(
     const array& filtered,
     const array& draft_tokens,
     uint64_t seed = 0ULL);
+
+array dsv41_mxfp8_grouped_proj_fn(
+    const array& x,
+    const array& w,
+    const array& scales);
