@@ -1470,7 +1470,7 @@ dsv41_mxfp8_qmv_exact_nax(
     constant int &K [[buffer(6)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
-    ushort lane [[thread_index_in_simdgroup]]) {
+    uint lane [[thread_index_in_simdgroup]]) {
   constexpr int BN = 32;
   constexpr int BK = 64;
   constexpr int BK_PAD = 72;
@@ -1629,19 +1629,19 @@ template [[host_name("dsv41_mxfp8_qmv_exact_nax_wk2_bfloat16_t")]]
 [[kernel]] void dsv41_mxfp8_qmv_exact_nax<bfloat16_t, 2>(
     device bfloat16_t *, const device bfloat16_t *, const device uint32_t *,
     const device uint8_t *, constant int &, constant int &, constant int &,
-    uint3, uint, ushort);
+    uint3, uint, uint);
 template [[host_name("dsv41_mxfp8_qmv_exact_nax_wk4_bfloat16_t")]]
 [[kernel]] void dsv41_mxfp8_qmv_exact_nax<bfloat16_t, 4>(
     device bfloat16_t *, const device bfloat16_t *, const device uint32_t *,
     const device uint8_t *, constant int &, constant int &, constant int &,
-    uint3, uint, ushort);
+    uint3, uint, uint);
 template [[host_name("dsv41_mxfp8_qmv_exact_nax_wk2_half")]]
 [[kernel]] void dsv41_mxfp8_qmv_exact_nax<half, 2>(
     device half *, const device half *, const device uint32_t *,
     const device uint8_t *, constant int &, constant int &, constant int &,
-    uint3, uint, ushort);
+    uint3, uint, uint);
 template [[host_name("dsv41_mxfp8_qmv_exact_nax_wk4_half")]]
 [[kernel]] void dsv41_mxfp8_qmv_exact_nax<half, 4>(
     device half *, const device half *, const device uint32_t *,
     const device uint8_t *, constant int &, constant int &, constant int &,
-    uint3, uint, ushort);
+    uint3, uint, uint);
