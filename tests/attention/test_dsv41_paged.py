@@ -3610,7 +3610,7 @@ def test_wave39_hybrid_bm4_nax_mxfp4_moe() -> None:
 
 def test_wave40_indexer_bm3_fused_select_and_block_table_cache() -> None:
     from vllm_metal.attention.runtime.dsv41 import (
-        FULL_SLOT_BYTES,
+        FULL_ENTRY_BYTES,
         WINDOW_SLOT_BYTES,
         _build_padded_block_table_cached,
     )
@@ -3643,7 +3643,7 @@ def test_wave40_indexer_bm3_fused_select_and_block_table_cache() -> None:
         [bt_np[1, e // entries_per_block] * entries_per_block + (e % entries_per_block) for e in range(max_entries)],
         dtype=np.int32,
     )
-    full_cache = mx.zeros((num_phys_blocks, block_size, FULL_SLOT_BYTES // ratio), dtype=mx.uint8)
+    full_cache = mx.zeros((num_phys_blocks, block_size, FULL_ENTRY_BYTES // ratio), dtype=mx.uint8)
     full_cache = ops.dsv41_write_full_cache(ckv[:max_entries], ik[:max_entries], full_cache, mx.array(slots_r0, dtype=mx.int32))
     full_cache = ops.dsv41_write_full_cache(ckv[max_entries:], ik[max_entries:], full_cache, mx.array(slots_r1, dtype=mx.int32))
     mx.eval(full_cache)
