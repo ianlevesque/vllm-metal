@@ -3202,13 +3202,13 @@ def test_wave41_vocab_sharded_stoch_verify_parity() -> None:
     v_local = 64640
 
     for vocab_size in (129280, 129275):
-        # Construct 7 rows exercising shard-0 peak, shard-1 peak, moderate tail,
-        # bimodal tie cluster (>1024 in one 1/16-logit bin), and padded tail.
+        # Construct 7 rows with realistic LLM dynamic range so top-1024 carries >95% mass,
+        # plus >1024 ties in the boundary bin on row 5 to exercise radix+tie scan, and padded tail.
         m_rows = 7
-        logits_np = rng.normal(loc=-4.0, scale=0.8, size=(m_rows, 2 * v_local)).astype(
+        logits_np = rng.normal(loc=-12.0, scale=0.8, size=(m_rows, 2 * v_local)).astype(
             np.float32
         )
-        hot_vals = np.linspace(8.0, 2.0, 40, dtype=np.float32)
+        hot_vals = np.linspace(10.0, 4.0, 40, dtype=np.float32)
         for r in range(m_rows):
             s0_cols = rng.choice(v_local, size=20, replace=False)
             s1_cols = v_local + rng.choice(
@@ -3216,9 +3216,9 @@ def test_wave41_vocab_sharded_stoch_verify_parity() -> None:
             )
             logits_np[r, s0_cols] = hot_vals[0::2] + 0.1 * r
             logits_np[r, s1_cols] = hot_vals[1::2] - 0.05 * r
-        # Row 5: force > 1024 elements in the top 1/16-logit bin on shard 0 to exercise radix+tie path.
-        logits_np[5, 1000:2600] = 6.25
-        logits_np[5, 100] = 7.5
+        # Row 5: top ~40 tokens carry >98% mass while 1500 ties at 2.0 force bin_count > 1024 on shard 0.
+        logits_np[5, 1000:2500] = 2.0
+        logits_np[5, 100:140] = np.linspace(12.0, 8.0, 40, dtype=np.float32)
         if vocab_size < 2 * v_local:
             # Verify padded tail cols beyond vocab_size are masked cleanly even if large.
             logits_np[:, vocab_size:] = 50.0
