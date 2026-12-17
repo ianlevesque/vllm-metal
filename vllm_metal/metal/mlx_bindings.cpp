@@ -730,6 +730,7 @@ NB_MODULE(_paged_ops, m) {
 
   m.def("dsv41_mxfp8_qmv", &dsv41_mxfp8_qmv_fn,
         nb::arg("x"), nb::arg("w"), nb::arg("scales"), nb::arg("wk") = 4,
+        nb::arg("exact") = false,
         "2-D batched Apple NAX MXFP8 QMV projection x[..., K] @ w[N, K]^T -> x[..., N].");
 
   m.def("dsv41_mxfp8_swiglu_qmv", &dsv41_mxfp8_swiglu_qmv_fn,

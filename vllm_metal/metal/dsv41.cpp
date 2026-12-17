@@ -2140,8 +2140,8 @@ class DSV41Mxfp8GroupedProjPrimitive : public Primitive {
 
 class DSV41Mxfp8QmvNaxPrimitive : public Primitive {
  public:
-  DSV41Mxfp8QmvNaxPrimitive(Stream stream, int wk)
-      : Primitive(stream), wk_(wk) {}
+  DSV41Mxfp8QmvNaxPrimitive(Stream stream, int wk, bool exact)
+      : Primitive(stream), wk_(wk), exact_(exact) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("dsv41_mxfp8_qmv only supports GPU");
@@ -2164,8 +2164,10 @@ class DSV41Mxfp8QmvNaxPrimitive : public Primitive {
 
     auto s = stream();
     auto& d = metal::device(s.device);
-    const std::string kname = "dsv41_mxfp8_qmv_nax_wk" + std::to_string(wk_) +
-        "_" + dsv41_kernel_suffix(x.dtype());
+    const std::string kname =
+        std::string(
+            exact_ ? "dsv41_mxfp8_qmv_exact_nax_wk" : "dsv41_mxfp8_qmv_nax_wk") +
+        std::to_string(wk_) + "_" + dsv41_kernel_suffix(x.dtype());
     auto* lib = d.get_library("paged_attention_nax_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
 
@@ -2187,11 +2189,12 @@ class DSV41Mxfp8QmvNaxPrimitive : public Primitive {
 
   bool is_equivalent(const Primitive& other) const override {
     auto* rhs = dynamic_cast<const DSV41Mxfp8QmvNaxPrimitive*>(&other);
-    return rhs && rhs->wk_ == wk_;
+    return rhs && rhs->wk_ == wk_ && rhs->exact_ == exact_;
   }
 
  private:
   int wk_;
+  bool exact_;
 };
 
 class DSV41Mxfp8SwigluQmvNaxPrimitive : public Primitive {
@@ -3655,7 +3658,8 @@ array dsv41_mxfp8_qmv_fn(
     const array& x,
     const array& w,
     const array& scales,
-    int wk) {
+    int wk,
+    bool exact) {
   if (x.ndim() < 2 || w.ndim() != 2 || scales.ndim() != 2) {
     throw std::invalid_argument(
         "dsv41_mxfp8_qmv: expected x[..., K], w[N, K/4], scales[N, K/32]");
@@ -3665,16 +3669,22 @@ array dsv41_mxfp8_qmv_fn(
     throw std::invalid_argument(
         "dsv41_mxfp8_qmv: w must be uint32 and scales must be uint8");
   }
-  if (wk != 4 && wk != 8) {
+  if (exact) {
+    if (wk != 2 && wk != 4) {
+      throw std::invalid_argument(
+          "dsv41_mxfp8_qmv(exact=True): wk must be 2 or 4");
+    }
+  } else if (wk != 4 && wk != 8) {
     throw std::invalid_argument("dsv41_mxfp8_qmv: wk must be 4 or 8");
   }
   const int k = static_cast<int>(x.shape(-1));
   const int n = static_cast<int>(w.shape(0));
-  if (k < 128 || (k % 128) != 0 || n < 32 || (n % 32) != 0 ||
+  const int k_align = exact ? (wk * 64) : 128;
+  if (k < k_align || (k % k_align) != 0 || n < 32 || (n % 32) != 0 ||
       w.shape(1) * 4 != k || scales.shape(0) != n ||
       scales.shape(1) * 32 != k) {
     throw std::invalid_argument(
-        "dsv41_mxfp8_qmv: incompatible shapes or unsupported divisibility (need N%32==0, K%128==0)");
+        "dsv41_mxfp8_qmv: incompatible shapes or unsupported divisibility");
   }
   Shape out_shape = x.shape();
   out_shape.back() = n;
@@ -3684,7 +3694,7 @@ array dsv41_mxfp8_qmv_fn(
     return zeros(out_shape, x.dtype(), s);
   }
   if (nax_lib_ready_ && nax_enabled_) {
-    auto prim = std::make_shared<DSV41Mxfp8QmvNaxPrimitive>(s, wk);
+    auto prim = std::make_shared<DSV41Mxfp8QmvNaxPrimitive>(s, wk, exact);
     return array(
         std::move(out_shape),
         x.dtype(),

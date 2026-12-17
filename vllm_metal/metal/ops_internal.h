@@ -365,7 +365,8 @@ array dsv41_mxfp8_qmv_fn(
     const array& x,
     const array& w,
     const array& scales,
-    int wk = 4);
+    int wk = 4,
+    bool exact = false);
 array dsv41_mxfp8_swiglu_qmv_fn(
     const array& x,
     const array& w,
