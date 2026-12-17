@@ -3299,7 +3299,7 @@ def test_wave37_nax_qmv_2d_and_fused_swiglu() -> None:
         w_f = (mx.random.normal((n_dim, k_dim)) * 0.05).astype(dt)
         w_q, s_q = mx.quantize(w_f, group_size=32, bits=8, mode="mxfp8")
         mx.eval(w_q, s_q)
-        for m_rows in (0, 1, 5, 7, 14, 16, 17, 20):
+        for m_rows in (0, 1, 5, 7, 14, 16, 17, 20, 24, 30, 32, 35):
             x_2d = (mx.random.normal((m_rows, k_dim)) * 0.2).astype(dt)
             x_3d = x_2d[None, :, :]
             mx.eval(x_2d, x_3d)
@@ -3358,7 +3358,7 @@ def test_wave37_nax_qmv_2d_and_fused_swiglu() -> None:
         w_f = (mx.random.normal((2 * h_dim, k_dim)) * 0.05).astype(dt)
         w_gu, s_gu = mx.quantize(w_f, group_size=32, bits=8, mode="mxfp8")
         mx.eval(w_gu, s_gu)
-        for m_rows in (0, 1, 4, 7, 14, 17, 20):
+        for m_rows in (0, 1, 4, 7, 14, 17, 20, 24, 30, 32, 35):
             x = (mx.random.normal((m_rows, k_dim)) * 0.25).astype(dt)
             mx.eval(x)
             for lim in (7.0, 0.0):

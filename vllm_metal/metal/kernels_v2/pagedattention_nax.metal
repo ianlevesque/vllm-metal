@@ -1282,6 +1282,228 @@ template [[host_name("dsv41_mxfp8_qmv_nax_wk8_half")]]
     const device uint8_t *, constant int &, constant int &, constant int &,
     uint3, uint);
 
+template <typename T, int WK>
+[[kernel, max_total_threads_per_threadgroup(WK * 32)]] void
+dsv41_mxfp8_qmv_bm32_nax(
+    device T *out [[buffer(0)]],
+    const device T *x [[buffer(1)]],
+    const device uint32_t *w [[buffer(2)]],
+    const device uint8_t *scales [[buffer(3)]],
+    constant int &M [[buffer(4)]],
+    constant int &N [[buffer(5)]],
+    constant int &K [[buffer(6)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+  constexpr int BN = 32;
+  constexpr int BK = 128;
+
+  const int y_col = int(tg_pos.x) * BN;
+  const int y_row = int(tg_pos.y) * 32;
+  if (y_row >= M || y_col >= N) {
+    return;
+  }
+
+  const short2 coord = nax_coord();
+  const short fm = coord.y;
+  const int k_lane = 8 * int(coord.x);
+  const int row_bytes = K;
+  const int row_scales = K >> 5;
+
+  const int tile_rows = min(32, M - y_row);
+  const bool x_rows00 = int(fm) < tile_rows;
+  const bool x_rows01 = (int(fm) + 8) < tile_rows;
+  const bool x_rows10 = (int(fm) + 16) < tile_rows;
+  const bool x_rows11 = (int(fm) + 24) < tile_rows;
+
+  const device uint8_t *wl = reinterpret_cast<const device uint8_t *>(w) +
+      int64_t(y_col + int(fm)) * row_bytes + k_lane;
+  const device uint8_t *sl =
+      scales + int64_t(y_col + int(fm)) * row_scales + (k_lane >> 5);
+  const device T *xl = x + int64_t(y_row + int(fm)) * K + k_lane;
+
+  nax_frag8<float> D00 = nax_frag8<float>(0.0f);
+  nax_frag8<float> D01 = nax_frag8<float>(0.0f);
+  nax_frag8<float> D10 = nax_frag8<float>(0.0f);
+  nax_frag8<float> D11 = nax_frag8<float>(0.0f);
+
+  for (int k = int(simd_gid) * BK; k < K; k += WK * BK) {
+    vec<T, 8> xs0[2][4];
+    vec<T, 8> xs1[2][4];
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 4; ++i) {
+      xs0[0][i] = x_rows00
+          ? *reinterpret_cast<const device vec<T, 8> *>(xl + k + 8 * i)
+          : vec<T, 8>(T(0.0f));
+      xs0[1][i] = x_rows01
+          ? *reinterpret_cast<const device vec<T, 8> *>(
+                xl + 8 * int64_t(K) + k + 8 * i)
+          : vec<T, 8>(T(0.0f));
+      xs1[0][i] = x_rows10
+          ? *reinterpret_cast<const device vec<T, 8> *>(
+                xl + 16 * int64_t(K) + k + 8 * i)
+          : vec<T, 8>(T(0.0f));
+      xs1[1][i] = x_rows11
+          ? *reinterpret_cast<const device vec<T, 8> *>(
+                xl + 24 * int64_t(K) + k + 8 * i)
+          : vec<T, 8>(T(0.0f));
+    }
+
+    uint4 ws[2][2][2];
+    float fs[2][2];
+#pragma clang loop unroll(full)
+    for (short t = 0; t < 2; ++t) {
+#pragma clang loop unroll(full)
+      for (short r = 0; r < 2; ++r) {
+        const int row = 16 * t + 8 * r;
+        const device uint8_t *wt = wl + row * int64_t(row_bytes) + k;
+        const device uint8_t *st = sl + row * int64_t(row_scales) + (k >> 5);
+        ws[t][r][0] = *reinterpret_cast<const device uint4 *>(wt);
+        ws[t][r][1] = *reinterpret_cast<const device uint4 *>(wt + 16);
+        fs[t][r] = dsv41_nax_e8m0_scale_256(*st);
+      }
+    }
+
+#pragma clang loop unroll(full)
+    for (short f = 0; f < 8; ++f) {
+      nax_frag8<T> a0;
+      nax_frag8<T> a1;
+#pragma clang loop unroll(full)
+      for (short r = 0; r < 2; ++r) {
+#pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+          a0[4 * r + j] = xs0[r][f / 2][4 * (f % 2) + j];
+          a1[4 * r + j] = xs1[r][f / 2][4 * (f % 2) + j];
+        }
+      }
+      nax_frag8<bfloat16_t> b0;
+      nax_frag8<bfloat16_t> b1;
+#pragma clang loop unroll(full)
+      for (short r = 0; r < 2; ++r) {
+        const uint q0 = ws[0][r][f / 4][f % 4];
+        const uint q1 = ws[1][r][f / 4][f % 4];
+        const vec<bfloat16_t, 4> v0 =
+            dsv41_nax_dequant_mxfp8_x4(q0, fs[0][r]);
+        const vec<bfloat16_t, 4> v1 =
+            dsv41_nax_dequant_mxfp8_x4(q1, fs[1][r]);
+#pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+          b0[4 * r + j] = v0[j];
+          b1[4 * r + j] = v1[j];
+        }
+      }
+      nax_mma<float, T, bfloat16_t, true>(D00, D01, a0, b0, b1);
+      nax_mma<float, T, bfloat16_t, true>(D10, D11, a1, b0, b1);
+    }
+  }
+
+  alignas(16) threadgroup float Ps[(WK - 1) * 32 * BN];
+  if (simd_gid > 0u) {
+    threadgroup float *pdst =
+        Ps + (simd_gid - 1u) * (32 * BN) + int(fm) * BN + int(coord.x);
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+      *reinterpret_cast<threadgroup float4 *>(pdst + i * (8 * BN)) =
+          float4(D00[i * 4 + 0], D00[i * 4 + 1], D00[i * 4 + 2], D00[i * 4 + 3]);
+      *reinterpret_cast<threadgroup float4 *>(pdst + i * (8 * BN) + 16) =
+          float4(D01[i * 4 + 0], D01[i * 4 + 1], D01[i * 4 + 2], D01[i * 4 + 3]);
+      *reinterpret_cast<threadgroup float4 *>(pdst + (i + 2) * (8 * BN)) =
+          float4(D10[i * 4 + 0], D10[i * 4 + 1], D10[i * 4 + 2], D10[i * 4 + 3]);
+      *reinterpret_cast<threadgroup float4 *>(pdst + (i + 2) * (8 * BN) + 16) =
+          float4(D11[i * 4 + 0], D11[i * 4 + 1], D11[i * 4 + 2], D11[i * 4 + 3]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid > 0u) {
+    return;
+  }
+#pragma clang loop unroll(full)
+  for (int s = 0; s < WK - 1; ++s) {
+    const threadgroup float *psrc =
+        Ps + s * (32 * BN) + int(fm) * BN + int(coord.x);
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+      const float4 p00 =
+          *reinterpret_cast<const threadgroup float4 *>(psrc + i * (8 * BN));
+      const float4 p01 =
+          *reinterpret_cast<const threadgroup float4 *>(psrc + i * (8 * BN) + 16);
+      const float4 p10 = *reinterpret_cast<const threadgroup float4 *>(
+          psrc + (i + 2) * (8 * BN));
+      const float4 p11 = *reinterpret_cast<const threadgroup float4 *>(
+          psrc + (i + 2) * (8 * BN) + 16);
+      D00[i * 4 + 0] += p00.x;
+      D00[i * 4 + 1] += p00.y;
+      D00[i * 4 + 2] += p00.z;
+      D00[i * 4 + 3] += p00.w;
+      D01[i * 4 + 0] += p01.x;
+      D01[i * 4 + 1] += p01.y;
+      D01[i * 4 + 2] += p01.z;
+      D01[i * 4 + 3] += p01.w;
+      D10[i * 4 + 0] += p10.x;
+      D10[i * 4 + 1] += p10.y;
+      D10[i * 4 + 2] += p10.z;
+      D10[i * 4 + 3] += p10.w;
+      D11[i * 4 + 0] += p11.x;
+      D11[i * 4 + 1] += p11.y;
+      D11[i * 4 + 2] += p11.z;
+      D11[i * 4 + 3] += p11.w;
+    }
+  }
+
+  device T *out_base = out + int64_t(y_row) * N + y_col;
+#pragma clang loop unroll(full)
+  for (short i = 0; i < 2; ++i) {
+    const int rr0 = int(fm) + i * 8;
+    if (rr0 < tile_rows) {
+      device T *row_p = out_base + int64_t(rr0) * N + int(coord.x);
+      *reinterpret_cast<device vec<T, 4> *>(row_p) = vec<T, 4>(
+          static_cast<T>(D00[i * 4 + 0]),
+          static_cast<T>(D00[i * 4 + 1]),
+          static_cast<T>(D00[i * 4 + 2]),
+          static_cast<T>(D00[i * 4 + 3]));
+      *reinterpret_cast<device vec<T, 4> *>(row_p + 16) = vec<T, 4>(
+          static_cast<T>(D01[i * 4 + 0]),
+          static_cast<T>(D01[i * 4 + 1]),
+          static_cast<T>(D01[i * 4 + 2]),
+          static_cast<T>(D01[i * 4 + 3]));
+    }
+    const int rr1 = int(fm) + (i + 2) * 8;
+    if (rr1 < tile_rows) {
+      device T *row_p = out_base + int64_t(rr1) * N + int(coord.x);
+      *reinterpret_cast<device vec<T, 4> *>(row_p) = vec<T, 4>(
+          static_cast<T>(D10[i * 4 + 0]),
+          static_cast<T>(D10[i * 4 + 1]),
+          static_cast<T>(D10[i * 4 + 2]),
+          static_cast<T>(D10[i * 4 + 3]));
+      *reinterpret_cast<device vec<T, 4> *>(row_p + 16) = vec<T, 4>(
+          static_cast<T>(D11[i * 4 + 0]),
+          static_cast<T>(D11[i * 4 + 1]),
+          static_cast<T>(D11[i * 4 + 2]),
+          static_cast<T>(D11[i * 4 + 3]));
+    }
+  }
+}
+
+template [[host_name("dsv41_mxfp8_qmv_bm32_nax_wk4_bfloat16_t")]]
+[[kernel]] void dsv41_mxfp8_qmv_bm32_nax<bfloat16_t, 4>(
+    device bfloat16_t *, const device bfloat16_t *, const device uint32_t *,
+    const device uint8_t *, constant int &, constant int &, constant int &,
+    uint3, uint);
+template [[host_name("dsv41_mxfp8_qmv_bm32_nax_wk8_bfloat16_t")]]
+[[kernel]] void dsv41_mxfp8_qmv_bm32_nax<bfloat16_t, 8>(
+    device bfloat16_t *, const device bfloat16_t *, const device uint32_t *,
+    const device uint8_t *, constant int &, constant int &, constant int &,
+    uint3, uint);
+template [[host_name("dsv41_mxfp8_qmv_bm32_nax_wk4_half")]]
+[[kernel]] void dsv41_mxfp8_qmv_bm32_nax<half, 4>(
+    device half *, const device half *, const device uint32_t *,
+    const device uint8_t *, constant int &, constant int &, constant int &,
+    uint3, uint);
+template [[host_name("dsv41_mxfp8_qmv_bm32_nax_wk8_half")]]
+[[kernel]] void dsv41_mxfp8_qmv_bm32_nax<half, 8>(
+    device half *, const device half *, const device uint32_t *,
+    const device uint8_t *, constant int &, constant int &, constant int &,
+    uint3, uint);
+
 template <typename T>
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 dsv41_mxfp8_swiglu_qmv_nax(
@@ -1452,6 +1674,232 @@ template [[host_name("dsv41_mxfp8_swiglu_qmv_nax_bfloat16_t")]]
     constant float &, uint3, uint);
 template [[host_name("dsv41_mxfp8_swiglu_qmv_nax_half")]]
 [[kernel]] void dsv41_mxfp8_swiglu_qmv_nax<half>(
+    device half *, const device half *, const device uint32_t *,
+    const device uint8_t *, constant int &, constant int &, constant int &,
+    constant float &, uint3, uint);
+
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+dsv41_mxfp8_swiglu_qmv_bm32_nax(
+    device T *out [[buffer(0)]],
+    const device T *x [[buffer(1)]],
+    const device uint32_t *w [[buffer(2)]],
+    const device uint8_t *scales [[buffer(3)]],
+    constant int &M [[buffer(4)]],
+    constant int &H [[buffer(5)]],
+    constant int &K [[buffer(6)]],
+    constant float &limit [[buffer(7)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+  constexpr int WK = 8;
+  constexpr int BK = 128;
+
+  const int y_col = int(tg_pos.x) * 16;
+  const int y_row = int(tg_pos.y) * 32;
+  if (y_row >= M || y_col >= H) {
+    return;
+  }
+
+  const short2 coord = nax_coord();
+  const short fm = coord.y;
+  const int k_lane = 8 * int(coord.x);
+  const int row_bytes = K;
+  const int row_scales = K >> 5;
+
+  const int tile_rows = min(32, M - y_row);
+  const bool x_rows00 = int(fm) < tile_rows;
+  const bool x_rows01 = (int(fm) + 8) < tile_rows;
+  const bool x_rows10 = (int(fm) + 16) < tile_rows;
+  const bool x_rows11 = (int(fm) + 24) < tile_rows;
+
+  const device uint8_t *wg = reinterpret_cast<const device uint8_t *>(w) +
+      int64_t(y_col + int(fm)) * row_bytes + k_lane;
+  const device uint8_t *sg =
+      scales + int64_t(y_col + int(fm)) * row_scales + (k_lane >> 5);
+  const device uint8_t *wu = reinterpret_cast<const device uint8_t *>(w) +
+      int64_t(H + y_col + int(fm)) * row_bytes + k_lane;
+  const device uint8_t *su =
+      scales + int64_t(H + y_col + int(fm)) * row_scales + (k_lane >> 5);
+  const device T *xl = x + int64_t(y_row + int(fm)) * K + k_lane;
+
+  nax_frag8<float> Dg0 = nax_frag8<float>(0.0f);
+  nax_frag8<float> Du0 = nax_frag8<float>(0.0f);
+  nax_frag8<float> Dg1 = nax_frag8<float>(0.0f);
+  nax_frag8<float> Du1 = nax_frag8<float>(0.0f);
+
+  for (int k = int(simd_gid) * BK; k < K; k += WK * BK) {
+    vec<T, 8> xs0[2][4];
+    vec<T, 8> xs1[2][4];
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 4; ++i) {
+      xs0[0][i] = x_rows00
+          ? *reinterpret_cast<const device vec<T, 8> *>(xl + k + 8 * i)
+          : vec<T, 8>(T(0.0f));
+      xs0[1][i] = x_rows01
+          ? *reinterpret_cast<const device vec<T, 8> *>(
+                xl + 8 * int64_t(K) + k + 8 * i)
+          : vec<T, 8>(T(0.0f));
+      xs1[0][i] = x_rows10
+          ? *reinterpret_cast<const device vec<T, 8> *>(
+                xl + 16 * int64_t(K) + k + 8 * i)
+          : vec<T, 8>(T(0.0f));
+      xs1[1][i] = x_rows11
+          ? *reinterpret_cast<const device vec<T, 8> *>(
+                xl + 24 * int64_t(K) + k + 8 * i)
+          : vec<T, 8>(T(0.0f));
+    }
+
+    uint4 wgs[2][2];
+    uint4 wus[2][2];
+    float fgs[2];
+    float fus[2];
+#pragma clang loop unroll(full)
+    for (short r = 0; r < 2; ++r) {
+      const int row = 8 * r;
+      const device uint8_t *wgt = wg + row * int64_t(row_bytes) + k;
+      const device uint8_t *sgt = sg + row * int64_t(row_scales) + (k >> 5);
+      const device uint8_t *wut = wu + row * int64_t(row_bytes) + k;
+      const device uint8_t *sut = su + row * int64_t(row_scales) + (k >> 5);
+      wgs[r][0] = *reinterpret_cast<const device uint4 *>(wgt);
+      wgs[r][1] = *reinterpret_cast<const device uint4 *>(wgt + 16);
+      fgs[r] = dsv41_nax_e8m0_scale_256(*sgt);
+      wus[r][0] = *reinterpret_cast<const device uint4 *>(wut);
+      wus[r][1] = *reinterpret_cast<const device uint4 *>(wut + 16);
+      fus[r] = dsv41_nax_e8m0_scale_256(*sut);
+    }
+
+#pragma clang loop unroll(full)
+    for (short f = 0; f < 8; ++f) {
+      nax_frag8<T> a0;
+      nax_frag8<T> a1;
+      nax_frag8<bfloat16_t> bg;
+      nax_frag8<bfloat16_t> bu;
+#pragma clang loop unroll(full)
+      for (short r = 0; r < 2; ++r) {
+#pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+          a0[4 * r + j] = xs0[r][f / 2][4 * (f % 2) + j];
+          a1[4 * r + j] = xs1[r][f / 2][4 * (f % 2) + j];
+        }
+        const vec<bfloat16_t, 4> vg =
+            dsv41_nax_dequant_mxfp8_x4(wgs[r][f / 4][f % 4], fgs[r]);
+        const vec<bfloat16_t, 4> vu =
+            dsv41_nax_dequant_mxfp8_x4(wus[r][f / 4][f % 4], fus[r]);
+#pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+          bg[4 * r + j] = vg[j];
+          bu[4 * r + j] = vu[j];
+        }
+      }
+      nax_mma<float, T, bfloat16_t, true>(Dg0, Du0, a0, bg, bu);
+      nax_mma<float, T, bfloat16_t, true>(Dg1, Du1, a1, bg, bu);
+    }
+  }
+
+  alignas(16) threadgroup float Ps[(WK - 1) * 32 * 32];
+  if (simd_gid > 0u) {
+    threadgroup float *pdst =
+        Ps + (simd_gid - 1u) * (32 * 32) + int(fm) * 32 + int(coord.x);
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+      *reinterpret_cast<threadgroup float4 *>(pdst + i * 256) =
+          float4(Dg0[i * 4 + 0], Dg0[i * 4 + 1], Dg0[i * 4 + 2], Dg0[i * 4 + 3]);
+      *reinterpret_cast<threadgroup float4 *>(pdst + i * 256 + 16) =
+          float4(Du0[i * 4 + 0], Du0[i * 4 + 1], Du0[i * 4 + 2], Du0[i * 4 + 3]);
+      *reinterpret_cast<threadgroup float4 *>(pdst + (i + 2) * 256) =
+          float4(Dg1[i * 4 + 0], Dg1[i * 4 + 1], Dg1[i * 4 + 2], Dg1[i * 4 + 3]);
+      *reinterpret_cast<threadgroup float4 *>(pdst + (i + 2) * 256 + 16) =
+          float4(Du1[i * 4 + 0], Du1[i * 4 + 1], Du1[i * 4 + 2], Du1[i * 4 + 3]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid > 0u) {
+    return;
+  }
+#pragma clang loop unroll(full)
+  for (int s = 0; s < WK - 1; ++s) {
+    const threadgroup float *psrc =
+        Ps + s * (32 * 32) + int(fm) * 32 + int(coord.x);
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+      const float4 pg0 =
+          *reinterpret_cast<const threadgroup float4 *>(psrc + i * 256);
+      const float4 pu0 =
+          *reinterpret_cast<const threadgroup float4 *>(psrc + i * 256 + 16);
+      const float4 pg1 =
+          *reinterpret_cast<const threadgroup float4 *>(psrc + (i + 2) * 256);
+      const float4 pu1 = *reinterpret_cast<const threadgroup float4 *>(
+          psrc + (i + 2) * 256 + 16);
+      Dg0[i * 4 + 0] += pg0.x;
+      Dg0[i * 4 + 1] += pg0.y;
+      Dg0[i * 4 + 2] += pg0.z;
+      Dg0[i * 4 + 3] += pg0.w;
+      Du0[i * 4 + 0] += pu0.x;
+      Du0[i * 4 + 1] += pu0.y;
+      Du0[i * 4 + 2] += pu0.z;
+      Du0[i * 4 + 3] += pu0.w;
+      Dg1[i * 4 + 0] += pg1.x;
+      Dg1[i * 4 + 1] += pg1.y;
+      Dg1[i * 4 + 2] += pg1.z;
+      Dg1[i * 4 + 3] += pg1.w;
+      Du1[i * 4 + 0] += pu1.x;
+      Du1[i * 4 + 1] += pu1.y;
+      Du1[i * 4 + 2] += pu1.z;
+      Du1[i * 4 + 3] += pu1.w;
+    }
+  }
+
+  device T *out_base = out + int64_t(y_row) * H + y_col;
+#pragma clang loop unroll(full)
+  for (short i = 0; i < 2; ++i) {
+    const int rr0 = int(fm) + i * 8;
+    if (rr0 < tile_rows) {
+      vec<T, 4> res;
+#pragma clang loop unroll(full)
+      for (short j = 0; j < 4; ++j) {
+        float gv = float(static_cast<T>(Dg0[i * 4 + j]));
+        float uv = float(static_cast<T>(Du0[i * 4 + j]));
+        if (limit > 0.0f) {
+          gv = min(gv, limit);
+          uv = clamp(uv, -limit, limit);
+        }
+        const float sig = (gv >= 0.0f)
+            ? (1.0f / (1.0f + metal::exp(-gv)))
+            : (metal::exp(gv) / (1.0f + metal::exp(gv)));
+        res[j] = static_cast<T>((gv * sig) * uv);
+      }
+      *reinterpret_cast<device vec<T, 4> *>(
+          out_base + int64_t(rr0) * H + int(coord.x)) = res;
+    }
+    const int rr1 = int(fm) + (i + 2) * 8;
+    if (rr1 < tile_rows) {
+      vec<T, 4> res;
+#pragma clang loop unroll(full)
+      for (short j = 0; j < 4; ++j) {
+        float gv = float(static_cast<T>(Dg1[i * 4 + j]));
+        float uv = float(static_cast<T>(Du1[i * 4 + j]));
+        if (limit > 0.0f) {
+          gv = min(gv, limit);
+          uv = clamp(uv, -limit, limit);
+        }
+        const float sig = (gv >= 0.0f)
+            ? (1.0f / (1.0f + metal::exp(-gv)))
+            : (metal::exp(gv) / (1.0f + metal::exp(gv)));
+        res[j] = static_cast<T>((gv * sig) * uv);
+      }
+      *reinterpret_cast<device vec<T, 4> *>(
+          out_base + int64_t(rr1) * H + int(coord.x)) = res;
+    }
+  }
+}
+
+template [[host_name("dsv41_mxfp8_swiglu_qmv_bm32_nax_bfloat16_t")]]
+[[kernel]] void dsv41_mxfp8_swiglu_qmv_bm32_nax<bfloat16_t>(
+    device bfloat16_t *, const device bfloat16_t *, const device uint32_t *,
+    const device uint8_t *, constant int &, constant int &, constant int &,
+    constant float &, uint3, uint);
+template [[host_name("dsv41_mxfp8_swiglu_qmv_bm32_nax_half")]]
+[[kernel]] void dsv41_mxfp8_swiglu_qmv_bm32_nax<half>(
     device half *, const device half *, const device uint32_t *,
     const device uint8_t *, constant int &, constant int &, constant int &,
     constant float &, uint3, uint);

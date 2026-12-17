@@ -2164,9 +2164,12 @@ class DSV41Mxfp8QmvNaxPrimitive : public Primitive {
 
     auto s = stream();
     auto& d = metal::device(s.device);
+    const int bm = (!exact_ && m_rows > 16) ? 32 : 16;
     const std::string kname =
         std::string(
-            exact_ ? "dsv41_mxfp8_qmv_exact_nax_wk" : "dsv41_mxfp8_qmv_nax_wk") +
+            exact_ ? "dsv41_mxfp8_qmv_exact_nax_wk"
+                   : (bm == 32 ? "dsv41_mxfp8_qmv_bm32_nax_wk"
+                               : "dsv41_mxfp8_qmv_nax_wk")) +
         std::to_string(wk_) + "_" + dsv41_kernel_suffix(x.dtype());
     auto* lib = d.get_library("paged_attention_nax_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
@@ -2181,7 +2184,7 @@ class DSV41Mxfp8QmvNaxPrimitive : public Primitive {
     enc.set_bytes(n_dim, 5);
     enc.set_bytes(k_dim, 6);
     enc.dispatch_threadgroups(
-        MTL::Size::Make(n_dim / 32, (m_rows + 15) / 16, 1),
+        MTL::Size::Make(n_dim / 32, (m_rows + bm - 1) / bm, 1),
         MTL::Size::Make(wk_ * 32, 1, 1));
   }
 
@@ -2223,10 +2226,13 @@ class DSV41Mxfp8SwigluQmvNaxPrimitive : public Primitive {
 
     auto s = stream();
     auto& d = metal::device(s.device);
+    const int bm = (!exact_ && m_rows > 16) ? 32 : 16;
     const std::string kname = exact_
         ? ("dsv41_mxfp8_swiglu_qmv_exact_nax_wk" + std::to_string(wk_) + "_" +
            dsv41_kernel_suffix(x.dtype()))
-        : ("dsv41_mxfp8_swiglu_qmv_nax_" + dsv41_kernel_suffix(x.dtype()));
+        : (std::string(bm == 32 ? "dsv41_mxfp8_swiglu_qmv_bm32_nax_"
+                                : "dsv41_mxfp8_swiglu_qmv_nax_") +
+           dsv41_kernel_suffix(x.dtype()));
     auto* lib = d.get_library("paged_attention_nax_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
 
@@ -2242,7 +2248,7 @@ class DSV41Mxfp8SwigluQmvNaxPrimitive : public Primitive {
     enc.set_bytes(limit_, 7);
     const int tg_threads = exact_ ? (wk_ * 32) : 256;
     enc.dispatch_threadgroups(
-        MTL::Size::Make(h_dim / 16, (m_rows + 15) / 16, 1),
+        MTL::Size::Make(h_dim / 16, (m_rows + bm - 1) / bm, 1),
         MTL::Size::Make(tg_threads, 1, 1));
   }
 

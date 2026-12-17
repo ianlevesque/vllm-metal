@@ -704,7 +704,7 @@ class DSparkEmbeddedProposer:
         self.fp8_draft_lm_head = (
             os.environ.get("VLLM_METAL_DSPARK_FP8_LM_HEAD", "1") != "0"
         )
-        self._draft_lm_fp8_cache: tuple[int, mx.array, mx.array] | None = None
+        self._draft_lm_fp8_cache: tuple[int, mx.array, mx.array, bool] | None = None
         self.online_irls = (
             os.environ.get("VLLM_METAL_DSPARK_ONLINE_IRLS", "0") == "1"
         )
@@ -1997,7 +1997,7 @@ class DSparkEmbeddedProposer:
                 x_2d = x.reshape(b_toks, -1)
                 if (
                     fqk_nax_ok
-                    and 9 <= b_toks <= 10
+                    and 5 <= b_toks <= 32
                     and x_2d.dtype in (mx.bfloat16, mx.float16)
                 ):
                     qkv = ops.dsv41_mxfp8_qmv(
@@ -2022,7 +2022,7 @@ class DSparkEmbeddedProposer:
             q_res = q_a_norm(q_raw)
             if (
                 qb_nax_ok
-                and 5 <= b_toks <= 10
+                and 5 <= b_toks <= 32
                 and q_res.dtype in (mx.bfloat16, mx.float16)
             ):
                 q_flat = ops.dsv41_mxfp8_qmv(
@@ -2113,18 +2113,10 @@ class DSparkEmbeddedProposer:
             ob_in = out_g.reshape(b, block_size, -1)
             if (
                 ob_nax_ok
-                and 5 <= b_toks <= 10
+                and 5 <= b_toks <= 32
                 and ob_in.dtype in (mx.bfloat16, mx.float16)
             ):
                 h = ops.dsv41_mxfp8_qmv(ob_in, o_b_proj.weight, o_b_proj.scales, 4, False)
-            elif (
-                ob_exact_wk in (2, 4)
-                and 11 <= b_toks <= 32
-                and ob_in.dtype in (mx.bfloat16, mx.float16)
-            ):
-                h = ops.dsv41_mxfp8_qmv(
-                    ob_in, o_b_proj.weight, o_b_proj.scales, ob_exact_wk, True
-                )
             else:
                 h = o_b_proj(ob_in)
             if is_sharded:
@@ -2200,17 +2192,28 @@ class DSparkEmbeddedProposer:
             if cache is None or cache[0] != wid:
                 wq, ws = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")
                 mx.eval(wq, ws)
-                cache = (wid, wq, ws)
+                nax_ok = (int(wq.shape[0]) % 32) == 0 and ((int(wq.shape[1]) * 4) % 128) == 0
+                cache = (wid, wq, ws, nax_ok)
                 self._draft_lm_fp8_cache = cache
-            out = mx.quantized_matmul(
-                x_2d,
-                cache[1],
-                cache[2],
-                transpose=True,
-                group_size=32,
-                bits=8,
-                mode="mxfp8",
-            )
+            m_rows = int(x_2d.shape[0])
+            ops = get_ops()
+            if (
+                cache[3]
+                and 4 <= m_rows <= 32
+                and x_2d.dtype in (mx.bfloat16, mx.float16)
+                and _dsv41_nax_qmv_enabled(ops)
+            ):
+                out = ops.dsv41_mxfp8_qmv(x_2d, cache[1], cache[2], 4, False)
+            else:
+                out = mx.quantized_matmul(
+                    x_2d,
+                    cache[1],
+                    cache[2],
+                    transpose=True,
+                    group_size=32,
+                    bits=8,
+                    mode="mxfp8",
+                )
             return out if out.dtype == x_2d.dtype else out.astype(x_2d.dtype)
         return lm_head._project_local(x_2d)
 
