@@ -3051,3 +3051,112 @@ def test_mxfp8_grouped_proj_parity_and_router_grouped_t10_gate(
         ("topk", 15),
         ("group_ind", 15),
     ]
+
+
+def test_wave35_moe_k1024_gu_and_k1152_down_bit_exact() -> None:
+    ops = get_ops()
+    mx.random.seed(3501)
+    e_cnt = 8
+    top_k = 4
+    # Route tokens so experts have MV=1, 2, 3, and 4 pairs in their chunks.
+    rows = []
+    for t in range(12):
+        if t < 4:
+            rows.append([0, 1, 2, 3])
+        elif t < 7:
+            rows.append([1, 2, 4, 5])
+        elif t < 9:
+            rows.append([2, 5, 6, 7])
+        else:
+            rows.append([3, 4, 6, 7])
+    inds = mx.array(rows, dtype=mx.int32)
+    t_toks = int(inds.shape[0])
+    p_cnt = t_toks * top_k
+
+    for dt in (mx.bfloat16, mx.float16):
+        # 1. dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_k1024 vs generic sub16 on identical first 64 rows.
+        k_gu = 2048
+        n_fast = 64
+        n_ref = 80
+        x = (mx.random.normal((t_toks, k_gu)) * 0.2).astype(dt)
+        gate_w_f = (mx.random.normal((e_cnt, n_ref, k_gu)) * 0.1).astype(dt)
+        up_w_f = (mx.random.normal((e_cnt, n_ref, k_gu)) * 0.1).astype(dt)
+        gw_ref, gs_ref = mx.quantize(gate_w_f, group_size=32, bits=4, mode="mxfp4")
+        uw_ref, us_ref = mx.quantize(up_w_f, group_size=32, bits=4, mode="mxfp4")
+        gw_fast = mx.contiguous(gw_ref[:, :n_fast, :])
+        gs_fast = mx.contiguous(gs_ref[:, :n_fast, :])
+        uw_fast = mx.contiguous(uw_ref[:, :n_fast, :])
+        us_fast = mx.contiguous(us_ref[:, :n_fast, :])
+        ce_f, cp_f, _, ia_f = ops.dsv41_moe_group_routes_indirect(
+            inds, e_cnt, (n_fast + 31) // 32, 1
+        )
+        ce_r, cp_r, _, ia_r = ops.dsv41_moe_group_routes_indirect(
+            inds, e_cnt, (n_ref + 31) // 32, 1
+        )
+        mx.eval(
+            x,
+            gw_ref,
+            gs_ref,
+            uw_ref,
+            us_ref,
+            gw_fast,
+            gs_fast,
+            uw_fast,
+            us_fast,
+            ce_f,
+            cp_f,
+            ia_f,
+            ce_r,
+            cp_r,
+            ia_r,
+        )
+        for lim in (10.0, 0.0):
+            got_gu = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+                x, gw_fast, gs_fast, uw_fast, us_fast, ce_f, cp_f, top_k, lim, indirect_args=ia_f
+            )
+            ref_gu = ops.dsv41_mxfp4_moe_gate_up_swiglu(
+                x, gw_ref, gs_ref, uw_ref, us_ref, ce_r, cp_r, top_k, lim, indirect_args=ia_r
+            )
+            mx.eval(got_gu, ref_gu)
+            diff_gu = float(
+                mx.max(
+                    mx.abs(
+                        got_gu.astype(mx.float32) - ref_gu[:, :n_fast].astype(mx.float32)
+                    )
+                )
+            )
+            assert diff_gu == 0.0, f"gate_up_k1024 bit mismatch dt={dt} lim={lim}: {diff_gu}"
+            assert mx.array_equal(got_gu, ref_gu[:, :n_fast])
+
+        # 2. dsv41_mxfp4_moe_down_tg256_k1152 vs generic tg256 on identical first 128 rows.
+        k_dn = 1152
+        n_dn_fast = 128
+        n_dn_ref = 160
+        inter = (mx.random.normal((p_cnt, k_dn)) * 0.2).astype(dt)
+        dn_w_f = (mx.random.normal((e_cnt, n_dn_ref, k_dn)) * 0.1).astype(dt)
+        dw_ref, ds_ref = mx.quantize(dn_w_f, group_size=32, bits=4, mode="mxfp4")
+        dw_fast = mx.contiguous(dw_ref[:, :n_dn_fast, :])
+        ds_fast = mx.contiguous(ds_ref[:, :n_dn_fast, :])
+        ce_df, cp_df, _, ia_df = ops.dsv41_moe_group_routes_indirect(
+            inds, e_cnt, 1, (n_dn_fast + 63) // 64
+        )
+        ce_dr, cp_dr, _, ia_dr = ops.dsv41_moe_group_routes_indirect(
+            inds, e_cnt, 1, (n_dn_ref + 63) // 64
+        )
+        mx.eval(inter, dw_ref, ds_ref, dw_fast, ds_fast, ce_df, cp_df, ia_df, ce_dr, cp_dr, ia_dr)
+        got_dn = ops.dsv41_mxfp4_moe_down(
+            inter, dw_fast, ds_fast, ce_df, cp_df, indirect_args=ia_df, kernel_threads=256
+        )
+        ref_dn = ops.dsv41_mxfp4_moe_down(
+            inter, dw_ref, ds_ref, ce_dr, cp_dr, indirect_args=ia_dr, kernel_threads=256
+        )
+        mx.eval(got_dn, ref_dn)
+        diff_dn = float(
+            mx.max(
+                mx.abs(
+                    got_dn.astype(mx.float32) - ref_dn[:, :n_dn_fast].astype(mx.float32)
+                )
+            )
+        )
+        assert diff_dn == 0.0, f"down_k1152 bit mismatch dt={dt}: {diff_dn}"
+        assert mx.array_equal(got_dn, ref_dn[:, :n_dn_fast])

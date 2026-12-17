@@ -813,15 +813,19 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
     const int t_toks = static_cast<int>(x.shape(0));
     const bool use_tg256 = t_toks >= 2;
     const bool use_sub16 = t_toks >= 11;
+    const bool use_sub16_k1024 =
+        use_sub16 && (k >= 1024) && ((k % 1024) == 0) && (n >= 32) && ((n % 32) == 0);
 
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string kname =
-        std::string(use_sub16
-                        ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_"
-                        : (use_tg256
-                               ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_"
-                               : "dsv41_mxfp4_moe_gate_up_swiglu_")) +
+        std::string(use_sub16_k1024
+                        ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_k1024_"
+                        : (use_sub16
+                               ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_"
+                               : (use_tg256
+                                      ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_"
+                                      : "dsv41_mxfp4_moe_gate_up_swiglu_"))) +
         dsv41_kernel_suffix(x.dtype());
     auto* lib = d.get_library("paged_mla_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
@@ -896,13 +900,17 @@ class DSV41Mxfp4MoeDownPrimitive : public UnaryPrimitive {
     const bool use_tg256 =
         (kernel_threads_ == 256) ||
         (kernel_threads_ == 0 && p >= 12 && k <= 1152 && (k % 32) == 0);
+    const bool use_tg256_k1152 =
+        use_tg256 && (k == 1152) && (n >= 64) && ((n % 64) == 0);
 
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string kname =
-        std::string(use_tg256
-                        ? "dsv41_mxfp4_moe_down_tg256_"
-                        : "dsv41_mxfp4_moe_down_") +
+        std::string(use_tg256_k1152
+                        ? "dsv41_mxfp4_moe_down_tg256_k1152_"
+                        : (use_tg256
+                               ? "dsv41_mxfp4_moe_down_tg256_"
+                               : "dsv41_mxfp4_moe_down_")) +
         dsv41_kernel_suffix(inter.dtype());
     auto* lib = d.get_library("paged_mla_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});

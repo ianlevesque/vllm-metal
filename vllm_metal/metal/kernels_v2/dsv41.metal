@@ -2025,6 +2025,218 @@ template [[host_name("dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_half")]]
     const device int *, const device int *, constant int &, constant int &,
     constant int &, constant float &, uint3, uint, uint, uint);
 
+template <typename T, int MV>
+inline void dsv41_moe_gu_sub16_k1024_tg256_body(
+    device T *out,
+    const device T *x,
+    const device uint32_t *gate_w,
+    const device uint8_t *gate_s,
+    const device uint32_t *up_w,
+    const device uint8_t *up_s,
+    int exp_id,
+    thread const int *ps,
+    thread const int *toks,
+    int out_row,
+    int K,
+    int N,
+    float limit,
+    uint tid,
+    uint sub_lane,
+    threadgroup T (*sh_x)[1024]) {
+  const int w_words = K >> 3;
+  const int s_groups = K >> 5;
+  const device uint32_t *gwp =
+      gate_w + (int64_t(exp_id) * N + out_row) * w_words + int(sub_lane);
+  const device uint32_t *uwp =
+      up_w + (int64_t(exp_id) * N + out_row) * w_words + int(sub_lane);
+  const device uint8_t *gsp =
+      gate_s + (int64_t(exp_id) * N + out_row) * s_groups + (int(sub_lane) >> 2);
+  const device uint8_t *usp =
+      up_s + (int64_t(exp_id) * N + out_row) * s_groups + (int(sub_lane) >> 2);
+
+  float ga[MV][2];
+  float ua[MV][2];
+#pragma clang loop unroll(full)
+  for (int m = 0; m < MV; ++m) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 2; ++r) {
+      ga[m][r] = 0.0f;
+      ua[m][r] = 0.0f;
+    }
+  }
+
+  for (int kt = 0; kt < K; kt += 1024) {
+#pragma clang loop unroll(full)
+    for (int m = 0; m < MV; ++m) {
+      const device vec<T, 4> *src4 = reinterpret_cast<const device vec<T, 4> *>(
+          x + int64_t(toks[m]) * K + kt);
+      threadgroup vec<T, 4> *dst4 =
+          reinterpret_cast<threadgroup vec<T, 4> *>(sh_x[m]);
+      dst4[tid] = src4[tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int ks = 0; ks < 1024; ks += 128) {
+      const int lb = ks + int(sub_lane) * 8;
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 2; ++r) {
+        const uint32_t gq = gwp[r * w_words];
+        const uint32_t uq = uwp[r * w_words];
+        const float gsc = dsv41_decode_ue8m0(gsp[r * s_groups]) * 16384.0f;
+        const float usc = dsv41_decode_ue8m0(usp[r * s_groups]) * 16384.0f;
+        float w8[8];
+        float dg[MV];
+        float du[MV];
+#pragma clang loop unroll(full)
+        for (int m = 0; m < MV; ++m) {
+          dg[m] = 0.0f;
+          du[m] = 0.0f;
+        }
+        dsv41_unpack_fp4x8(gq, w8);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+          for (int m = 0; m < MV; ++m) {
+            dg[m] = fma(float(sh_x[m][lb + i]), w8[i], dg[m]);
+          }
+        }
+        dsv41_unpack_fp4x8(uq, w8);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+          for (int m = 0; m < MV; ++m) {
+            du[m] = fma(float(sh_x[m][lb + i]), w8[i], du[m]);
+          }
+        }
+#pragma clang loop unroll(full)
+        for (int m = 0; m < MV; ++m) {
+          ga[m][r] = fma(dg[m], gsc, ga[m][r]);
+          ua[m][r] = fma(du[m], usc, ua[m][r]);
+        }
+      }
+      gwp += 16;
+      uwp += 16;
+      gsp += 4;
+      usp += 4;
+    }
+    if (kt + 1024 < K) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+#pragma clang loop unroll(full)
+  for (int m = 0; m < MV; ++m) {
+    device T *dst = out + int64_t(ps[m]) * N + out_row;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 2; ++r) {
+      float gv = ga[m][r];
+      float uv = ua[m][r];
+      gv += simd_shuffle_xor(gv, 8u);
+      gv += simd_shuffle_xor(gv, 4u);
+      gv += simd_shuffle_xor(gv, 2u);
+      gv += simd_shuffle_xor(gv, 1u);
+      uv += simd_shuffle_xor(uv, 8u);
+      uv += simd_shuffle_xor(uv, 4u);
+      uv += simd_shuffle_xor(uv, 2u);
+      uv += simd_shuffle_xor(uv, 1u);
+      if (sub_lane == 0u) {
+        if (limit > 0.0f) {
+          gv = min(gv, limit);
+          uv = clamp(uv, -limit, limit);
+        }
+        const float sig = (gv >= 0.0f)
+            ? (1.0f / (1.0f + metal::exp(-gv)))
+            : (metal::exp(gv) / (1.0f + metal::exp(gv)));
+        dst[r] = T((gv * sig) * uv);
+      }
+    }
+  }
+}
+
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_k1024(
+    device T *out [[buffer(0)]],
+    const device T *x [[buffer(1)]],
+    const device uint32_t *gate_w [[buffer(2)]],
+    const device uint8_t *gate_s [[buffer(3)]],
+    const device uint32_t *up_w [[buffer(4)]],
+    const device uint8_t *up_s [[buffer(5)]],
+    const device int *chunk_expert [[buffer(6)]],
+    const device int *chunk_pairs [[buffer(7)]],
+    constant int &K [[buffer(8)]],
+    constant int &N [[buffer(9)]],
+    constant int &top_k [[buffer(10)]],
+    constant float &limit [[buffer(11)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  (void)sg;
+  (void)lane;
+  const int chunk = int(tg_pos.y);
+  const int exp_id = chunk_expert[chunk];
+  if (exp_id < 0 || int(tg_pos.x) * 32 >= N) {
+    return;
+  }
+  int ps[4];
+  int toks[4];
+  int n_valid = 0;
+#pragma clang loop unroll(full)
+  for (int m = 0; m < 4; ++m) {
+    const int p = chunk_pairs[chunk * 4 + m];
+    ps[m] = p;
+    if (p >= 0) {
+      toks[m] = p / top_k;
+      n_valid = m + 1;
+    } else {
+      toks[m] = 0;
+    }
+  }
+  if (n_valid == 0) {
+    return;
+  }
+  const uint half_sg = tid >> 4;
+  const uint sub_lane = tid & 15u;
+  const int out_row = int(tg_pos.x) * 32 + int(half_sg) * 2;
+  alignas(16) threadgroup T sh_x[4][1024];
+  switch (n_valid) {
+    case 1:
+      dsv41_moe_gu_sub16_k1024_tg256_body<T, 1>(
+          out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
+          K, N, limit, tid, sub_lane, sh_x);
+      break;
+    case 2:
+      dsv41_moe_gu_sub16_k1024_tg256_body<T, 2>(
+          out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
+          K, N, limit, tid, sub_lane, sh_x);
+      break;
+    case 3:
+      dsv41_moe_gu_sub16_k1024_tg256_body<T, 3>(
+          out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
+          K, N, limit, tid, sub_lane, sh_x);
+      break;
+    case 4:
+      dsv41_moe_gu_sub16_k1024_tg256_body<T, 4>(
+          out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
+          K, N, limit, tid, sub_lane, sh_x);
+      break;
+  }
+}
+
+template [[host_name("dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_k1024_bfloat16_t")]]
+[[kernel]] void dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_k1024<bfloat16_t>(
+    device bfloat16_t *, const device bfloat16_t *, const device uint32_t *,
+    const device uint8_t *, const device uint32_t *, const device uint8_t *,
+    const device int *, const device int *, constant int &, constant int &,
+    constant int &, constant float &, uint3, uint, uint, uint);
+template [[host_name("dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_k1024_half")]]
+[[kernel]] void dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_k1024<half>(
+    device half *, const device half *, const device uint32_t *,
+    const device uint8_t *, const device uint32_t *, const device uint8_t *,
+    const device int *, const device int *, constant int &, constant int &,
+    constant int &, constant float &, uint3, uint, uint, uint);
+
 template <typename T, int MV, bool UNROLL_ROWS>
 inline void dsv41_moe_dn_tg256_body(
     device T *out,
@@ -2251,6 +2463,197 @@ template [[host_name("dsv41_mxfp4_moe_down_tg256_bfloat16_t")]]
     constant int &, constant int &, uint3, uint, uint, uint);
 template [[host_name("dsv41_mxfp4_moe_down_tg256_half")]]
 [[kernel]] void dsv41_mxfp4_moe_down_tg256<half>(
+    device half *, const device half *, const device uint32_t *,
+    const device uint8_t *, const device int *, const device int *,
+    constant int &, constant int &, uint3, uint, uint, uint);
+
+template <typename T, int MV, bool UNROLL_ROWS>
+inline void dsv41_moe_dn_k1152_tg256_body(
+    device T *out,
+    const device T *inter,
+    const device uint32_t *down_w,
+    const device uint8_t *down_s,
+    int exp_id,
+    thread const int *ps,
+    int out_row,
+    int N,
+    uint tid,
+    uint sub_lane,
+    threadgroup T (*sh_in)[1152]) {
+  constexpr int K = 1152;
+  constexpr int w_words = 144;
+  constexpr int s_groups = 36;
+#pragma clang loop unroll(full)
+  for (int m = 0; m < MV; ++m) {
+    const device vec<T, 4> *src4 =
+        reinterpret_cast<const device vec<T, 4> *>(inter + int64_t(ps[m]) * K);
+    threadgroup vec<T, 4> *dst4 =
+        reinterpret_cast<threadgroup vec<T, 4> *>(sh_in[m]);
+    dst4[tid] = src4[tid];
+    if (tid < 32u) {
+      dst4[256u + tid] = src4[256u + tid];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const device uint32_t *dwp =
+      down_w + (int64_t(exp_id) * N + out_row) * w_words + int(sub_lane);
+  const device uint8_t *dsp =
+      down_s + (int64_t(exp_id) * N + out_row) * s_groups + (int(sub_lane) >> 2);
+
+  float da[MV][4];
+#pragma clang loop unroll(full)
+  for (int m = 0; m < MV; ++m) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      da[m][r] = 0.0f;
+    }
+  }
+
+  for (int ks = 0; ks < K; ks += 128) {
+    const int lb = ks + int(sub_lane) * 8;
+    if (UNROLL_ROWS) {
+      float xv[MV][8];
+#pragma clang loop unroll(full)
+      for (int m = 0; m < MV; ++m) {
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+          xv[m][i] = float(sh_in[m][lb + i]);
+        }
+      }
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 4; ++r) {
+        const uint32_t dq = dwp[r * w_words];
+        const float dsc = dsv41_decode_ue8m0(dsp[r * s_groups]) * 16384.0f;
+        float w8[8];
+        dsv41_unpack_fp4x8(dq, w8);
+        float dd[MV];
+#pragma clang loop unroll(full)
+        for (int m = 0; m < MV; ++m) {
+          dd[m] = 0.0f;
+        }
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+          for (int m = 0; m < MV; ++m) {
+            dd[m] = fma(xv[m][i], w8[i], dd[m]);
+          }
+        }
+#pragma clang loop unroll(full)
+        for (int m = 0; m < MV; ++m) {
+          da[m][r] = fma(dd[m], dsc, da[m][r]);
+        }
+      }
+    } else {
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 4; ++r) {
+        const uint32_t dq = dwp[r * w_words];
+        const float dsc = dsv41_decode_ue8m0(dsp[r * s_groups]) * 16384.0f;
+        float w8[8];
+        dsv41_unpack_fp4x8(dq, w8);
+        float dd[MV];
+#pragma clang loop unroll(full)
+        for (int m = 0; m < MV; ++m) {
+          dd[m] = 0.0f;
+        }
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+#pragma clang loop unroll(full)
+          for (int m = 0; m < MV; ++m) {
+            dd[m] = fma(float(sh_in[m][lb + i]), w8[i], dd[m]);
+          }
+        }
+#pragma clang loop unroll(full)
+        for (int m = 0; m < MV; ++m) {
+          da[m][r] = fma(dd[m], dsc, da[m][r]);
+        }
+      }
+    }
+    dwp += 16;
+    dsp += 4;
+  }
+
+#pragma clang loop unroll(full)
+  for (int m = 0; m < MV; ++m) {
+    device T *dst = out + int64_t(ps[m]) * N + out_row;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      float v = da[m][r];
+      v += simd_shuffle_xor(v, 8u);
+      v += simd_shuffle_xor(v, 4u);
+      v += simd_shuffle_xor(v, 2u);
+      v += simd_shuffle_xor(v, 1u);
+      if (sub_lane == 0u) {
+        dst[r] = T(v);
+      }
+    }
+  }
+}
+
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(256)]] void dsv41_mxfp4_moe_down_tg256_k1152(
+    device T *out [[buffer(0)]],
+    const device T *inter [[buffer(1)]],
+    const device uint32_t *down_w [[buffer(2)]],
+    const device uint8_t *down_s [[buffer(3)]],
+    const device int *chunk_expert [[buffer(4)]],
+    const device int *chunk_pairs [[buffer(5)]],
+    constant int &K [[buffer(6)]],
+    constant int &N [[buffer(7)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  (void)K;
+  const int chunk = int(tg_pos.y);
+  const int exp_id = chunk_expert[chunk];
+  if (exp_id < 0 || int(tg_pos.x) * 64 >= N) {
+    return;
+  }
+  int ps[4];
+  int n_valid = 0;
+#pragma clang loop unroll(full)
+  for (int m = 0; m < 4; ++m) {
+    const int p = chunk_pairs[chunk * 4 + m];
+    ps[m] = p;
+    if (p >= 0) {
+      n_valid = m + 1;
+    }
+  }
+  if (n_valid == 0) {
+    return;
+  }
+  const uint sub_sg = lane >> 4;
+  const uint sub_lane = lane & 15u;
+  const int out_row = int(tg_pos.x) * 64 + int(sg) * 8 + int(sub_sg) * 4;
+  alignas(16) threadgroup T sh_in[4][1152];
+  switch (n_valid) {
+    case 1:
+      dsv41_moe_dn_k1152_tg256_body<T, 1, true>(
+          out, inter, down_w, down_s, exp_id, ps, out_row, N, tid, sub_lane, sh_in);
+      break;
+    case 2:
+      dsv41_moe_dn_k1152_tg256_body<T, 2, true>(
+          out, inter, down_w, down_s, exp_id, ps, out_row, N, tid, sub_lane, sh_in);
+      break;
+    case 3:
+      dsv41_moe_dn_k1152_tg256_body<T, 3, false>(
+          out, inter, down_w, down_s, exp_id, ps, out_row, N, tid, sub_lane, sh_in);
+      break;
+    case 4:
+      dsv41_moe_dn_k1152_tg256_body<T, 4, false>(
+          out, inter, down_w, down_s, exp_id, ps, out_row, N, tid, sub_lane, sh_in);
+      break;
+  }
+}
+
+template [[host_name("dsv41_mxfp4_moe_down_tg256_k1152_bfloat16_t")]]
+[[kernel]] void dsv41_mxfp4_moe_down_tg256_k1152<bfloat16_t>(
+    device bfloat16_t *, const device bfloat16_t *, const device uint32_t *,
+    const device uint8_t *, const device int *, const device int *,
+    constant int &, constant int &, uint3, uint, uint, uint);
+template [[host_name("dsv41_mxfp4_moe_down_tg256_k1152_half")]]
+[[kernel]] void dsv41_mxfp4_moe_down_tg256_k1152<half>(
     device half *, const device half *, const device uint32_t *,
     const device uint8_t *, const device int *, const device int *,
     constant int &, constant int &, uint3, uint, uint, uint);

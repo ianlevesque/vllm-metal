@@ -993,27 +993,7 @@ class _PagedAttention(nn.Module):
         set_attr(self, "_oa_mode", oa_mode)
         set_attr(self, "_oa_gscale", oa_gscale)
         set_attr(self, "_oa_wt", oa_wt)
-        set_attr(
-            self,
-            "_oa_fast_ok",
-            bool(
-                use_grouped_oa
-                and oa_is_qswitch
-                and oa_b is None
-                and oa_gscale is None
-                and oa_gs == 32
-                and oa_bits == 8
-                and oa_mode == "mxfp8"
-                and hasattr(ops, "dsv41_mxfp8_grouped_proj")
-                and oa_w is not None
-                and oa_s is not None
-                and oa_w.ndim == 3
-                and int(oa_w.shape[1]) >= 32
-                and (int(oa_w.shape[1]) % 32) == 0
-                and int(oa_w.shape[2]) >= 16
-                and (int(oa_w.shape[2]) % 16) == 0
-            ),
-        )
+        set_attr(self, "_oa_fast_ok", False)
         set_attr(self, "_sharding_group", sharding_group)
         set_attr(self, "_is_sharded", is_sharded)
         set_attr(self, "_comp_kv_gate_cache", None)
@@ -1157,26 +1137,17 @@ class _PagedAttention(nn.Module):
         )
         if self._use_grouped_oa:
             if self._oa_is_qswitch:
-                if (
-                    self._oa_fast_ok
-                    and 6 <= t_count <= 64
-                    and out.dtype in (mx.bfloat16, mx.float16)
-                ):
-                    out_grouped = ops.dsv41_mxfp8_grouped_proj(
-                        out, self._oa_w, self._oa_s
-                    )
-                else:
-                    out_grouped = mx.quantized_matmul(
-                        out,
-                        self._oa_w,
-                        self._oa_s,
-                        self._oa_b,
-                        transpose=True,
-                        group_size=self._oa_gs,
-                        bits=self._oa_bits,
-                        mode=self._oa_mode,
-                        global_scale=self._oa_gscale,
-                    ).swapaxes(0, 1)
+                out_grouped = mx.quantized_matmul(
+                    out,
+                    self._oa_w,
+                    self._oa_s,
+                    self._oa_b,
+                    transpose=True,
+                    group_size=self._oa_gs,
+                    bits=self._oa_bits,
+                    mode=self._oa_mode,
+                    global_scale=self._oa_gscale,
+                ).swapaxes(0, 1)
             else:
                 out_grouped = (out @ self._oa_wt).swapaxes(0, 1)
         else:
