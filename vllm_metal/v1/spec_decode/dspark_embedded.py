@@ -2082,7 +2082,6 @@ class DSparkEmbeddedProposer:
         hidden = mx.fast.rms_norm(
             head_hidden, self.mtp.norm.weight, float(self.mtp.norm.eps)
         )
-        mx.async_eval(head_hidden, hidden)
         return self._markov_readout(head_hidden, hidden, anchor_mx, n_draft=n_draft)
 
     def _project_draft_lm_local(self, x_2d: mx.array) -> mx.array:

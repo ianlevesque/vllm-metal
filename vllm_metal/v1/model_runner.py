@@ -2648,8 +2648,11 @@ class MetalModelRunner:
         if self._drafter is None:
             self._draft_token_ids = None
         else:
+            tp = getattr(self, "tp", None)
+            is_driver_rank = tp is None or tp.size <= 1 or tp.rank == 0
             use_async_propose = (
-                os.environ.get("VLLM_METAL_ASYNC_PROPOSE", "0") == "1"
+                is_driver_rank
+                and os.environ.get("VLLM_METAL_ASYNC_PROPOSE", "0") == "1"
                 and not isinstance(self._drafter, NonCallableMock)
                 and "propose" not in getattr(self._drafter, "__dict__", {})
                 and callable(getattr(self._drafter, "propose_async", None))

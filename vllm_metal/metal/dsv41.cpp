@@ -810,14 +810,18 @@ class DSV41Mxfp4MoeGateUpSwigluPrimitive : public UnaryPrimitive {
     }
     const int k = static_cast<int>(x.shape(1));
     const int n = static_cast<int>(gate_w.shape(1));
-    const bool use_tg256 = static_cast<int>(x.shape(0)) >= 2;
+    const int t_toks = static_cast<int>(x.shape(0));
+    const bool use_tg256 = t_toks >= 2;
+    const bool use_sub16 = t_toks >= 11;
 
     auto s = stream();
     auto& d = metal::device(s.device);
     const std::string kname =
-        std::string(use_tg256
-                        ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_"
-                        : "dsv41_mxfp4_moe_gate_up_swiglu_") +
+        std::string(use_sub16
+                        ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_"
+                        : (use_tg256
+                               ? "dsv41_mxfp4_moe_gate_up_swiglu_tg256_"
+                               : "dsv41_mxfp4_moe_gate_up_swiglu_")) +
         dsv41_kernel_suffix(x.dtype());
     auto* lib = d.get_library("paged_mla_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});

@@ -2883,3 +2883,88 @@ def test_wave26_propose_async_resolve_parity_rank1_drain_and_block_cache(
     finally:
         rt_sync.release_kv_memory()
         rt_async.release_kv_memory()
+
+
+def test_wave31_async_propose_rank0_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.v1.outputs import DraftTokenIds
+    from vllm_metal.v1.model_runner import MetalModelRunner, _PagedForwardState
+
+    class _SpyDrafter:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def propose(self, ctx: ProposeContext) -> DraftTokenIds:
+            self.calls.append("propose")
+            return DraftTokenIds(req_ids=["r0"], draft_token_ids=[[11]])
+
+        def propose_async(self, ctx: ProposeContext):
+            self.calls.append("propose_async")
+            return SimpleNamespace(kind="pending")
+
+        def resolve_proposal(self, pending) -> DraftTokenIds:
+            self.calls.append(f"resolve:{pending.kind}")
+            return DraftTokenIds(req_ids=["r0"], draft_token_ids=[[11]])
+
+    monkeypatch.setenv("VLLM_METAL_ASYNC_PROPOSE", "1")
+    ctrl = SpeculativeDecodeController()
+    for tp, expected_calls, expect_pending in (
+        (SimpleNamespace(size=2, rank=0), ["propose_async", "resolve:pending"], True),
+        (SimpleNamespace(size=2, rank=1), ["propose"], False),
+        (None, ["propose_async", "resolve:pending"], True),
+    ):
+        r0 = _req_state(temperature=0.0)
+        drafter = _SpyDrafter()
+        runner = MetalModelRunner.__new__(MetalModelRunner)
+        runner.tp = tp  # type: ignore[assignment]
+        runner._is_vlm = False
+        runner._multimodal_adapter = None
+        runner._vocab_size = 5
+        runner._paged_request_seq_lens = {"r0": 4}
+        runner._request_states = {"r0": r0}  # type: ignore[assignment]
+        runner._paged_attention_runtime = None
+        runner._drafter = drafter  # type: ignore[assignment]
+        runner._native_sampling_enabled = False
+        runner._draft_token_ids = None
+        runner._pending_draft_proposal = None
+        runner._structured_output_applier = None  # type: ignore[assignment]
+        runner._spec_decode_controller = ctrl
+        runner._lockstep_verify_step = 0
+        outputs: dict[str, list[int]] = {}
+        batch = SimpleNamespace(
+            paged_prefill_entries=[],
+            paged_decode_reqs=[("r0", r0)],
+            add_output=lambda req_id, toks, _lp=None: outputs.__setitem__(req_id, toks),
+        )
+        runner._execute_model_state = _PagedForwardState(
+            batch=batch,  # type: ignore[arg-type]
+            prefill_reqs=[],
+            decode_reqs=[("r0", r0)],  # type: ignore[list-item]
+            scheduler_output=SimpleNamespace(
+                has_structured_output_requests=False,
+                num_spec_tokens_to_schedule=1,
+                finished_req_ids=set(),
+            ),  # type: ignore[arg-type]
+            logits=None,
+            target_hidden_states=None,
+            cu_seqlens=[0, 1],
+            logits_cu_seqlens=[0, 1],
+            decode_segments=(
+                PagedDecodeSegment(
+                    "r0",
+                    (0,),
+                    start_row=0,
+                    num_query_tokens=1,
+                    draft_token_ids=(),
+                    cache_start_pos=4,
+                    block_ids=((0,),),
+                ),
+            ),
+            num_decode_tokens=1,
+            mm_prefill_deltas={},
+            greedy_token_ids=mx.zeros((1, 1), dtype=mx.int32),
+        )
+        runner._sample_paged_batch(None)
+        assert (runner._pending_draft_proposal is not None) is expect_pending
+        taken = runner.take_draft_token_ids()
+        assert taken is not None and taken.draft_token_ids == [[11]]
+        assert drafter.calls == expected_calls

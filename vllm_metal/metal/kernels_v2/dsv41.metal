@@ -1783,19 +1783,9 @@ inline void dsv41_moe_gu_sub16_tg256_body(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (valid_rows > 0) {
-#pragma clang loop unroll(full)
-      for (int ks = 0; ks < 256; ks += 128) {
+      for (int ks = 0; ks < rem; ks += 128) {
         if (ks + int(sub_lane) * 8 < rem) {
-          float xv[MV][8];
           const int lb = ks + int(sub_lane) * 8;
-#pragma clang loop unroll(full)
-          for (int m = 0; m < MV; ++m) {
-#pragma clang loop unroll(full)
-            for (int i = 0; i < 8; ++i) {
-              xv[m][i] = float(sh_x[m][lb + i]);
-            }
-          }
-
 #pragma clang loop unroll(full)
           for (int r = 0; r < 2; ++r) {
             if (valid_rows == 2 || r < valid_rows) {
@@ -1816,7 +1806,7 @@ inline void dsv41_moe_gu_sub16_tg256_body(
               for (int i = 0; i < 8; ++i) {
 #pragma clang loop unroll(full)
                 for (int m = 0; m < MV; ++m) {
-                  dg[m] = fma(xv[m][i], w8[i], dg[m]);
+                  dg[m] = fma(float(sh_x[m][lb + i]), w8[i], dg[m]);
                 }
               }
               dsv41_unpack_fp4x8(uq, w8);
@@ -1824,7 +1814,7 @@ inline void dsv41_moe_gu_sub16_tg256_body(
               for (int i = 0; i < 8; ++i) {
 #pragma clang loop unroll(full)
                 for (int m = 0; m < MV; ++m) {
-                  du[m] = fma(xv[m][i], w8[i], du[m]);
+                  du[m] = fma(float(sh_x[m][lb + i]), w8[i], du[m]);
                 }
               }
 #pragma clang loop unroll(full)
@@ -1873,7 +1863,7 @@ inline void dsv41_moe_gu_sub16_tg256_body(
   }
 }
 
-template <typename T>
+template <typename T, bool USE_SUB16>
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 dsv41_mxfp4_moe_gate_up_swiglu_tg256(
     device T *out [[buffer(0)]],
@@ -1935,26 +1925,50 @@ dsv41_mxfp4_moe_gate_up_swiglu_tg256(
           valid_rows, K, N, limit, tid, lane, sh_x);
       break;
     case 3:
-      dsv41_moe_gu_sub16_tg256_body<T, 3>(
-          out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row_16,
-          valid_rows_16, K, N, limit, tid, sub_lane, sh_x_264);
+      if (USE_SUB16) {
+        dsv41_moe_gu_sub16_tg256_body<T, 3>(
+            out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row_16,
+            valid_rows_16, K, N, limit, tid, sub_lane, sh_x_264);
+      } else {
+        dsv41_moe_gu_tg256_body<T, 3, false>(
+            out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
+            valid_rows, K, N, limit, tid, lane, sh_x);
+      }
       break;
     case 4:
-      dsv41_moe_gu_sub16_tg256_body<T, 4>(
-          out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row_16,
-          valid_rows_16, K, N, limit, tid, sub_lane, sh_x_264);
+      if (USE_SUB16) {
+        dsv41_moe_gu_sub16_tg256_body<T, 4>(
+            out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row_16,
+            valid_rows_16, K, N, limit, tid, sub_lane, sh_x_264);
+      } else {
+        dsv41_moe_gu_tg256_body<T, 4, false>(
+            out, x, gate_w, gate_s, up_w, up_s, exp_id, ps, toks, out_row,
+            valid_rows, K, N, limit, tid, lane, sh_x);
+      }
       break;
   }
 }
 
 template [[host_name("dsv41_mxfp4_moe_gate_up_swiglu_tg256_bfloat16_t")]]
-[[kernel]] void dsv41_mxfp4_moe_gate_up_swiglu_tg256<bfloat16_t>(
+[[kernel]] void dsv41_mxfp4_moe_gate_up_swiglu_tg256<bfloat16_t, false>(
     device bfloat16_t *, const device bfloat16_t *, const device uint32_t *,
     const device uint8_t *, const device uint32_t *, const device uint8_t *,
     const device int *, const device int *, constant int &, constant int &,
     constant int &, constant float &, uint3, uint, uint, uint);
 template [[host_name("dsv41_mxfp4_moe_gate_up_swiglu_tg256_half")]]
-[[kernel]] void dsv41_mxfp4_moe_gate_up_swiglu_tg256<half>(
+[[kernel]] void dsv41_mxfp4_moe_gate_up_swiglu_tg256<half, false>(
+    device half *, const device half *, const device uint32_t *,
+    const device uint8_t *, const device uint32_t *, const device uint8_t *,
+    const device int *, const device int *, constant int &, constant int &,
+    constant int &, constant float &, uint3, uint, uint, uint);
+template [[host_name("dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_bfloat16_t")]]
+[[kernel]] void dsv41_mxfp4_moe_gate_up_swiglu_tg256<bfloat16_t, true>(
+    device bfloat16_t *, const device bfloat16_t *, const device uint32_t *,
+    const device uint8_t *, const device uint32_t *, const device uint8_t *,
+    const device int *, const device int *, constant int &, constant int &,
+    constant int &, constant float &, uint3, uint, uint, uint);
+template [[host_name("dsv41_mxfp4_moe_gate_up_swiglu_tg256_sub16_half")]]
+[[kernel]] void dsv41_mxfp4_moe_gate_up_swiglu_tg256<half, true>(
     device half *, const device half *, const device uint32_t *,
     const device uint8_t *, const device uint32_t *, const device uint8_t *,
     const device int *, const device int *, constant int &, constant int &,

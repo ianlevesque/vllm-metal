@@ -2807,9 +2807,13 @@ def test_wave29_moe_mv34_unroll_and_router_sk1() -> None:
         )
         gp_tf = mx.dequantize(gp_t, gp_ts, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
         up_tf = mx.dequantize(up_t, up_ts, group_size=32, bits=4, mode="mxfp4", dtype=mx.float32)
-        for mv in (3, 4):
-            x_t = (mx.random.normal((mv, k_tail)) * 0.15).astype(mx.bfloat16)
-            inds_t = mx.array([[0, 1] for _ in range(mv)], dtype=mx.uint32)
+        for inds_t in (
+            mx.array([[0, 1] for _ in range(3)], dtype=mx.uint32),
+            mx.array([[0, 1] for _ in range(4)], dtype=mx.uint32),
+            mx.array(([[0, 1]] * 7) + ([[2, 3]] * 5), dtype=mx.uint32),
+        ):
+            t_t = int(inds_t.shape[0])
+            x_t = (mx.random.normal((t_t, k_tail)) * 0.15).astype(mx.bfloat16)
             c_exp_t, c_pairs_t, _, ind_t = ops.dsv41_moe_group_routes_indirect(
                 inds_t, 4, (n_tail + 31) // 32, 2
             )
@@ -2819,7 +2823,7 @@ def test_wave29_moe_mv34_unroll_and_router_sk1() -> None:
             xf_t = x_t.astype(mx.float32)
             g_t = mx.clip(mx.einsum("tk,tenk->ten", xf_t, gp_tf[inds_t]), None, 10.0)
             u_t = mx.clip(mx.einsum("tk,tenk->ten", xf_t, up_tf[inds_t]), -10.0, 10.0)
-            ref_t = (nn.silu(g_t) * u_t).reshape(mv * 2, n_tail)
+            ref_t = (nn.silu(g_t) * u_t).reshape(t_t * 2, n_tail)
             mx.eval(inter_t, ref_t)
             np.testing.assert_allclose(
                 np.asarray(inter_t.astype(mx.float32)),
