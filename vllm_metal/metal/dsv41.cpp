@@ -1371,7 +1371,7 @@ class DSV41HcFusedPrimitive : public Primitive {
     auto* lib = d.get_library("paged_mla_kern");
     auto& enc = metal::get_command_encoder(s);
 
-    if (t_toks <= 16 && (h_dim % 256) == 0 &&
+    if (t_toks == 1 && (h_dim % 256) == 0 &&
         (fn.dtype() == float32 || fn.dtype() == streams_in.dtype())) {
       const int splits_small = h_dim / 128;
       const std::string fn_suffix = dsv41_kernel_suffix(fn.dtype(), true);
