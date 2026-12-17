@@ -346,6 +346,14 @@ array dsv41_paged_indexer_scores_mma_fn(
     const array& block_tables, const array& req_ids_per_tok,
     const array& query_pos, int ratio, int max_entries);
 
+array dsv41_indexer_topk_sorted_fn(
+    const array& scores, const array& query_pos, int ratio, int k,
+    const array* entries = nullptr);
+
+array dsv41_indexer_cand_blocks_sorted_fn(
+    const array& scores, const array& query_pos, int ratio,
+    int cand_block_size, int k_blocks);
+
 array dsv41_top2_argmax_fn(
     const array& logits,
     int vocab_offset = 0,

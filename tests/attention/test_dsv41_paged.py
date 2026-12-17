@@ -3606,3 +3606,193 @@ def test_wave39_hybrid_bm4_nax_mxfp4_moe() -> None:
         assert np.array_equal(np.asarray(g_cp), np.asarray(r_cp))
         assert np.array_equal(np.asarray(g_p2o), np.asarray(r_p2o))
         assert np.array_equal(np.asarray(g_ia), np.asarray(r_ia))
+
+
+def test_wave40_indexer_bm3_fused_select_and_block_table_cache() -> None:
+    from vllm_metal.attention.runtime.dsv41 import (
+        FULL_SLOT_BYTES,
+        WINDOW_SLOT_BYTES,
+        _build_padded_block_table_cached,
+    )
+
+    ops = get_ops()
+    mx.random.seed(4001)
+
+    # 1. BM=3 dsv41_paged_indexer_scores vs single-token oracle + block_size=64 full cache (32 entries/block).
+    block_size = 64
+    ratio = 2
+    entries_per_block = block_size // ratio  # 32
+    max_entries = 195  # spans 7 blocks of 32 entries
+    num_phys_blocks = 20
+    bt_np = np.array(
+        [
+            [3, 1, 7, 11, 5, 13, 2, 0],
+            [9, 4, 14, 0, 18, 6, 10, 0],
+        ],
+        dtype=np.int32,
+    )
+    bt = mx.array(bt_np, dtype=mx.int32)
+    ckv = (mx.random.normal((max_entries * 2, 512)) * 0.2).astype(mx.bfloat16)
+    ik = (mx.random.normal((max_entries * 2, 128)) * 0.2).astype(mx.bfloat16)
+    # Build contiguous entry_slots across both requests ([0..max_entries-1] into req 0 and req 1)
+    slots_r0 = np.array(
+        [bt_np[0, e // entries_per_block] * entries_per_block + (e % entries_per_block) for e in range(max_entries)],
+        dtype=np.int32,
+    )
+    slots_r1 = np.array(
+        [bt_np[1, e // entries_per_block] * entries_per_block + (e % entries_per_block) for e in range(max_entries)],
+        dtype=np.int32,
+    )
+    full_cache = mx.zeros((num_phys_blocks, block_size, FULL_SLOT_BYTES // ratio), dtype=mx.uint8)
+    full_cache = ops.dsv41_write_full_cache(ckv[:max_entries], ik[:max_entries], full_cache, mx.array(slots_r0, dtype=mx.int32))
+    full_cache = ops.dsv41_write_full_cache(ckv[max_entries:], ik[max_entries:], full_cache, mx.array(slots_r1, dtype=mx.int32))
+    mx.eval(full_cache)
+
+    for dt in (mx.bfloat16, mx.float16):
+        # Same-req T=6 and T=7, plus mixed-req T=5
+        for req_list, pos_list in (
+            ([0] * 7, [150, 152, 154, 156, 300, 380, 388]),
+            ([0, 0, 1, 1, 0], [180, 380, 120, 389, 240]),
+        ):
+            t_tok = len(req_list)
+            q_bm3 = (mx.random.normal((t_tok, 32, 128)) * 0.25).astype(dt)
+            w_bm3 = (mx.random.normal((t_tok, 32)) * 0.1).astype(mx.float32)
+            req_mx = mx.array(req_list, dtype=mx.int32)
+            pos_mx = mx.array(pos_list, dtype=mx.int32)
+            got = ops.dsv41_paged_indexer_scores(
+                q_bm3, w_bm3, full_cache, bt, req_mx, pos_mx, ratio, max_entries
+            )
+            refs = [
+                ops.dsv41_paged_indexer_scores(
+                    q_bm3[i : i + 1],
+                    w_bm3[i : i + 1],
+                    full_cache,
+                    bt,
+                    req_mx[i : i + 1],
+                    pos_mx[i : i + 1],
+                    ratio,
+                    max_entries,
+                )
+                for i in range(t_tok)
+            ]
+            ref = mx.concatenate(refs, axis=0)
+            mx.eval(got, ref)
+            # Finite entries match 0-ULP or within fp32 fma rounding; -inf masks must match identically.
+            g_np = np.asarray(got)
+            r_np = np.asarray(ref)
+            assert np.array_equal(np.isinf(g_np), np.isinf(r_np))
+            fin = np.isfinite(r_np)
+            np.testing.assert_allclose(g_np[fin], r_np[fin], atol=1e-4, rtol=1e-4)
+
+    # 2. dsv41_indexer_topk_sorted: N<=2048 w/ entries, N=17500, N=70500, <k valid, vis=0, massive ties.
+    def _topk_oracle(sc_row: np.ndarray, ent_row: np.ndarray | None, vis: int, k: int) -> np.ndarray:
+        ids = np.arange(sc_row.shape[0], dtype=np.int32) if ent_row is None else ent_row
+        valid = (ids >= 0) & (ids < vis) & np.isfinite(sc_row)
+        # Check infs separately: +inf is valid if finite/nan mask is handled carefully:
+        valid = (ids >= 0) & (ids < vis) & (~np.isnan(sc_row)) & (sc_row > -np.inf)
+        idx_v = np.nonzero(valid)[0]
+        if idx_v.size == 0:
+            return np.full((k,), -1, dtype=np.int32)
+        if idx_v.size <= k:
+            picked = np.sort(ids[idx_v])
+            out = np.full((k,), -1, dtype=np.int32)
+            out[: picked.size] = picked
+            return out
+        # Exact tie-break by lowest col index when float scores tie cleanly:
+        order = np.lexsort((idx_v, -sc_row[idx_v]))[:k]
+        return np.sort(ids[idx_v[order]]).astype(np.int32)
+
+    rng = np.random.default_rng(4002)
+    # 2a. Sparse entries N=2048
+    sc_s = rng.standard_normal((3, 2048)).astype(np.float32)
+    ent_s = np.tile(np.arange(2048, dtype=np.int32) * 3, (3, 1))
+    ent_s[1, 100:500] = -1
+    sc_s[2, ::5] = np.nan
+    sc_s[0, 10] = np.inf
+    qpos_s = mx.array([4000, 12000, 0], dtype=mx.int32)  # vis=2000, 6000, 0
+    got_s = ops.dsv41_indexer_topk_sorted(
+        mx.array(sc_s), qpos_s, ratio, 512, entries=mx.array(ent_s, dtype=mx.int32)
+    )
+    mx.eval(got_s)
+    for row_i, vis_i in enumerate((2000, 6000, 0)):
+        exp_i = _topk_oracle(sc_s[row_i], ent_s[row_i], vis_i, 512)
+        assert np.array_equal(np.asarray(got_s[row_i]), exp_i)
+
+    # 2b. Large dense N=17500 & 70500 + massive exact ties + vis<k
+    for n_dense in (17500, 70500):
+        sc_d = rng.standard_normal((4, n_dense)).astype(np.float32)
+        sc_d[1, :] = 0.25  # all equal ties!
+        sc_d[2, :200] = np.float32(2.0)
+        sc_d[2, 200:2000] = np.float32(0.5)  # 1800 exact ties competing for 312 remaining slots!
+        sc_d[2, 2000:] = np.float32(-2.0)
+        qpos_d = mx.array([n_dense * 2 - 10, 400, 20000, n_dense * 2], dtype=mx.int32)
+        got_d = ops.dsv41_indexer_topk_sorted(mx.array(sc_d), qpos_d, ratio, 512)
+        mx.eval(got_d)
+        for row_i, qp in enumerate((n_dense * 2 - 10, 400, 20000, n_dense * 2)):
+            vis_i = (qp + 1) // ratio
+            exp_i = _topk_oracle(sc_d[row_i], None, vis_i, 512)
+            assert np.array_equal(np.asarray(got_d[row_i]), exp_i), f"mismatch n={n_dense} row={row_i}"
+
+    # 3. dsv41_indexer_cand_blocks_sorted: both num_blocks<=4096 and >4096
+    for max_e, qp_vals in ((17500, [34999, 100, 0]), (135000, [269900, 40000, 32])):
+        t_b = len(qp_vals)
+        sc_cb = rng.standard_normal((t_b, max_e)).astype(np.float32)
+        sc_cb[1, 32:96] = -np.inf  # unreachable block
+        qp_mx = mx.array(qp_vals, dtype=mx.int32)
+        got_cb = ops.dsv41_indexer_cand_blocks_sorted(mx.array(sc_cb), qp_mx, ratio, 32, 64)
+        mx.eval(got_cb)
+        for r_i, qp in enumerate(qp_vals):
+            vis_i = (qp + 1) // ratio
+            nblks = (max_e + 31) // 32
+            pad = (-max_e) % 32
+            row_p = np.pad(sc_cb[r_i], (0, pad), constant_values=-np.inf) if pad else sc_cb[r_i]
+            # Mask entries >= vis_i to -inf before block max
+            idx_e = np.arange(row_p.size)
+            row_p = np.where(idx_e < vis_i, row_p, -np.inf)
+            b_sc = row_p.reshape(nblks, 32).max(axis=-1)
+            if vis_i > 0:
+                b_sc[(vis_i - 1) // 32] = np.inf
+            exp_cb = _topk_oracle(b_sc, None, nblks, 64)
+            assert np.array_equal(np.asarray(got_cb[r_i]), exp_cb), f"cand_blk mismatch max_e={max_e} row={r_i}"
+
+    # 4. _build_padded_block_table_cached state machine (steady hit, +1 in-place append, grow, shrink, reorder)
+    cache: dict[Any, Any] = {}
+    t_orig = [[10, 11], [20, 21, 22]]
+    a0 = _build_padded_block_table_cached(cache, 0, t_orig)
+    a1 = _build_padded_block_table_cached(cache, 0, [[10, 11], [20, 21, 22]])
+    assert a0 is a1
+    # Mutate caller list in-place before next step -> must NOT fool cache!
+    t_orig[0].append(12)
+    a2 = _build_padded_block_table_cached(cache, 0, t_orig)
+    assert a2 is not a0
+    mx.eval(a2)
+    assert np.array_equal(np.asarray(a2), np.array([[10, 11, 12], [20, 21, 22]], dtype=np.int32))
+    # Grow past initial +64 cols
+    t_big = [list(range(80)), list(range(10, 95))]
+    a3 = _build_padded_block_table_cached(cache, 0, t_big)
+    mx.eval(a3)
+    assert a3.shape == (2, 85)
+    assert np.array_equal(np.asarray(a3[0, :80]), np.arange(80, dtype=np.int32))
+    assert np.array_equal(np.asarray(a3[1, :85]), np.arange(10, 95, dtype=np.int32))
+    # Shrink / reorder
+    a4 = _build_padded_block_table_cached(cache, 0, [[99]])
+    mx.eval(a4)
+    assert np.array_equal(np.asarray(a4), np.array([[99]], dtype=np.int32))
+
+    # 5. block_size=64 window + full hybrid sparse MLA round-trip
+    w_cache = mx.zeros((num_phys_blocks, block_size, WINDOW_SLOT_BYTES), dtype=mx.uint8)
+    k_win = (mx.random.normal((max_entries * 2, 512)) * 0.1).astype(mx.bfloat16)
+    win_slots = np.array(
+        [bt_np[0, pos // block_size] * block_size + (pos % block_size) for pos in range(66)],
+        dtype=np.int32,
+    )
+    w_cache = ops.dsv41_write_window_cache(k_win[:66], w_cache, mx.array(win_slots, dtype=mx.int32))
+    q_mla = (mx.random.normal((1, 16, 512)) * 0.1).astype(mx.bfloat16)
+    sinks = mx.ones((16,), dtype=mx.float32) * 0.01
+    topk_mla = mx.arange(64, dtype=mx.int32)[None, :]
+    out_mla = ops.dsv41_paged_sparse_mla(
+        q_mla, sinks, w_cache, bt[:1], mx.array([0], dtype=mx.int32), mx.array([65], dtype=mx.int32),
+        128, 512 ** -0.5, full_cache=full_cache, full_block_tables=bt[:1], topk_indices=topk_mla, heads_per_tg=4,
+    )
+    mx.eval(out_mla)
+    assert out_mla.shape == (1, 16, 512) and bool(mx.all(mx.isfinite(out_mla)).item())

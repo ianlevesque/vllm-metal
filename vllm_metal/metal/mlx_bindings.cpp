@@ -708,6 +708,25 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("query_pos"), nb::arg("ratio"), nb::arg("max_entries"),
         "Simdgroup MMA tiled indexer scoring over padded FP4 queries and paged keys.");
 
+  m.def("dsv41_indexer_topk_sorted",
+        [](const array& scores,
+           const array& query_pos,
+           int ratio,
+           int k,
+           const std::optional<array>& entries) {
+          return dsv41_indexer_topk_sorted_fn(
+              scores, query_pos, ratio, k, entries ? &(*entries) : nullptr);
+        },
+        nb::arg("scores"), nb::arg("query_pos"), nb::arg("ratio"),
+        nb::arg("k"), nb::arg("entries") = nb::none(),
+        "Fused GPU exact top-k selection with ascending valid index sort and -1 padding.");
+
+  m.def("dsv41_indexer_cand_blocks_sorted",
+        &dsv41_indexer_cand_blocks_sorted_fn,
+        nb::arg("scores"), nb::arg("query_pos"), nb::arg("ratio"),
+        nb::arg("cand_block_size"), nb::arg("k_blocks"),
+        "Fused GPU candidate-block max pooling, top-k selection, and ascending sort.");
+
   m.def("dsv41_top2_argmax",
         [](const array& logits,
            int vocab_offset,

@@ -28,6 +28,7 @@ from vllm_metal.attention.runtime.dsv41 import (
     WINDOW_SLOT_BYTES,
     DSV41Plan,
     _apply_paged_rope,
+    _build_padded_block_table_cached,
     _dsv41_nax_qmv_enabled,
     _is_mxfp8_qlinear_nax_ok,
     _mxfp8_exact_splitk_wk,
@@ -1873,16 +1874,9 @@ class DSparkEmbeddedProposer:
             self._bt_decode_cache = bt_cache
         for g_idx in set(self._group_by_layer):
             tables = [blocks[g_idx] for blocks in block_ids_list]
-            sig = tuple(tuple(t) for t in tables)
-            cached = bt_cache.get(g_idx)
-            if cached is not None and cached[0] == sig:
-                bt_by_group[g_idx] = cached[1]
-            else:
-                max_blks = max((len(t) for t in tables), default=1)
-                padded = [list(t) + [0] * (max_blks - len(t)) for t in tables] or [[0]]
-                bt_mx = mx.array(padded, dtype=mx.int32)
-                bt_cache[g_idx] = (sig, bt_mx)
-                bt_by_group[g_idx] = bt_mx
+            bt_by_group[g_idx] = _build_padded_block_table_cached(
+                bt_cache, g_idx, tables
+            )
 
         ops = get_ops()
         use_fused_hc = (

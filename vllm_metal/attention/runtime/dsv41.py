@@ -48,6 +48,81 @@ def _sort_valid_indices_asc(indices: mx.array) -> mx.array:
     return mx.where(sorted_vals == sentinel, mx.array(-1, dtype=mx.int32), sorted_vals)
 
 
+def _build_padded_block_table_cached(
+    cache: dict[Any, Any],
+    key: Any,
+    req_tables: Sequence[Sequence[int]],
+) -> mx.array:
+    """Build or incrementally update a padded [B, max_blocks] int32 block table."""
+    if not req_tables:
+        entry = cache.get(key)
+        if entry is not None and entry[0] == []:
+            return entry[3]
+        empty_mx = mx.zeros((1, 1), dtype=mx.int32)
+        cache[key] = ([], None, 0, empty_mx)
+        return empty_mx
+
+    norm_tables = [t if isinstance(t, list) else list(t) for t in req_tables]
+    n_reqs = len(norm_tables)
+    entry = cache.get(key)
+    if entry is not None:
+        prev_tables, buf, prev_cols, prev_mx = entry
+        if len(prev_tables) == n_reqs and all(
+            t == p for t, p in zip(norm_tables, prev_tables)
+        ):
+            return prev_mx
+        max_blocks = max((len(t) for t in norm_tables), default=1)
+        if (
+            len(prev_tables) == n_reqs
+            and buf is not None
+            and max_blocks > 0
+            and n_reqs <= buf.shape[0]
+            and max_blocks <= buf.shape[1]
+            and all(
+                len(t) >= len(p) and t[: len(p)] == p
+                for t, p in zip(norm_tables, prev_tables)
+            )
+        ):
+            if max_blocks > prev_cols:
+                buf[:n_reqs, prev_cols:max_blocks] = 0
+            for i, (t, p) in enumerate(zip(norm_tables, prev_tables)):
+                if len(t) > len(p):
+                    buf[i, len(p) : len(t)] = t[len(p) :]
+                    prev_tables[i].extend(t[len(p) :])
+            bt_mx = mx.array(np.ascontiguousarray(buf[:n_reqs, :max_blocks]))
+            cache[key] = (prev_tables, buf, max_blocks, bt_mx)
+            return bt_mx
+
+    max_blocks = max((len(t) for t in norm_tables), default=1)
+    if max_blocks == 0:
+        bt_mx = mx.zeros((n_reqs, 0), dtype=mx.int32)
+        cache[key] = ([list(t) for t in norm_tables], None, 0, bt_mx)
+        return bt_mx
+
+    prev_buf = entry[1] if entry is not None else None
+    if (
+        prev_buf is not None
+        and n_reqs <= prev_buf.shape[0]
+        and max_blocks <= prev_buf.shape[1]
+    ):
+        buf = prev_buf
+    else:
+        cap_r = max(n_reqs, prev_buf.shape[0] if prev_buf is not None else 0, 8)
+        cap_c = max(
+            max_blocks + 64,
+            prev_buf.shape[1] if prev_buf is not None else 0,
+            16,
+        )
+        buf = np.zeros((cap_r, cap_c), dtype=np.int32)
+    buf[:n_reqs, :max_blocks] = 0
+    for i, t in enumerate(norm_tables):
+        if t:
+            buf[i, : len(t)] = t
+    bt_mx = mx.array(np.ascontiguousarray(buf[:n_reqs, :max_blocks]))
+    cache[key] = ([list(t) for t in norm_tables], buf, max_blocks, bt_mx)
+    return bt_mx
+
+
 @functools.cache
 def _dsv41_mlx_modules() -> tuple[Any, Any, Any]:
     from mlx_lm.layers import moe as moe_layers
@@ -1737,7 +1812,17 @@ class _PagedAttention(nn.Module):
                     cand_block_size,
                     max_entries,
                 )
-                if k == total_cand:
+                if k <= 512:
+                    topk_parts.append(
+                        ops.dsv41_indexer_topk_sorted(
+                            sub_scores,
+                            query_pos[lo:hi],
+                            self._ratio,
+                            k,
+                            entries=sub_entries,
+                        )
+                    )
+                elif k == total_cand:
                     topk_parts.append(_sort_valid_indices_asc(sub_entries))
                 else:
                     chosen = mx.argpartition(-sub_scores, k - 1, axis=-1)[:, :k]
@@ -1789,57 +1874,70 @@ class _PagedAttention(nn.Module):
                     max_entries,
                 )
 
-            lens_sub = ((pos_sub + 1) // self._ratio)[:, None]
             if k == max_entries:
+                lens_sub = ((pos_sub + 1) // self._ratio)[:, None]
                 chosen_sub = mx.broadcast_to(
                     mx.arange(max_entries, dtype=mx.int32)[None, :], (slice_t, max_entries)
                 )
                 topk_parts.append(mx.where(chosen_sub < lens_sub, chosen_sub, -1))
+            elif k <= 512:
+                topk_parts.append(
+                    ops.dsv41_indexer_topk_sorted(s_sub, pos_sub, self._ratio, k)
+                )
             else:
+                lens_sub = ((pos_sub + 1) // self._ratio)[:, None]
                 chosen_sub = mx.argpartition(-s_sub, k - 1, axis=-1)[:, :k].astype(mx.int32)
                 topk_parts.append(
                     _sort_valid_indices_asc(mx.where(chosen_sub < lens_sub, chosen_sub, -1))
                 )
 
             if select_candidates:
-                pad = (-max_entries) % block
-                padded = (
-                    mx.pad(s_sub, [(0, 0), (0, pad)], constant_values=-mx.inf)
-                    if pad
-                    else s_sub
-                )
-                block_scores = padded.reshape(slice_t, -1, block).max(axis=-1)
-                last = mx.where(lens_sub > 0, (lens_sub - 1) // block, -1)
-                num_cand_blocks = int(block_scores.shape[-1])
-                block_scores = mx.where(
-                    mx.arange(num_cand_blocks, dtype=mx.int32)[None, :] == last,
-                    mx.inf,
-                    block_scores,
-                )
+                num_cand_blocks = (max_entries + block - 1) // block
                 k_blocks = min(indexer.candidate_topk_blocks, num_cand_blocks)
-                if k_blocks == num_cand_blocks:
-                    chosen_blocks = mx.broadcast_to(
-                        mx.arange(num_cand_blocks, dtype=mx.int32)[None, :],
-                        (slice_t, num_cand_blocks),
-                    )
-                    reachable = (
-                        mx.take_along_axis(block_scores, chosen_blocks, axis=-1) > -mx.inf
-                    )
+                if k_blocks <= 512:
                     cand_blk_parts.append(
-                        mx.where(reachable, chosen_blocks.astype(mx.int32), -1)
-                    )
-                else:
-                    chosen_blocks = mx.argpartition(-block_scores, k_blocks - 1, axis=-1)[
-                        :, :k_blocks
-                    ]
-                    reachable = (
-                        mx.take_along_axis(block_scores, chosen_blocks, axis=-1) > -mx.inf
-                    )
-                    cand_blk_parts.append(
-                        _sort_valid_indices_asc(
-                            mx.where(reachable, chosen_blocks.astype(mx.int32), -1)
+                        ops.dsv41_indexer_cand_blocks_sorted(
+                            s_sub, pos_sub, self._ratio, block, k_blocks
                         )
                     )
+                else:
+                    lens_sub = ((pos_sub + 1) // self._ratio)[:, None]
+                    pad = (-max_entries) % block
+                    padded = (
+                        mx.pad(s_sub, [(0, 0), (0, pad)], constant_values=-mx.inf)
+                        if pad
+                        else s_sub
+                    )
+                    block_scores = padded.reshape(slice_t, -1, block).max(axis=-1)
+                    last = mx.where(lens_sub > 0, (lens_sub - 1) // block, -1)
+                    block_scores = mx.where(
+                        mx.arange(num_cand_blocks, dtype=mx.int32)[None, :] == last,
+                        mx.inf,
+                        block_scores,
+                    )
+                    if k_blocks == num_cand_blocks:
+                        chosen_blocks = mx.broadcast_to(
+                            mx.arange(num_cand_blocks, dtype=mx.int32)[None, :],
+                            (slice_t, num_cand_blocks),
+                        )
+                        reachable = (
+                            mx.take_along_axis(block_scores, chosen_blocks, axis=-1) > -mx.inf
+                        )
+                        cand_blk_parts.append(
+                            mx.where(reachable, chosen_blocks.astype(mx.int32), -1)
+                        )
+                    else:
+                        chosen_blocks = mx.argpartition(-block_scores, k_blocks - 1, axis=-1)[
+                            :, :k_blocks
+                        ]
+                        reachable = (
+                            mx.take_along_axis(block_scores, chosen_blocks, axis=-1) > -mx.inf
+                        )
+                        cand_blk_parts.append(
+                            _sort_valid_indices_asc(
+                                mx.where(reachable, chosen_blocks.astype(mx.int32), -1)
+                            )
+                        )
 
         shared["topk_idx"] = (
             topk_parts[0] if len(topk_parts) == 1 else mx.concatenate(topk_parts, axis=0)
@@ -2006,18 +2104,9 @@ class DSV41PagedAttentionRuntime(PagedAttentionRuntimeBase):
         group = ctx.kv_groups[group_idx]
         spans = ctx.request_spans
         req_tables = [group.block_tables[seg_idx] for seg_idx, _, _, _ in spans]
-        bt_sig = tuple(tuple(t) for t in req_tables)
-        cached_bt = self._bt_decode_cache.get(group_idx)
-        if cached_bt is not None and cached_bt[0] == bt_sig:
-            bt_mx = cached_bt[1]
-        else:
-            max_blocks = max((len(t) for t in req_tables), default=1)
-            padded = [
-                list(t) + [0] * (max_blocks - len(t))
-                for t in req_tables
-            ] or [[0]]
-            bt_mx = mx.array(padded, dtype=mx.int32)
-            self._bt_decode_cache[group_idx] = (bt_sig, bt_mx)
+        bt_mx = _build_padded_block_table_cached(
+            self._bt_decode_cache, group_idx, req_tables
+        )
         slots_np = np.asarray(group.slot_mapping, dtype=np.int32)
         if group_idx in self._prefix_cacheable_win_groups and any(
             h > 0 for h in self._step_prefix_hit_ends

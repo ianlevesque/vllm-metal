@@ -210,8 +210,11 @@ class DSV41PagedIndexerScoresPrimitive : public UnaryPrimitive {
 
     auto s = stream();
     auto& d = metal::device(s.device);
+    const bool use_bm3 = total_tokens >= 2;
     const std::string kname =
-        "dsv41_paged_indexer_scores_" + dsv41_kernel_suffix(q.dtype());
+        std::string(use_bm3 ? "dsv41_paged_indexer_scores_bm3_"
+                            : "dsv41_paged_indexer_scores_") +
+        dsv41_kernel_suffix(q.dtype());
     auto* lib = d.get_library("paged_mla_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
 
@@ -231,9 +234,17 @@ class DSV41PagedIndexerScoresPrimitive : public UnaryPrimitive {
     enc.set_bytes(full_block_stride, 11);
 
     const int tiles_x = (max_entries_ + 63) / 64;
-    enc.dispatch_threadgroups(
-        MTL::Size::Make(tiles_x, total_tokens, 1),
-        MTL::Size::Make(256, 1, 1));
+    if (use_bm3) {
+      enc.set_bytes(total_tokens, 12);
+      const int tiles_y = (total_tokens + 2) / 3;
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(tiles_x, tiles_y, 1),
+          MTL::Size::Make(256, 1, 1));
+    } else {
+      enc.dispatch_threadgroups(
+          MTL::Size::Make(tiles_x, total_tokens, 1),
+          MTL::Size::Make(256, 1, 1));
+    }
   }
 
   const char* name() const override { return "DSV41PagedIndexerScores"; }
@@ -3953,4 +3964,203 @@ array dsv41_mxfp8_swiglu_qmv_fn(
         dsv41_mxfp8_qmv_fn(x, w, scales, wk, true), limit);
   }
   return dsv41_swiglu_split_fn(dsv41_mxfp8_qmv_fn(x, w, scales, 8), limit);
+}
+
+namespace {
+
+class DSV41IndexerTopkSortedPrimitive : public UnaryPrimitive {
+ public:
+  DSV41IndexerTopkSortedPrimitive(
+      Stream stream, int ratio, int k, bool has_entries)
+      : UnaryPrimitive(stream),
+        ratio_(ratio),
+        k_(k),
+        has_entries_(has_entries) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("DSV41IndexerTopkSorted only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    out.set_data(allocator::malloc(out.nbytes()));
+    const array& scores = inputs[0];
+    const array& query_pos = inputs[1];
+    const array& entries = has_entries_ ? inputs[2] : query_pos;
+    const int t_toks = static_cast<int>(scores.shape(0));
+    const int n_cols = static_cast<int>(scores.shape(1));
+    if (t_toks == 0 || k_ <= 0) {
+      return;
+    }
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* kernel = d.get_kernel(
+        "dsv41_indexer_topk_sorted", lib, "dsv41_indexer_topk_sorted", {});
+    const int has_ent_i = has_entries_ ? 1 : 0;
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(out, 0);
+    enc.set_input_array(scores, 1);
+    enc.set_input_array(entries, 2);
+    enc.set_input_array(query_pos, 3);
+    enc.set_bytes(n_cols, 4);
+    enc.set_bytes(ratio_, 5);
+    enc.set_bytes(k_, 6);
+    enc.set_bytes(has_ent_i, 7);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(t_toks, 1, 1),
+        MTL::Size::Make(512, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41IndexerTopkSorted"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41IndexerTopkSortedPrimitive*>(&other);
+    return rhs && rhs->ratio_ == ratio_ && rhs->k_ == k_ &&
+        rhs->has_entries_ == has_entries_;
+  }
+
+ private:
+  int ratio_;
+  int k_;
+  bool has_entries_;
+};
+
+class DSV41IndexerCandBlocksSortedPrimitive : public UnaryPrimitive {
+ public:
+  DSV41IndexerCandBlocksSortedPrimitive(
+      Stream stream, int ratio, int cand_block_size, int k_blocks)
+      : UnaryPrimitive(stream),
+        ratio_(ratio),
+        cand_block_size_(cand_block_size),
+        k_blocks_(k_blocks) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("DSV41IndexerCandBlocksSorted only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    out.set_data(allocator::malloc(out.nbytes()));
+    const array& scores = inputs[0];
+    const array& query_pos = inputs[1];
+    const int t_toks = static_cast<int>(scores.shape(0));
+    const int max_entries = static_cast<int>(scores.shape(1));
+    if (t_toks == 0 || k_blocks_ <= 0) {
+      return;
+    }
+    const int num_blocks =
+        (max_entries + cand_block_size_ - 1) / cand_block_size_;
+
+    auto s = stream();
+    auto& d = metal::device(s.device);
+    auto* lib = d.get_library("paged_mla_kern");
+    auto* kernel = d.get_kernel(
+        "dsv41_indexer_cand_blocks_sorted",
+        lib,
+        "dsv41_indexer_cand_blocks_sorted",
+        {});
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(out, 0);
+    enc.set_input_array(scores, 1);
+    enc.set_input_array(query_pos, 2);
+    enc.set_bytes(max_entries, 3);
+    enc.set_bytes(ratio_, 4);
+    enc.set_bytes(cand_block_size_, 5);
+    enc.set_bytes(num_blocks, 6);
+    enc.set_bytes(k_blocks_, 7);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(t_toks, 1, 1),
+        MTL::Size::Make(512, 1, 1));
+  }
+
+  const char* name() const override { return "DSV41IndexerCandBlocksSorted"; }
+
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const DSV41IndexerCandBlocksSortedPrimitive*>(&other);
+    return rhs && rhs->ratio_ == ratio_ &&
+        rhs->cand_block_size_ == cand_block_size_ &&
+        rhs->k_blocks_ == k_blocks_;
+  }
+
+ private:
+  int ratio_;
+  int cand_block_size_;
+  int k_blocks_;
+};
+
+}  // namespace
+
+array dsv41_indexer_topk_sorted_fn(
+    const array& scores,
+    const array& query_pos,
+    int ratio,
+    int k,
+    const array* entries) {
+  if (scores.ndim() != 2 || scores.dtype() != float32 ||
+      query_pos.ndim() != 1 || query_pos.dtype() != int32 ||
+      query_pos.shape(0) != scores.shape(0)) {
+    throw std::invalid_argument(
+        "dsv41_indexer_topk_sorted: expected float32 scores [T, N] and int32 query_pos [T]");
+  }
+  if (ratio <= 0 || k < 0 || k > 512) {
+    throw std::invalid_argument(
+        "dsv41_indexer_topk_sorted: ratio must be > 0 and k in 0..512");
+  }
+  const bool has_entries = entries != nullptr;
+  if (has_entries) {
+    if (entries->ndim() != 2 || entries->dtype() != int32 ||
+        entries->shape() != scores.shape()) {
+      throw std::invalid_argument(
+          "dsv41_indexer_topk_sorted: entries must match scores shape [T, N] int32");
+    }
+  }
+  const int t = static_cast<int>(scores.shape(0));
+  const int n = static_cast<int>(scores.shape(1));
+  if (t == 0 || k == 0 || n == 0) {
+    return full({t, std::max(0, k)}, -1, int32);
+  }
+  auto s = default_stream(Device::gpu);
+  std::vector<array> prim_inputs = {
+      contiguous_if_needed(scores), contiguous_if_needed(query_pos)};
+  if (has_entries) {
+    prim_inputs.push_back(contiguous_if_needed(*entries));
+  }
+  auto prim = std::make_shared<DSV41IndexerTopkSortedPrimitive>(
+      s, ratio, k, has_entries);
+  return array({t, k}, int32, std::move(prim), std::move(prim_inputs));
+}
+
+array dsv41_indexer_cand_blocks_sorted_fn(
+    const array& scores,
+    const array& query_pos,
+    int ratio,
+    int cand_block_size,
+    int k_blocks) {
+  if (scores.ndim() != 2 || scores.dtype() != float32 ||
+      query_pos.ndim() != 1 || query_pos.dtype() != int32 ||
+      query_pos.shape(0) != scores.shape(0)) {
+    throw std::invalid_argument(
+        "dsv41_indexer_cand_blocks_sorted: expected float32 scores [T, max_entries] and int32 query_pos [T]");
+  }
+  if (ratio <= 0 || cand_block_size <= 0 || k_blocks < 0 || k_blocks > 512) {
+    throw std::invalid_argument(
+        "dsv41_indexer_cand_blocks_sorted: invalid ratio/cand_block_size or k_blocks > 512");
+  }
+  const int t = static_cast<int>(scores.shape(0));
+  const int max_entries = static_cast<int>(scores.shape(1));
+  if (t == 0 || k_blocks == 0 || max_entries == 0) {
+    return full({t, std::max(0, k_blocks)}, -1, int32);
+  }
+  auto s = default_stream(Device::gpu);
+  auto prim = std::make_shared<DSV41IndexerCandBlocksSortedPrimitive>(
+      s, ratio, cand_block_size, k_blocks);
+  return array(
+      {t, k_blocks},
+      int32,
+      std::move(prim),
+      {contiguous_if_needed(scores), contiguous_if_needed(query_pos)});
 }

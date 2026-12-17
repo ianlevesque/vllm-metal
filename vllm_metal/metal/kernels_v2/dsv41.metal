@@ -357,6 +357,210 @@ template [[host_name("dsv41_paged_indexer_scores_half")]]
     const device int *, constant int &, constant int &, constant int &,
     constant int &, constant int64_t &, uint3, uint, uint, uint);
 
+// Multi-token (BM=3) shared-K sparse indexer scoring: loads each compressed
+// index_k entry once per 3 consecutive query tokens (exact FP4*UE8M0 in bf16).
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+dsv41_paged_indexer_scores_bm3(
+    device float *out_scores [[buffer(0)]],
+    const device T *q [[buffer(1)]],
+    const device float *weights [[buffer(2)]],
+    const device uint8_t *full_cache [[buffer(3)]],
+    const device int *block_tables [[buffer(4)]],
+    const device int *req_ids_per_tok [[buffer(5)]],
+    const device int *query_pos [[buffer(6)]],
+    constant int &max_blocks [[buffer(7)]],
+    constant int &ratio [[buffer(8)]],
+    constant int &entries_per_block [[buffer(9)]],
+    constant int &max_entries [[buffer(10)]],
+    constant int64_t &full_block_stride [[buffer(11)]],
+    constant int &T_tokens [[buffer(12)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int t_base = int(tg_pos.y) * 3;
+  const int base_e = int(tg_pos.x) * 64;
+  if (t_base >= T_tokens || base_e >= max_entries) {
+    return;
+  }
+  const int rows = min(3, T_tokens - t_base);
+
+  int req_r[3];
+  int vis_r[3];
+  float wh_r[3];
+  int max_vis = 0;
+  bool same_req = true;
+  for (int r = 0; r < rows; ++r) {
+    req_r[r] = req_ids_per_tok[t_base + r];
+    vis_r[r] = (query_pos[t_base + r] + 1) / ratio;
+    wh_r[r] = weights[(t_base + r) * 32 + int(lane)];
+    max_vis = max(max_vis, vis_r[r]);
+    if (req_r[r] != req_r[0]) {
+      same_req = false;
+    }
+  }
+  if (base_e >= max_vis) {
+    if (int(tid) < 64 && base_e + int(tid) < max_entries) {
+      for (int r = 0; r < rows; ++r) {
+        out_scores[int64_t(t_base + r) * max_entries + base_e + int(tid)] =
+            -INFINITY;
+      }
+    }
+    return;
+  }
+
+  threadgroup bfloat16_t sh_q[3][32][136];
+  threadgroup bfloat16_t sh_k[8][136];
+
+  const float q_floor = 6.0f * as_type<float>(0x00800000u);
+  for (int r = 0; r < rows; ++r) {
+    const device T *qt = q + int64_t(t_base + r) * 32 * 128;
+    for (int step = 0; step < 16; ++step) {
+      const int blk = int(sg) * 16 + step;
+      const int h = blk >> 2;
+      const int g32 = blk & 3;
+      const float v = float(qt[h * 128 + g32 * 32 + int(lane)]);
+      const float amax = max(simd_max(fabs(v)), q_floor);
+      const int sb = dsv41_ue8m0_from_scaled_amax(amax / 6.0f);
+      const float inv_s = as_type<float>(uint32_t(254 - sb) << 23);
+      const float scale = as_type<float>(uint32_t(sb) << 23);
+      sh_q[r][h][g32 * 32 + int(lane)] = bfloat16_t(
+          dsv41_quant_fp4_unit(clamp(v * inv_s, -6.0f, 6.0f)) * scale);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (same_req) {
+    const device int *bt_row = block_tables + int64_t(req_r[0]) * max_blocks;
+    for (int w = 0; w < 8; ++w) {
+      const int e = base_e + w * 8 + int(sg);
+      if (e >= max_entries) {
+        continue;
+      }
+      if (e >= max_vis) {
+        if (lane == 0u) {
+          for (int r = 0; r < rows; ++r) {
+            out_scores[int64_t(t_base + r) * max_entries + e] = -INFINITY;
+          }
+        }
+        continue;
+      }
+      const int blk_idx = e / entries_per_block;
+      const int e_slot = e % entries_per_block;
+      const int p_blk = bt_row[blk_idx];
+      const device uint8_t *ik_ptr = full_cache +
+          int64_t(p_blk) * full_block_stride + int64_t(e_slot) * 356 + 288;
+
+      const float s0 = dsv41_decode_ue8m0(ik_ptr[64u + (lane >> 4)]);
+      const float s1 = dsv41_decode_ue8m0(ik_ptr[66u + (lane >> 4)]);
+      const uint8_t b0 = ik_ptr[lane];
+      const uint8_t b1 = ik_ptr[32u + lane];
+      sh_k[sg][2u * lane] = bfloat16_t(dsv41_decode_fp4_nibble(b0 & 0xFu) * s0);
+      sh_k[sg][2u * lane + 1u] = bfloat16_t(dsv41_decode_fp4_nibble(b0 >> 4) * s0);
+      sh_k[sg][64u + 2u * lane] = bfloat16_t(dsv41_decode_fp4_nibble(b1 & 0xFu) * s1);
+      sh_k[sg][64u + 2u * lane + 1u] = bfloat16_t(dsv41_decode_fp4_nibble(b1 >> 4) * s1);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+
+      float dot0 = 0.0f;
+      float dot1 = 0.0f;
+      float dot2 = 0.0f;
+#pragma unroll
+      for (int d = 0; d < 128; d += 4) {
+        const float4 kv = float4(*reinterpret_cast<const threadgroup vec<bfloat16_t, 4> *>(
+            &sh_k[sg][d]));
+        const float4 qv0 = float4(*reinterpret_cast<const threadgroup vec<bfloat16_t, 4> *>(
+            &sh_q[0][lane][d]));
+        dot0 = fma(qv0.x, kv.x, fma(qv0.y, kv.y, fma(qv0.z, kv.z, fma(qv0.w, kv.w, dot0))));
+        if (rows > 1) {
+          const float4 qv1 = float4(*reinterpret_cast<const threadgroup vec<bfloat16_t, 4> *>(
+              &sh_q[1][lane][d]));
+          dot1 = fma(qv1.x, kv.x, fma(qv1.y, kv.y, fma(qv1.z, kv.z, fma(qv1.w, kv.w, dot1))));
+        }
+        if (rows > 2) {
+          const float4 qv2 = float4(*reinterpret_cast<const threadgroup vec<bfloat16_t, 4> *>(
+              &sh_q[2][lane][d]));
+          dot2 = fma(qv2.x, kv.x, fma(qv2.y, kv.y, fma(qv2.z, kv.z, fma(qv2.w, kv.w, dot2))));
+        }
+      }
+      const float tot0 = simd_sum(max(dot0, 0.0f) * wh_r[0]);
+      if (lane == 0u) {
+        out_scores[int64_t(t_base) * max_entries + e] = (e < vis_r[0]) ? tot0 : -INFINITY;
+      }
+      if (rows > 1) {
+        const float tot1 = simd_sum(max(dot1, 0.0f) * wh_r[1]);
+        if (lane == 0u) {
+          out_scores[int64_t(t_base + 1) * max_entries + e] = (e < vis_r[1]) ? tot1 : -INFINITY;
+        }
+      }
+      if (rows > 2) {
+        const float tot2 = simd_sum(max(dot2, 0.0f) * wh_r[2]);
+        if (lane == 0u) {
+          out_scores[int64_t(t_base + 2) * max_entries + e] = (e < vis_r[2]) ? tot2 : -INFINITY;
+        }
+      }
+    }
+  } else {
+    for (int r = 0; r < rows; ++r) {
+      const device int *bt_row = block_tables + int64_t(req_r[r]) * max_blocks;
+      for (int w = 0; w < 8; ++w) {
+        const int e = base_e + w * 8 + int(sg);
+        if (e >= max_entries) {
+          continue;
+        }
+        if (e >= vis_r[r]) {
+          if (lane == 0u) {
+            out_scores[int64_t(t_base + r) * max_entries + e] = -INFINITY;
+          }
+          continue;
+        }
+        const int blk_idx = e / entries_per_block;
+        const int e_slot = e % entries_per_block;
+        const int p_blk = bt_row[blk_idx];
+        const device uint8_t *ik_ptr = full_cache +
+            int64_t(p_blk) * full_block_stride + int64_t(e_slot) * 356 + 288;
+
+        const float s0 = dsv41_decode_ue8m0(ik_ptr[64u + (lane >> 4)]);
+        const float s1 = dsv41_decode_ue8m0(ik_ptr[66u + (lane >> 4)]);
+        const uint8_t b0 = ik_ptr[lane];
+        const uint8_t b1 = ik_ptr[32u + lane];
+        sh_k[sg][2u * lane] = bfloat16_t(dsv41_decode_fp4_nibble(b0 & 0xFu) * s0);
+        sh_k[sg][2u * lane + 1u] = bfloat16_t(dsv41_decode_fp4_nibble(b0 >> 4) * s0);
+        sh_k[sg][64u + 2u * lane] = bfloat16_t(dsv41_decode_fp4_nibble(b1 & 0xFu) * s1);
+        sh_k[sg][64u + 2u * lane + 1u] = bfloat16_t(dsv41_decode_fp4_nibble(b1 >> 4) * s1);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        float dot = 0.0f;
+#pragma unroll
+        for (int d = 0; d < 128; d += 4) {
+          const float4 kv = float4(*reinterpret_cast<const threadgroup vec<bfloat16_t, 4> *>(
+              &sh_k[sg][d]));
+          const float4 qv = float4(*reinterpret_cast<const threadgroup vec<bfloat16_t, 4> *>(
+              &sh_q[r][lane][d]));
+          dot = fma(qv.x, kv.x, fma(qv.y, kv.y, fma(qv.z, kv.z, fma(qv.w, kv.w, dot))));
+        }
+        const float total = simd_sum(max(dot, 0.0f) * wh_r[r]);
+        if (lane == 0u) {
+          out_scores[int64_t(t_base + r) * max_entries + e] = total;
+        }
+      }
+    }
+  }
+}
+
+template [[host_name("dsv41_paged_indexer_scores_bm3_bfloat16_t")]]
+[[kernel]] void dsv41_paged_indexer_scores_bm3<bfloat16_t>(
+    device float *, const device bfloat16_t *, const device float *,
+    const device uint8_t *, const device int *, const device int *,
+    const device int *, constant int &, constant int &, constant int &,
+    constant int &, constant int64_t &, constant int &, uint3, uint, uint, uint);
+template [[host_name("dsv41_paged_indexer_scores_bm3_half")]]
+[[kernel]] void dsv41_paged_indexer_scores_bm3<half>(
+    device float *, const device half *, const device float *,
+    const device uint8_t *, const device int *, const device int *,
+    const device int *, constant int &, constant int &, constant int &,
+    constant int &, constant int64_t &, constant int &, uint3, uint, uint, uint);
+
 // ---------------------------------------------------------------------------
 // 4. Paged Sparse MLA (MXFP8 Window + FP4 Compressed KV + attn_sink)
 // ---------------------------------------------------------------------------
@@ -5729,3 +5933,567 @@ template [[host_name("dsv41_mxfp8_grouped_proj_reduce_bfloat16_t")]]
 template [[host_name("dsv41_mxfp8_grouped_proj_reduce_half")]]
 [[kernel]] void dsv41_mxfp8_grouped_proj_reduce<half>(
     device half *, const device float *, constant int &, constant int &, uint);
+
+// ---------------------------------------------------------------------------
+// 13. Fused Single-TG Sparse Indexer Top-K and Candidate-Block Selection
+// ---------------------------------------------------------------------------
+
+inline uint32_t dsv41_float_to_ordered(float x) {
+  uint32_t bits = as_type<uint32_t>(x);
+  if (bits == 0x80000000u) {
+    bits = 0u;
+  }
+  return ((bits & 0x80000000u) != 0u) ? ~bits : (bits | 0x80000000u);
+}
+
+inline void dsv41_bitonic_sort_512_asc(
+    threadgroup int32_t *sh_ids,
+    uint tid) {
+  for (int k_stage = 2; k_stage <= 512; k_stage <<= 1) {
+    for (int j = k_stage >> 1; j > 0; j >>= 1) {
+      const int ixj = int(tid) ^ j;
+      if (ixj > int(tid)) {
+        const bool asc = ((int(tid) & k_stage) == 0);
+        const int32_t a = sh_ids[tid];
+        const int32_t b = sh_ids[ixj];
+        if ((asc && a > b) || (!asc && a < b)) {
+          sh_ids[tid] = b;
+          sh_ids[ixj] = a;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+inline void dsv41_radix_step_hist_reduce(
+    const threadgroup atomic_uint *sh_counts,
+    threadgroup int *sh_sg,
+    threadgroup int &tg_rem,
+    threadgroup uint32_t &tg_prefix,
+    threadgroup int &tg_bin_cnt,
+    uint tid,
+    uint sg,
+    uint lane) {
+  const uint rev_bin = (tid < 256u) ? (255u - tid) : 0u;
+  const uint rev_c = (tid < 256u)
+      ? atomic_load_explicit(&sh_counts[rev_bin], memory_order_relaxed)
+      : 0u;
+  const uint sg_excl = simd_prefix_exclusive_sum(rev_c);
+  if (lane == 31u && sg < 8u) {
+    sh_sg[sg] = int(sg_excl + rev_c);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const int v = (lane < 8u) ? sh_sg[lane] : 0;
+    const int p = simd_prefix_exclusive_sum(v);
+    if (lane < 8u) {
+      sh_sg[lane] = p;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 256u && rev_c > 0u) {
+    const int above = sh_sg[sg] + int(sg_excl);
+    const int rem_now = tg_rem;
+    if (above < rem_now && (above + int(rev_c)) >= rem_now) {
+      tg_bin_cnt = int(rev_c);
+      tg_rem = rem_now - above;
+      tg_prefix = (tg_prefix << 8) | rev_bin;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline uint32_t dsv41_cand_block_ord(
+    const device float *scores_row,
+    int b,
+    int cand_block_size,
+    int max_entries,
+    int vis,
+    int last_block) {
+  const int e0 = b * cand_block_size;
+  if (e0 >= vis || e0 >= max_entries) {
+    return 0u;
+  }
+  if (b == last_block) {
+    return dsv41_float_to_ordered(INFINITY);
+  }
+  const int e1 = min(min(vis, max_entries), e0 + cand_block_size);
+  float bmax = -INFINITY;
+  for (int e = e0; e < e1; ++e) {
+    const float sc = scores_row[e];
+    if (!isnan(sc)) {
+      bmax = fmax(bmax, sc);
+    }
+  }
+  return (bmax > -INFINITY) ? dsv41_float_to_ordered(bmax) : 0u;
+}
+
+[[kernel, max_total_threads_per_threadgroup(512)]] void dsv41_indexer_topk_sorted(
+    device int32_t *out_idx [[buffer(0)]],
+    const device float *scores [[buffer(1)]],
+    const device int32_t *entries [[buffer(2)]],
+    const device int32_t *query_pos [[buffer(3)]],
+    constant int &N [[buffer(4)]],
+    constant int &ratio [[buffer(5)]],
+    constant int &k [[buffer(6)]],
+    constant int &has_entries [[buffer(7)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int t = int(tg_pos.x);
+  const int vis = (query_pos[t] + 1) / ratio;
+  device int32_t *out_row = out_idx + int64_t(t) * k;
+  const device float *scores_row = scores + int64_t(t) * N;
+  const device int32_t *ent_row =
+      (has_entries != 0) ? (entries + int64_t(t) * N) : nullptr;
+
+  if (vis <= 0 || N <= 0 || k <= 0) {
+    if (int(tid) < k) {
+      out_row[tid] = -1;
+    }
+    return;
+  }
+
+  threadgroup atomic_uint sh_counts[256];
+  threadgroup int sh_sg[16];
+  threadgroup int32_t sh_out[512];
+  threadgroup uint32_t sh_ord[2048];
+  threadgroup int32_t sh_id[2048];
+  threadgroup uint32_t tg_prefix;
+  threadgroup int tg_rem;
+  threadgroup int tg_valid;
+  threadgroup atomic_int tg_out_cnt;
+  threadgroup int tg_bin_cnt;
+  threadgroup int tg_chunk_eq;
+
+  if (tid < 256u) {
+    atomic_store_explicit(&sh_counts[tid], 0u, memory_order_relaxed);
+  }
+  sh_out[tid] = 0x7FFFFFFF;
+  if (tid == 0u) {
+    tg_prefix = 0u;
+    tg_rem = k;
+    tg_valid = 0;
+    atomic_store_explicit(&tg_out_cnt, 0, memory_order_relaxed);
+    tg_bin_cnt = 0;
+    tg_chunk_eq = 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  int local_valid = 0;
+  const bool use_shared = (N <= 2048);
+  for (int c = int(tid); c < N; c += 512) {
+    const int32_t eid = (has_entries != 0) ? ent_row[c] : int32_t(c);
+    const float sc = scores_row[c];
+    const bool valid =
+        (eid >= 0) && (eid < vis) && !isnan(sc) && (sc > -INFINITY);
+    uint32_t ord = 0u;
+    if (valid) {
+      local_valid += 1;
+      ord = dsv41_float_to_ordered(sc);
+      atomic_fetch_add_explicit(&sh_counts[ord >> 24], 1u, memory_order_relaxed);
+    }
+    if (use_shared) {
+      sh_id[c] = valid ? eid : -1;
+      sh_ord[c] = ord;
+    }
+  }
+  const int sg_val = simd_sum(local_valid);
+  if (lane == 0u) {
+    sh_sg[sg] = sg_val;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const int v = (lane < 16u) ? sh_sg[lane] : 0;
+    const int tot = simd_sum(v);
+    if (lane == 0u) {
+      tg_valid = tot;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tg_valid <= 0) {
+    if (int(tid) < k) {
+      out_row[tid] = -1;
+    }
+    return;
+  }
+
+  if (tg_valid <= k) {
+    if (use_shared) {
+      for (int c = int(tid); c < N; c += 512) {
+        const int32_t eid = sh_id[c];
+        if (eid >= 0) {
+          const int pos =
+              atomic_fetch_add_explicit(&tg_out_cnt, 1, memory_order_relaxed);
+          if (pos < k) {
+            sh_out[pos] = eid;
+          }
+        }
+      }
+    } else {
+      for (int c = int(tid); c < N; c += 512) {
+        const int32_t eid = (has_entries != 0) ? ent_row[c] : int32_t(c);
+        const float sc = scores_row[c];
+        if (eid >= 0 && eid < vis && !isnan(sc) && sc > -INFINITY) {
+          const int pos =
+              atomic_fetch_add_explicit(&tg_out_cnt, 1, memory_order_relaxed);
+          if (pos < k) {
+            sh_out[pos] = eid;
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dsv41_bitonic_sort_512_asc(sh_out, tid);
+    if (int(tid) < k) {
+      const int32_t val = sh_out[tid];
+      out_row[tid] = (val == 0x7FFFFFFF) ? -1 : val;
+    }
+    return;
+  }
+
+  dsv41_radix_step_hist_reduce(
+      sh_counts, sh_sg, tg_rem, tg_prefix, tg_bin_cnt, tid, sg, lane);
+
+  for (int pass = 0; pass < 3; ++pass) {
+    const int shift = 16 - pass * 8;
+    const uint32_t pref = tg_prefix;
+    if (tid < 256u) {
+      atomic_store_explicit(&sh_counts[tid], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (use_shared) {
+      for (int c = int(tid); c < N; c += 512) {
+        if (sh_id[c] >= 0) {
+          const uint32_t ord = sh_ord[c];
+          if ((ord >> (shift + 8)) == pref) {
+            atomic_fetch_add_explicit(
+                &sh_counts[(ord >> shift) & 0xFFu], 1u, memory_order_relaxed);
+          }
+        }
+      }
+    } else {
+      for (int c = int(tid); c < N; c += 512) {
+        const int32_t eid = (has_entries != 0) ? ent_row[c] : int32_t(c);
+        const float sc = scores_row[c];
+        if (eid >= 0 && eid < vis && !isnan(sc) && sc > -INFINITY) {
+          const uint32_t ord = dsv41_float_to_ordered(sc);
+          if ((ord >> (shift + 8)) == pref) {
+            atomic_fetch_add_explicit(
+                &sh_counts[(ord >> shift) & 0xFFu], 1u, memory_order_relaxed);
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dsv41_radix_step_hist_reduce(
+        sh_counts, sh_sg, tg_rem, tg_prefix, tg_bin_cnt, tid, sg, lane);
+  }
+
+  const uint32_t thresh_u = tg_prefix;
+  const int rem_ties = tg_rem;
+  const bool take_all_eq = (tg_bin_cnt <= rem_ties);
+
+  if (use_shared) {
+    for (int c = int(tid); c < N; c += 512) {
+      const int32_t eid = sh_id[c];
+      if (eid >= 0) {
+        const uint32_t ord = sh_ord[c];
+        if ((ord > thresh_u) || (take_all_eq && ord == thresh_u)) {
+          const int pos =
+              atomic_fetch_add_explicit(&tg_out_cnt, 1, memory_order_relaxed);
+          if (pos < k) {
+            sh_out[pos] = eid;
+          }
+        }
+      }
+    }
+  } else {
+    for (int c = int(tid); c < N; c += 512) {
+      const int32_t eid = (has_entries != 0) ? ent_row[c] : int32_t(c);
+      const float sc = scores_row[c];
+      if (eid >= 0 && eid < vis && !isnan(sc) && sc > -INFINITY) {
+        const uint32_t ord = dsv41_float_to_ordered(sc);
+        if ((ord > thresh_u) || (take_all_eq && ord == thresh_u)) {
+          const int pos =
+              atomic_fetch_add_explicit(&tg_out_cnt, 1, memory_order_relaxed);
+          if (pos < k) {
+            sh_out[pos] = eid;
+          }
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (!take_all_eq) {
+    for (int base = 0; base < N; base += 512) {
+      const int base_out =
+          atomic_load_explicit(&tg_out_cnt, memory_order_relaxed);
+      if (base_out >= k) {
+        break;
+      }
+      const int col = base + int(tid);
+      int32_t eq_id = -1;
+      if (col < N) {
+        if (use_shared) {
+          const int32_t eid = sh_id[col];
+          if (eid >= 0 && sh_ord[col] == thresh_u) {
+            eq_id = eid;
+          }
+        } else {
+          const int32_t eid = (has_entries != 0) ? ent_row[col] : int32_t(col);
+          const float sc = scores_row[col];
+          if (eid >= 0 && eid < vis && !isnan(sc) && sc > -INFINITY &&
+              dsv41_float_to_ordered(sc) == thresh_u) {
+            eq_id = eid;
+          }
+        }
+      }
+      const int match = (eq_id >= 0) ? 1 : 0;
+      const int sg_ex = simd_prefix_exclusive_sum(match);
+      if (lane == 31u) {
+        sh_sg[sg] = sg_ex + match;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0u) {
+        const int v = (lane < 16u) ? sh_sg[lane] : 0;
+        const int p = simd_prefix_exclusive_sum(v);
+        if (lane < 16u) {
+          sh_sg[lane] = p;
+        }
+        if (lane == 15u) {
+          tg_chunk_eq = p + v;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const int dst_pos = base_out + sh_sg[sg] + sg_ex;
+      if (match != 0 && dst_pos < k) {
+        sh_out[dst_pos] = eq_id;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0u) {
+        atomic_store_explicit(
+            &tg_out_cnt, min(k, base_out + tg_chunk_eq), memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  dsv41_bitonic_sort_512_asc(sh_out, tid);
+  if (int(tid) < k) {
+    const int32_t val = sh_out[tid];
+    out_row[tid] = (val == 0x7FFFFFFF) ? -1 : val;
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(512)]] void
+dsv41_indexer_cand_blocks_sorted(
+    device int32_t *out_blocks [[buffer(0)]],
+    const device float *scores [[buffer(1)]],
+    const device int32_t *query_pos [[buffer(2)]],
+    constant int &max_entries [[buffer(3)]],
+    constant int &ratio [[buffer(4)]],
+    constant int &cand_block_size [[buffer(5)]],
+    constant int &num_blocks [[buffer(6)]],
+    constant int &k_blocks [[buffer(7)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int t = int(tg_pos.x);
+  const int vis = (query_pos[t] + 1) / ratio;
+  device int32_t *out_row = out_blocks + int64_t(t) * k_blocks;
+  const device float *scores_row = scores + int64_t(t) * max_entries;
+
+  if (vis <= 0 || num_blocks <= 0 || k_blocks <= 0) {
+    if (int(tid) < k_blocks) {
+      out_row[tid] = -1;
+    }
+    return;
+  }
+  const int last_block = (vis - 1) / cand_block_size;
+
+  threadgroup atomic_uint sh_counts[256];
+  threadgroup int sh_sg[16];
+  threadgroup int32_t sh_out[512];
+  threadgroup uint32_t sh_ord[4096];
+  threadgroup uint32_t tg_prefix;
+  threadgroup int tg_rem;
+  threadgroup int tg_valid;
+  threadgroup atomic_int tg_out_cnt;
+  threadgroup int tg_bin_cnt;
+  threadgroup int tg_chunk_eq;
+
+  if (tid < 256u) {
+    atomic_store_explicit(&sh_counts[tid], 0u, memory_order_relaxed);
+  }
+  sh_out[tid] = 0x7FFFFFFF;
+  if (tid == 0u) {
+    tg_prefix = 0u;
+    tg_rem = k_blocks;
+    tg_valid = 0;
+    atomic_store_explicit(&tg_out_cnt, 0, memory_order_relaxed);
+    tg_bin_cnt = 0;
+    tg_chunk_eq = 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  int local_valid = 0;
+  const bool use_shared = (num_blocks <= 4096);
+  for (int b = int(tid); b < num_blocks; b += 512) {
+    const uint32_t ord = dsv41_cand_block_ord(
+        scores_row, b, cand_block_size, max_entries, vis, last_block);
+    if (ord > 0u) {
+      local_valid += 1;
+      atomic_fetch_add_explicit(&sh_counts[ord >> 24], 1u, memory_order_relaxed);
+    }
+    if (use_shared) {
+      sh_ord[b] = ord;
+    }
+  }
+  const int sg_val = simd_sum(local_valid);
+  if (lane == 0u) {
+    sh_sg[sg] = sg_val;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const int v = (lane < 16u) ? sh_sg[lane] : 0;
+    const int tot = simd_sum(v);
+    if (lane == 0u) {
+      tg_valid = tot;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tg_valid <= 0) {
+    if (int(tid) < k_blocks) {
+      out_row[tid] = -1;
+    }
+    return;
+  }
+
+  if (tg_valid <= k_blocks) {
+    for (int b = int(tid); b < num_blocks; b += 512) {
+      const uint32_t ord = use_shared
+          ? sh_ord[b]
+          : dsv41_cand_block_ord(
+                scores_row, b, cand_block_size, max_entries, vis, last_block);
+      if (ord > 0u) {
+        const int pos =
+            atomic_fetch_add_explicit(&tg_out_cnt, 1, memory_order_relaxed);
+        if (pos < k_blocks) {
+          sh_out[pos] = int32_t(b);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dsv41_bitonic_sort_512_asc(sh_out, tid);
+    if (int(tid) < k_blocks) {
+      const int32_t val = sh_out[tid];
+      out_row[tid] = (val == 0x7FFFFFFF) ? -1 : val;
+    }
+    return;
+  }
+
+  dsv41_radix_step_hist_reduce(
+      sh_counts, sh_sg, tg_rem, tg_prefix, tg_bin_cnt, tid, sg, lane);
+
+  for (int pass = 0; pass < 3; ++pass) {
+    const int shift = 16 - pass * 8;
+    const uint32_t pref = tg_prefix;
+    if (tid < 256u) {
+      atomic_store_explicit(&sh_counts[tid], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int b = int(tid); b < num_blocks; b += 512) {
+      const uint32_t ord = use_shared
+          ? sh_ord[b]
+          : dsv41_cand_block_ord(
+                scores_row, b, cand_block_size, max_entries, vis, last_block);
+      if (ord > 0u && (ord >> (shift + 8)) == pref) {
+        atomic_fetch_add_explicit(
+            &sh_counts[(ord >> shift) & 0xFFu], 1u, memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dsv41_radix_step_hist_reduce(
+        sh_counts, sh_sg, tg_rem, tg_prefix, tg_bin_cnt, tid, sg, lane);
+  }
+
+  const uint32_t thresh_u = tg_prefix;
+  const int rem_ties = tg_rem;
+  const bool take_all_eq = (tg_bin_cnt <= rem_ties);
+
+  for (int b = int(tid); b < num_blocks; b += 512) {
+    const uint32_t ord = use_shared
+        ? sh_ord[b]
+        : dsv41_cand_block_ord(
+              scores_row, b, cand_block_size, max_entries, vis, last_block);
+    if (ord > 0u && ((ord > thresh_u) || (take_all_eq && ord == thresh_u))) {
+      const int pos =
+          atomic_fetch_add_explicit(&tg_out_cnt, 1, memory_order_relaxed);
+      if (pos < k_blocks) {
+        sh_out[pos] = int32_t(b);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (!take_all_eq) {
+    for (int base = 0; base < num_blocks; base += 512) {
+      const int base_out =
+          atomic_load_explicit(&tg_out_cnt, memory_order_relaxed);
+      if (base_out >= k_blocks) {
+        break;
+      }
+      const int b = base + int(tid);
+      bool match = false;
+      if (b < num_blocks) {
+        const uint32_t ord = use_shared
+            ? sh_ord[b]
+            : dsv41_cand_block_ord(
+                  scores_row, b, cand_block_size, max_entries, vis, last_block);
+        match = (ord == thresh_u);
+      }
+      const int m_int = match ? 1 : 0;
+      const int sg_ex = simd_prefix_exclusive_sum(m_int);
+      if (lane == 31u) {
+        sh_sg[sg] = sg_ex + m_int;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0u) {
+        const int v = (lane < 16u) ? sh_sg[lane] : 0;
+        const int p = simd_prefix_exclusive_sum(v);
+        if (lane < 16u) {
+          sh_sg[lane] = p;
+        }
+        if (lane == 15u) {
+          tg_chunk_eq = p + v;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const int dst_pos = base_out + sh_sg[sg] + sg_ex;
+      if (match && dst_pos < k_blocks) {
+        sh_out[dst_pos] = int32_t(b);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0u) {
+        atomic_store_explicit(
+            &tg_out_cnt, min(k_blocks, base_out + tg_chunk_eq), memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  dsv41_bitonic_sort_512_asc(sh_out, tid);
+  if (int(tid) < k_blocks) {
+    const int32_t val = sh_out[tid];
+    out_row[tid] = (val == 0x7FFFFFFF) ? -1 : val;
+  }
+}
