@@ -3721,10 +3721,12 @@ std::vector<array> dsv41_hc_fused_fn(
         ? contiguous_if_needed(a)
         : contiguous_if_needed(astype(a, float32, s));
   };
+  const bool use_small_hc =
+      t_toks == 1 && (h_dim % 256) == 0 && fn.dtype() == streams_in.dtype();
   std::vector<array> prim_inputs = {
       contiguous_if_needed(streams_in),
       as_f32(pre_in),
-      (fn.dtype() == streams_in.dtype()) ? contiguous_if_needed(fn) : as_f32(fn),
+      use_small_hc ? contiguous_if_needed(fn) : as_f32(fn),
       as_f32(scale),
       as_f32(base),
       contiguous_if_needed(ln_weight),

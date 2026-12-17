@@ -3796,3 +3796,40 @@ def test_wave40_indexer_bm3_fused_select_and_block_table_cache() -> None:
     )
     mx.eval(out_mla)
     assert out_mla.shape == (1, 16, 512) and bool(mx.all(mx.isfinite(out_mla)).item())
+
+
+def test_wave41_hc_fused_bf16_guard_and_exact_wk_selection() -> None:
+    import mlx.nn as nn
+
+    from vllm_metal.attention.runtime.dsv41 import _mxfp8_exact_splitk_wk
+
+    ops = get_ops()
+    mx.random.seed(4101)
+
+    # 1. Multi-token (t_toks=3) dsv41_hc_fused must cast bfloat16 fn -> float32 (part1 reads float*).
+    t_tok, h_dim = 3, 256
+    streams = (mx.random.normal((1, t_tok, 4, h_dim)) * 0.3).astype(mx.bfloat16)
+    pre_in = mx.ones((1, t_tok, 4), dtype=mx.float32) * 0.25
+    fn_f32 = (mx.random.normal((24, 4 * h_dim)) * 0.05).astype(mx.float32)
+    fn_bf16 = fn_f32.astype(mx.bfloat16)
+    fn_ref = fn_bf16.astype(mx.float32)
+    scale = mx.ones((3,), dtype=mx.float32) * 0.5
+    base = (mx.random.normal((24,)) * 0.1).astype(mx.float32)
+    ln_w = mx.ones((h_dim,), dtype=mx.bfloat16)
+    mx.eval(streams, pre_in, fn_bf16, fn_ref, scale, base, ln_w)
+
+    out_ref = ops.dsv41_hc_fused(streams, pre_in, fn_ref, scale, base, ln_w, hc_eps=1e-6, norm_eps=1e-6, iters=20)
+    out_got = ops.dsv41_hc_fused(streams, pre_in, fn_bf16, scale, base, ln_w, hc_eps=1e-6, norm_eps=1e-6, iters=20)
+    mx.eval(*out_ref, *out_got)
+    for idx, (a_got, a_ref) in enumerate(zip(out_got, out_ref)):
+        assert mx.array_equal(a_got, a_ref), f"dsv41_hc_fused mismatch output {idx} for t_toks={t_tok} bf16 fn"
+
+    # 2. _mxfp8_exact_splitk_wk covers wk in {1, 2, 4} for TP=2 projections.
+    for in_k, out_n, exp_wk in (
+        (1280, 18432, 1),
+        (1152, 5120, 2),
+        (5120, 2304, 4),
+        (5120, 4096, 4),
+    ):
+        ql = nn.QuantizedLinear(in_k, out_n, bias=False, group_size=32, bits=8, mode="mxfp8")
+        assert _mxfp8_exact_splitk_wk(ql) == exp_wk, f"unexpected exact wk for ({in_k}, {out_n})"

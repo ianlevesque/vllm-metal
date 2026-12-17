@@ -746,9 +746,11 @@ def _mxfp8_exact_splitk_wk(mod: Any) -> int:
         return 0
     n_out = int(mod.weight.shape[0])
     k_in = int(mod.weight.shape[1]) * 4
+    if (k_in % 64) != 0:
+        return 0
     tiles = n_out // 64
     if tiles * 2 > 480 or (k_in % 128) != 0:
-        return 0
+        return 1
     split_k = 1
     while (
         split_k < 4
@@ -757,7 +759,7 @@ def _mxfp8_exact_splitk_wk(mod: Any) -> int:
         and (k_in // (split_k * 2)) >= 256
     ):
         split_k *= 2
-    return split_k if split_k in (2, 4) else 0
+    return split_k if split_k in (1, 2, 4) else 0
 
 
 class _PagedMoE(nn.Module):
@@ -860,7 +862,7 @@ class _PagedMoE(nn.Module):
         )
         nax_moe_min_p = max(
             nax_moe_min_routes,
-            int(os.environ.get("VLLM_METAL_NAX_MOE_MIN_P", "108")),
+            int(os.environ.get("VLLM_METAL_NAX_MOE_MIN_P", "256")),
         )
         sh_f = getattr(shared_experts, "_gate_up_fused", None)
         sh_dn = getattr(shared_experts, "down_proj", None)
@@ -868,6 +870,7 @@ class _PagedMoE(nn.Module):
             getattr(getattr(shared_experts, "activation", None), "limit", limit)
         )
         sh_gu_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(sh_f, min_out_align=32)
+        sh_gu_exact_wk = _mxfp8_exact_splitk_wk(sh_f) if sh_gu_nax_ok else 0
         sh_dn_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(sh_dn, min_out_align=32)
         sh_dn_exact_wk = _mxfp8_exact_splitk_wk(sh_dn) if sh_dn_nax_ok else 0
 
@@ -917,6 +920,7 @@ class _PagedMoE(nn.Module):
         set_attr(self, "_is_sharded", is_sharded)
         set_attr(self, "_sh_limit", sh_limit)
         set_attr(self, "_sh_gu_nax_ok", sh_gu_nax_ok)
+        set_attr(self, "_sh_gu_exact_wk", sh_gu_exact_wk)
         set_attr(self, "_sh_dn_nax_ok", sh_dn_nax_ok)
         set_attr(self, "_sh_dn_exact_wk", sh_dn_exact_wk)
 
@@ -959,11 +963,19 @@ class _PagedMoE(nn.Module):
             m_rows = int(flat.shape[0])
             if (
                 self._sh_gu_nax_ok
-                and 1 <= m_rows <= 16
+                and 1 <= m_rows <= 10
                 and flat.dtype in (mx.bfloat16, mx.float16)
             ):
                 inter = self._ops.dsv41_mxfp8_swiglu_qmv(
                     flat, f.weight, f.scales, self._sh_limit
+                )
+            elif (
+                self._sh_gu_exact_wk in (1, 2, 4)
+                and 11 <= m_rows <= 32
+                and flat.dtype in (mx.bfloat16, mx.float16)
+            ):
+                inter = self._ops.dsv41_mxfp8_swiglu_qmv(
+                    flat, f.weight, f.scales, self._sh_limit, self._sh_gu_exact_wk, True
                 )
             else:
                 gu = mx.quantized_matmul(
@@ -984,11 +996,19 @@ class _PagedMoE(nn.Module):
             dn = getattr(sh, "down_proj", None)
             if (
                 self._sh_dn_nax_ok
-                and 4 <= m_rows <= 16
+                and 5 <= m_rows <= 10
                 and inter.dtype in (mx.bfloat16, mx.float16)
             ):
                 return self._ops.dsv41_mxfp8_qmv(
-                    inter, dn.weight, dn.scales, 8, False
+                    inter, dn.weight, dn.scales, 4, False
+                )
+            if (
+                self._sh_dn_exact_wk in (1, 2, 4)
+                and (m_rows == 4 or 11 <= m_rows <= 32)
+                and inter.dtype in (mx.bfloat16, mx.float16)
+            ):
+                return self._ops.dsv41_mxfp8_qmv(
+                    inter, dn.weight, dn.scales, self._sh_dn_exact_wk, True
                 )
             if (
                 isinstance(dn, nn.QuantizedLinear)
@@ -1182,7 +1202,9 @@ class _PagedAttention(nn.Module):
         fused_qk = getattr(inner, "_q_a_kv_fused", None)
         nax_qmv_ok = _dsv41_nax_qmv_enabled(ops)
         fqk_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(fused_qk, min_out_align=32)
+        fqk_exact_wk = _mxfp8_exact_splitk_wk(fused_qk) if fqk_nax_ok else 0
         qb_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(inner.q_b_proj, min_out_align=32)
+        qb_exact_wk = _mxfp8_exact_splitk_wk(inner.q_b_proj) if qb_nax_ok else 0
         ob_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(inner.o_b_proj, min_out_align=32)
         qb_w = inner.q_b_proj.weight if qb_nax_ok else None
         qb_s = inner.q_b_proj.scales if qb_nax_ok else None
@@ -1235,7 +1257,9 @@ class _PagedAttention(nn.Module):
         set_attr(self, "_oa_fast_ok", oa_use_grouped_nax)
         set_attr(self, "_oa_use_grouped_nax", oa_use_grouped_nax)
         set_attr(self, "_fqk_nax_ok", fqk_nax_ok)
+        set_attr(self, "_fqk_exact_wk", fqk_exact_wk)
         set_attr(self, "_qb_nax_ok", qb_nax_ok)
+        set_attr(self, "_qb_exact_wk", qb_exact_wk)
         set_attr(self, "_qb_w", qb_w)
         set_attr(self, "_qb_s", qb_s)
         set_attr(self, "_ob_nax_ok", ob_nax_ok)
@@ -1292,11 +1316,19 @@ class _PagedAttention(nn.Module):
         if fused_qk is not None:
             if (
                 self._fqk_nax_ok
-                and 4 <= t_count <= 16
+                and 9 <= t_count <= 10
                 and x_2d.dtype in (mx.bfloat16, mx.float16)
             ):
                 qkv = ops.dsv41_mxfp8_qmv(
                     x_2d, fused_qk.weight, fused_qk.scales, 8, False
+                )
+            elif (
+                self._fqk_exact_wk in (1, 2, 4)
+                and (4 <= t_count <= 8 or 11 <= t_count <= 32)
+                and x_2d.dtype in (mx.bfloat16, mx.float16)
+            ):
+                qkv = ops.dsv41_mxfp8_qmv(
+                    x_2d, fused_qk.weight, fused_qk.scales, self._fqk_exact_wk, True
                 )
             else:
                 qkv = mx.quantized_matmul(
@@ -1317,11 +1349,19 @@ class _PagedAttention(nn.Module):
         q_residual = self._q_a_norm(q_raw)
         if (
             self._qb_nax_ok
-            and 4 <= t_count <= 16
+            and 5 <= t_count <= 10
             and q_residual.dtype in (mx.bfloat16, mx.float16)
         ):
             q = ops.dsv41_mxfp8_qmv(
                 q_residual, self._qb_w, self._qb_s, 4, False
+            ).reshape(t_count, self._num_heads, self._head_dim)
+        elif (
+            self._qb_exact_wk in (1, 2, 4)
+            and (t_count == 4 or 11 <= t_count <= 16)
+            and q_residual.dtype in (mx.bfloat16, mx.float16)
+        ):
+            q = ops.dsv41_mxfp8_qmv(
+                q_residual, self._qb_w, self._qb_s, self._qb_exact_wk, True
             ).reshape(t_count, self._num_heads, self._head_dim)
         else:
             q = self._q_b_proj(q_residual).reshape(
@@ -1432,10 +1472,18 @@ class _PagedAttention(nn.Module):
         ob_in = out_grouped.reshape(1, t_count, -1)
         if (
             self._ob_nax_ok
-            and 4 <= t_count <= 16
+            and 5 <= t_count <= 10
             and ob_in.dtype in (mx.bfloat16, mx.float16)
         ):
             result = ops.dsv41_mxfp8_qmv(ob_in, self._ob_w, self._ob_s, 4, False)
+        elif (
+            self._ob_exact_wk in (1, 2, 4)
+            and (t_count == 4 or 11 <= t_count <= 32)
+            and ob_in.dtype in (mx.bfloat16, mx.float16)
+        ):
+            result = ops.dsv41_mxfp8_qmv(
+                ob_in, self._ob_w, self._ob_s, self._ob_exact_wk, True
+            )
         else:
             result = self._o_b_proj(ob_in)
         if self._is_sharded:

@@ -705,7 +705,7 @@ class DSparkEmbeddedProposer:
         self.fp8_draft_lm_head = (
             os.environ.get("VLLM_METAL_DSPARK_FP8_LM_HEAD", "1") != "0"
         )
-        self._draft_lm_fp8_cache: tuple[int, mx.array, mx.array, bool] | None = None
+        self._draft_lm_fp8_cache: tuple[int, mx.array, mx.array, bool, int] | None = None
         self.online_irls = (
             os.environ.get("VLLM_METAL_DSPARK_ONLINE_IRLS", "0") == "1"
         )
@@ -807,9 +807,11 @@ class DSparkEmbeddedProposer:
             fqk_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(
                 fused_qk, min_out_align=32
             )
+            fqk_exact_wk = _mxfp8_exact_splitk_wk(fused_qk) if fqk_nax_ok else 0
             qb_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(
                 attn.q_b_proj, min_out_align=32
             )
+            qb_exact_wk = _mxfp8_exact_splitk_wk(attn.q_b_proj) if qb_nax_ok else 0
             ob_nax_ok = nax_qmv_ok and _is_mxfp8_qlinear_nax_ok(
                 attn.o_b_proj, min_out_align=32
             )
@@ -821,7 +823,9 @@ class DSparkEmbeddedProposer:
                     attn,
                     fused_qk,
                     fqk_nax_ok,
+                    fqk_exact_wk,
                     qb_nax_ok,
+                    qb_exact_wk,
                     ob_nax_ok,
                     ob_exact_wk,
                     attn.q_a_norm,
@@ -1897,7 +1901,9 @@ class DSparkEmbeddedProposer:
             attn,
             fused_qk,
             fqk_nax_ok,
+            fqk_exact_wk,
             qb_nax_ok,
+            qb_exact_wk,
             ob_nax_ok,
             ob_exact_wk,
             q_a_norm,
@@ -1991,11 +1997,19 @@ class DSparkEmbeddedProposer:
                 x_2d = x.reshape(b_toks, -1)
                 if (
                     fqk_nax_ok
-                    and 4 <= b_toks <= 16
+                    and 9 <= b_toks <= 10
                     and x_2d.dtype in (mx.bfloat16, mx.float16)
                 ):
                     qkv = ops.dsv41_mxfp8_qmv(
                         x_2d, fused_qk.weight, fused_qk.scales, 8, False
+                    )
+                elif (
+                    fqk_exact_wk in (1, 2, 4)
+                    and (4 <= b_toks <= 8 or 11 <= b_toks <= 32)
+                    and x_2d.dtype in (mx.bfloat16, mx.float16)
+                ):
+                    qkv = ops.dsv41_mxfp8_qmv(
+                        x_2d, fused_qk.weight, fused_qk.scales, fqk_exact_wk, True
                     )
                 else:
                     qkv = mx.quantized_matmul(
@@ -2016,11 +2030,19 @@ class DSparkEmbeddedProposer:
             q_res = q_a_norm(q_raw)
             if (
                 qb_nax_ok
-                and 4 <= b_toks <= 16
+                and 5 <= b_toks <= 10
                 and q_res.dtype in (mx.bfloat16, mx.float16)
             ):
                 q_flat = ops.dsv41_mxfp8_qmv(
                     q_res, q_b_proj.weight, q_b_proj.scales, 4, False
+                ).reshape(b_toks, attn_num_heads, attn_head_dim)
+            elif (
+                qb_exact_wk in (1, 2, 4)
+                and (b_toks == 4 or 11 <= b_toks <= 16)
+                and q_res.dtype in (mx.bfloat16, mx.float16)
+            ):
+                q_flat = ops.dsv41_mxfp8_qmv(
+                    q_res, q_b_proj.weight, q_b_proj.scales, qb_exact_wk, True
                 ).reshape(b_toks, attn_num_heads, attn_head_dim)
             else:
                 q_flat = q_b_proj(q_res).reshape(
@@ -2107,10 +2129,18 @@ class DSparkEmbeddedProposer:
             ob_in = out_g.reshape(b, block_size, -1)
             if (
                 ob_nax_ok
-                and 4 <= b_toks <= 16
+                and 5 <= b_toks <= 10
                 and ob_in.dtype in (mx.bfloat16, mx.float16)
             ):
                 h = ops.dsv41_mxfp8_qmv(ob_in, o_b_proj.weight, o_b_proj.scales, 4, False)
+            elif (
+                ob_exact_wk in (1, 2, 4)
+                and (b_toks == 4 or 11 <= b_toks <= 32)
+                and ob_in.dtype in (mx.bfloat16, mx.float16)
+            ):
+                h = ops.dsv41_mxfp8_qmv(
+                    ob_in, o_b_proj.weight, o_b_proj.scales, ob_exact_wk, True
+                )
             else:
                 h = o_b_proj(ob_in)
             if is_sharded:
@@ -2187,17 +2217,25 @@ class DSparkEmbeddedProposer:
                 wq, ws = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")
                 mx.eval(wq, ws)
                 nax_ok = (int(wq.shape[0]) % 32) == 0 and ((int(wq.shape[1]) * 4) % 128) == 0
-                cache = (wid, wq, ws, nax_ok)
+                exact_wk = 1 if (nax_ok and (int(wq.shape[0]) % 64) == 0) else 0
+                cache = (wid, wq, ws, nax_ok, exact_wk)
                 self._draft_lm_fp8_cache = cache
             m_rows = int(x_2d.shape[0])
             ops = get_ops()
             if (
                 cache[3]
-                and 4 <= m_rows <= 16
+                and 4 <= m_rows <= 10
                 and x_2d.dtype in (mx.bfloat16, mx.float16)
                 and _dsv41_nax_qmv_enabled(ops)
             ):
                 out = ops.dsv41_mxfp8_qmv(x_2d, cache[1], cache[2], 4, False)
+            elif (
+                cache[4] == 1
+                and 11 <= m_rows <= 16
+                and x_2d.dtype in (mx.bfloat16, mx.float16)
+                and _dsv41_nax_qmv_enabled(ops)
+            ):
+                out = ops.dsv41_mxfp8_qmv(x_2d, cache[1], cache[2], 1, True)
             else:
                 out = mx.quantized_matmul(
                     x_2d,
